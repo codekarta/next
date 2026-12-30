@@ -251,9 +251,18 @@ fn run_helpers(shell: str, root: str) -> str needs { std.sys.Fs, std.sys.Process
     let _ = try std.sys.Fs.make_dir_all(dest)
     let input = "files\nnext-ssh:abcd1234:${hex_encode(dest)}\necho AT=$$PWD\nexit\n"
     let wrapped = sh_wrap(script.replace("@TOKEN@", "abcd1234"))
-    let feed = "printf '%s' ${sh_quote(input)} | env HOME=${sh_quote(root)} SHELL=${shell} TERM=dumb /bin/sh -c ${sh_quote(wrapped)} 2>/dev/null; true"
-    let out = try { remote_run(test_host("aaaaaaaa", "x", "x"), feed, 100_000, Meter.new())? } catch { _ => [] }
-    std.text.from_utf8_lossy(out)
+    // A clean environment keeps the caller's ZDOTDIR and PATH out of the test shell.
+    let feed = "printf '%s' ${sh_quote(input)} | env -i PATH=/usr/bin:/bin TMPDIR=${sh_quote(root)} HOME=${sh_quote(root)} SHELL=${shell} TERM=dumb /bin/sh -c ${sh_quote(wrapped)} 2>/dev/null; true"
+    let cmd = session_command(test_host("aaaaaaaa", "x", "x"), false, sh_wrap(feed))
+    cmd.timeout_ns = 10_000_000_000
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Null
+    // An interactive zsh is suspended when it shares the caller's terminal, so give it its own session.
+    opts.detached = true
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return "" }
+    let out = try { std.sys.IoChild.close(move child)? } catch { _ => return "" }
+    out.stdout
 }
 
 test "remote helpers report the folder and change it" {

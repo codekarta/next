@@ -21,6 +21,7 @@ case "$1 $2" in
   "auth status") [ ! -f "$S/signed-out" ] ;;
   "repo view") echo o/r ;;
   "release view") [ -f "$S/rel-$3" ] && echo false ;;
+  "run cancel") echo "cancel $3" >> "$S/log"; rm -f "$S"/runs-* ;;
   "pr list") cat "$S/open" 2>/dev/null || : ;;
   "pr create")
     n=$(( $(cat "$S/n" 2>/dev/null || echo 0) + 1 ))
@@ -57,6 +58,7 @@ case "$1 $2" in
     case $4 in \[*) cat "$S/busy" 2>/dev/null || echo 0 ;; *) echo "  publish: success" ;; esac ;;
   api\ */runs/*)
     id=${2##*/}
+    if grep -qx "cancel $id" "$S/log"; then echo "completed cancelled"; exit 0; fi
     if [ -f "$S/run-fails" ]; then
       sed -i.bak "s/^$id .*/$id workflow_dispatch completed failure/" "$S"/runs-*
       rm "$S"/runs-*.bak; echo "completed failure"
@@ -154,5 +156,17 @@ eq "$(cat "$STATE/title")" 'patch: Custom notes' 'edited title'
 has 'GitHub already built' "$tmp/out"
 has 'followed 100' "$STATE/log"
 has 'v0.2.1' "$tmp/out"
+
+# A fix committed after a failed build replaces the unfinished release.
+rm "$STATE/raced" "$STATE/busy"
+commit 'Four'
+touch "$STATE/build-fails"
+no --yes
+rm "$STATE/build-fails"
+commit 'Fix four'
+ok --yes
+has 'cancel 100' "$STATE/log"
+has '- Four' "$STATE/body"
+has 'v0.2.2' "$tmp/out"
 
 echo 'release command tests passed'
