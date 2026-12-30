@@ -3,7 +3,7 @@ set -eu
 cd ${0:A:h:h}
 root=$PWD
 src=$root/.blood/source
-[[ -d $src ]] || git clone --depth 1 --branch v0.0.25 https://github.com/anomalyco/blood.git "$src"
+[[ -d $src ]] || git -c advice.detachedHead=false clone --quiet --depth 1 --branch v0.0.25 https://github.com/anomalyco/blood.git "$src"
 [[ $(git -C "$src" rev-parse HEAD) == 427981f4d5a53da52eaa1f70b75170bd23c2de46 ]] || exit 1
 mkdir -p .blood/bin
 "$root/scripts/fetch-pdfium"
@@ -15,6 +15,7 @@ for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bd
   entry=${app/-/_}
   [[ $app == bsqlite ]] && entry=bsqlitecli
   if [[ $app == bterm ]]; then
+    [[ -z ${NEXT_SKIP_WINDOW:-} ]] || continue
     session=pkg/ui/terminal/session.blood
     git show HEAD:$session | /usr/bin/awk -v extra="$root/patch/click.blood.inc" '
       /let wants_open: bool =/ { while ((getline line < extra) > 0) print line }
@@ -30,7 +31,8 @@ for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bd
     # X10 tracks clicks only. Keep wheel events local for prompt scrollback.
     sed -i.bak "/let mag: u64 = if clamped/,/let steps: u64/s/if se_mouse_forwarded(modes, mods) {/if !(modes.mouse_tracking is vt.MouseTracking.X10) \&\& se_mouse_forwarded(modes, mods) {/" pkg/ui/terminal/session.blood
     rm -f "$session.bak"
-    (cd "$root/patch" && blood build patch.zoom.main -o "$root/.blood/bin/patch-zoom" && blood build patch.tab.main -o "$root/.blood/bin/patch-tab" && blood build patch.copy.main -o "$root/.blood/bin/patch-copy" && blood build patch.pinch.main -o "$root/.blood/bin/patch-pinch" && blood build patch.drag.main -o "$root/.blood/bin/patch-drag" && blood build patch.editor.main -o "$root/.blood/bin/patch-editor" && blood build patch.dividers.main -o "$root/.blood/bin/patch-dividers" && blood build patch.brand.main -o "$root/.blood/bin/patch-brand")
+    # These only edit source files, so skip optimization.
+    (cd "$root/patch" && blood build --dev patch.zoom.main -o "$root/.blood/bin/patch-zoom" && blood build --dev patch.tab.main -o "$root/.blood/bin/patch-tab" && blood build --dev patch.copy.main -o "$root/.blood/bin/patch-copy" && blood build --dev patch.pinch.main -o "$root/.blood/bin/patch-pinch" && blood build --dev patch.drag.main -o "$root/.blood/bin/patch-drag" && blood build --dev patch.editor.main -o "$root/.blood/bin/patch-editor" && blood build --dev patch.dividers.main -o "$root/.blood/bin/patch-dividers" && blood build --dev patch.brand.main -o "$root/.blood/bin/patch-brand")
     "$root/.blood/bin/patch-zoom" "$src/pkg/ui/mac/shell_mac.m"
     "$root/.blood/bin/patch-pinch" "$src"
     "$root/.blood/bin/patch-tab" "$src/apps/bterm"

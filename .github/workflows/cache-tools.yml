@@ -1,0 +1,51 @@
+name: Cache tools
+
+# Builds the pinned tools on main, where every branch can reuse the cache.
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/setup-build.sh
+      - packaging/build.sh
+      - packaging/build-llama.sh
+      - scripts/build-tools
+      - .github/workflows/cache-tools.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-tools
+  cancel-in-progress: true
+
+jobs:
+  cache:
+    name: cache-${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: key
+        run: echo "key=$(sh packaging/prebuilt-key.sh ${{ matrix.runner }})" >> "$GITHUB_OUTPUT"
+      - id: prebuilt
+        uses: actions/cache/restore@v6
+        with:
+          path: .blood/prebuilt
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.prebuilt.outputs.cache-hit != 'true'
+        name: Build tools
+        run: |
+          sh packaging/setup-build.sh
+          sh packaging/build.sh --prebuilt-only
+      - if: steps.prebuilt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .blood/prebuilt
+          key: ${{ steps.key.outputs.key }}
