@@ -106,7 +106,9 @@ The connection is shared through OpenSSH's ControlMaster, so there is no second 
 
 ## Releases
 
-To publish a release, open a pull request into the `release` branch and start its title with `major:`, `minor:`, or `patch:` followed by a description, such as `minor: add split panes`. The merge button stays disabled until the title has that form. After the merge, GitHub Actions bumps the highest existing `vX.Y.Z` tag, builds the installers, and then tags the merged commit and publishes a GitHub Release with the description and the installers. Nothing is published if a build fails. The first release starts from the version in `package.blood`, so `minor:` on `0.1.0` produces `v0.2.0`.
+On an Apple Silicon Mac, `./scripts/release` does the whole release with one command. It asks once for confirmation, pushes `main`, merges it into `release` through a pull request, builds the macOS installer locally with `packaging/local-mac.sh`, and waits for GitHub Actions to publish. Commit your changes first. The version gets a patch bump and the notes come from the commit messages, unless you pass your own, as in `./scripts/release minor "Add split panes"`. Add `--yes` to skip the confirmation. If a release stops partway, run the same command again to resume it.
+
+To publish a release by hand, open a pull request into the `release` branch and start its title with `major:`, `minor:`, or `patch:` followed by a description, such as `minor: add split panes`. The merge button stays disabled until the title has that form. After the merge, GitHub Actions bumps the highest existing `vX.Y.Z` tag, builds the installers, and then tags the merged commit and publishes a GitHub Release with the description and the installers. Nothing is published if a build fails. The first release starts from the version in `package.blood`, so `minor:` on `0.1.0` produces `v0.2.0`.
 
 Set this up once on GitHub:
 

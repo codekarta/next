@@ -9,7 +9,8 @@ export PATH
 step() { echo "== $*"; }
 
 step "release versioning"
-sh .github/release_test.sh > .blood/release-test.log 2>&1 || { cat .blood/release-test.log >&2; exit 1; }
+{ sh .github/release_test.sh && sh .github/release_command_test.sh; } > .blood/release-test.log 2>&1 \
+  || { cat .blood/release-test.log >&2; exit 1; }
 
 for pkg in . patch files view; do
   step "blood check and test in $pkg"

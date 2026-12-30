@@ -62,6 +62,7 @@ if [ "$yes" = 0 ]; then
   case $answer in y|Y|yes) ;; *) echo "Cancelled."; exit 1 ;; esac
 fi
 
+build_and_upload() {
 # Build from a clean copy so local edits and stray files are never shipped.
 base=${XDG_CACHE_HOME:-$HOME/.cache}/next-release
 src=$base/src
@@ -120,6 +121,17 @@ say "Uploading $dmg"
 gh release delete "$draft" --repo "$repo" --yes >/dev/null 2>&1 || true
 gh release create "$draft" "$out/$dmg" "$out/$dmg.sha256" --repo "$repo" --draft --target "$sha" \
   --title "Local macOS build for $version" --notes "Temporary upload from packaging/local-mac.sh."
+}
+
+# An earlier attempt may have uploaded the installer and then stopped.
+# The release workflow checks the checksum before using it.
+uploaded=$(gh release view "$draft" --repo "$repo" --json isDraft,assets \
+  --jq 'select(.isDraft) | .assets[].name' 2>/dev/null || true)
+if printf '%s\n' "$uploaded" | grep -qxF "$dmg" && printf '%s\n' "$uploaded" | grep -qxF "$dmg.sha256"; then
+  say "Reusing the $dmg uploaded earlier"
+else
+  build_and_upload
+fi
 
 check_open
 for run in $active; do
