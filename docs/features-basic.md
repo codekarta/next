@@ -1,7 +1,7 @@
 # Basic terminal features
 
 1. Run the shell in the current terminal with `./start`.
-2. Build 24 Blood CLI tools locally from a pinned release with `./build-tools`.
+2. Build 24 Blood CLI tools locally from a pinned release with `./scripts/build-tools`.
 3. Run installed Blood tools by short names such as `grep`, `awk`, and `jq`.
 4. Run tools by their original names such as `bgrep`, `bawk2`, and `bjq`.
 5. Bypass a Blood alias with `command`, as in `command grep`.

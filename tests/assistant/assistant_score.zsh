@@ -2,13 +2,13 @@
 # Grade saved answers offline. Never run a proposal or pass it to eval.
 emulate -L zsh
 set -eu
-root=${0:A:h}
-report=${1:?Usage: zsh assistant_score.zsh results.tsv}
+here=${0:A:h}
+report=${1:?Usage: zsh -f tests/assistant/assistant_score.zsh results.tsv}
 typeset -A accepted totals passed outcomes
 # Additional reviewed equivalents, keyed by the literal request and command.
 while IFS=$'\t' read -r question answer; do
   [[ -n $question ]] && accepted[$question:$answer]=1
-done < "$root/assistant_equivalents.tsv"
+done < "$here/assistant_equivalents.tsv"
 typeset -i seen=0 correct=0
 print -r -- $'Verdict\tCategory\tRequest\tReference\tProposal'
 while IFS=$'\t' read -r category question reference answer; do

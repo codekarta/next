@@ -1,19 +1,30 @@
 # Development notes
 
-Build, configuration, implementation, and release details for Next. For everyday use, see the [README](README.md).
+Build, configuration, implementation, and release details for Next. For everyday use, see the [README](../README.md).
+
+## Project layout
+
+- `start` launches Next from the checkout.
+- `shell/` holds the Zsh setup. `start` uses this folder as `ZDOTDIR`.
+- `config/next.toml` holds the window settings.
+- `files/`, `view/`, and `patch/` are the Blood packages for the file browser, the viewers and editor, and the window patches. `main.blood` lists the command names.
+- `scripts/` builds the tools and downloads dependencies.
+- `tests/` holds the shell tests, and `tests/assistant/` holds the Ask benchmark.
+- `docs/` holds these notes, the feature lists, the shortcuts, and the screenshots.
+- `packaging/` builds and publishes releases.
 
 ## Build and test
 
-On a fresh checkout, install Blood 0.0.26 and its 0.0.25 toolchain, then run `./build-tools` once. This builds the [CLI catalog](https://blood.so/tools/cli/) from the pinned Blood release into `.blood/bin`. Restart the shell to pick up newly built tools. `./start` also fetches the PDFium library used to draw PDF pages.
+On a fresh checkout, install Blood 0.0.26 and its 0.0.25 toolchain, then run `./scripts/build-tools` once. This builds the [CLI catalog](https://blood.so/tools/cli/) from the pinned Blood release into `.blood/bin`. Restart the shell to pick up newly built tools. `./start` also fetches the PDFium library used to draw PDF pages.
 
 Run these from the project directory after building:
 
 ```sh
 blood check
 blood test
-zsh smoke.zsh
-zsh startup_test.zsh
-zsh background_test.zsh
+zsh tests/smoke.zsh
+zsh tests/startup_test.zsh
+zsh tests/background_test.zsh
 ```
 
 ## Shell
@@ -78,7 +89,7 @@ The editor handles one file at a time. Split windows, tabs, folding, custom mapp
 
 ## Viewers and files browser
 
-- **Office documents.** The pages come from [office2pdf](https://github.com/developer0hye/office2pdf), a standalone converter that `fetch-office2pdf` downloads into `view/vendor/office2pdf`. If it is missing or cannot convert a file, the viewer shows the text.
+- **Office documents.** The pages come from [office2pdf](https://github.com/developer0hye/office2pdf), a standalone converter that `scripts/fetch-office2pdf` downloads into `view/vendor/office2pdf`. If it is missing or cannot convert a file, the viewer shows the text.
 - **Images.** Images are decoded with Blood and fitted to the terminal while keeping their aspect ratio. In the native window, `open` and `cats` draw Kitty graphics at the terminal's pixel size. Other terminals use a colored half-block preview. Animated images show their first frame.
 - **PDF.** If a page cannot be drawn, the viewer falls back to Blood text extraction, including common Unicode fonts.
 - **Files browser.** A query such as `*.blood` is a glob, and `feat.*md` is a regular expression. Unknown binary files stay closed. Executables ask for confirmation, then open in the viewer. When `files` is narrower than 90 columns, a click opens the full viewer. Set `FILES_ICONS` to `nerd`, `emoji`, or `off` to choose the icon set.
@@ -99,7 +110,7 @@ Set this up once on GitHub:
 
 1. Push this code, including `.github/`, to `main`.
 2. Create the `release` branch from `main`.
-3. Open **Settings**, then **Rulesets**, choose **New ruleset** and **Import a ruleset**, select [`.github/release-ruleset.json`](.github/release-ruleset.json), and click **Create**.
+3. Open **Settings**, then **Rulesets**, choose **New ruleset** and **Import a ruleset**, select [`.github/release-ruleset.json`](../.github/release-ruleset.json), and click **Create**.
 
 The ruleset requires a pull request and a passing `release-type` check for every change to `release`. Run `sh .github/release_test.sh` to test the version logic.
 
@@ -146,8 +157,8 @@ Packages are named `next-terminal`. Each channel below is skipped with a warning
 
 Third-party components keep their own licenses:
 
-- [Blood](https://github.com/anomalyco/blood), which `build-tools` downloads and patches to build the native window, is [MIT licensed](patch/LICENSE-blood). That license covers the Blood source quoted in `patch/`.
-- The bundled JetBrains Mono Nerd Font is under the [SIL Open Font License 1.1](fonts/OFL.txt).
+- [Blood](https://github.com/anomalyco/blood), which `scripts/build-tools` downloads and patches to build the native window, is [MIT licensed](../patch/LICENSE-blood). That license covers the Blood source quoted in `patch/`.
+- The bundled JetBrains Mono Nerd Font is under the [SIL Open Font License 1.1](../fonts/OFL.txt).
 - [PDFium](https://github.com/bblanchon/pdfium-binaries) and [office2pdf](https://github.com/developer0hye/office2pdf) are downloaded at build time and keep the licenses shipped with them.
 - [wgpu-native](https://github.com/gfx-rs/wgpu-native), bundled with Linux builds, is under the MIT or Apache 2.0 license.
 
@@ -159,9 +170,9 @@ Use a new results directory for each run.
 
 ```zsh
 run=$(mktemp -d)
-zsh -f assistant_benchmark.zsh > "$run/answers.tsv"
-zsh -f assistant_score.zsh "$run/answers.tsv" > "$run/graded.tsv"
-zsh -f assistant_output_test.zsh "$run/graded.tsv"
+zsh -f tests/assistant/assistant_benchmark.zsh > "$run/answers.tsv"
+zsh -f tests/assistant/assistant_score.zsh "$run/answers.tsv" > "$run/graded.tsv"
+zsh -f tests/assistant/assistant_output_test.zsh "$run/graded.tsv"
 ```
 
 The default suite contains 200 English requests. Supply a smaller file of
@@ -173,7 +184,7 @@ because they can include inspection data. The harness never evaluates answers.
 
 The scorer exits nonzero on any mismatch. Run the output checks even when
 the scorer fails. PASS means an exact reference or a reviewed alternative
-from `assistant_equivalents.tsv`. MISMATCH needs review, since other valid
+from `tests/assistant/assistant_equivalents.tsv`. MISMATCH needs review, since other valid
 solutions can exist. INVALID flags multiline or malformed replies. NO_COMMAND
 means the pipeline produced no proposal or explicit refusal. The last ten
 cases require clarification. Output tests replay only fixed allowlisted

@@ -719,13 +719,13 @@ Info is the list shown by commands such as `:reg`, `:marks`, and `:set`.
 
 | Area | Source |
 |---|---|
-| Window shortcuts | `.blood/source/apps/bterm/keymap.blood`, overrides in `next.toml` |
+| Window shortcuts | `.blood/source/apps/bterm/keymap.blood`, overrides in `config/next.toml` |
 | Window overlays and routing | `.blood/source/apps/bterm/main.blood` |
 | Pane shortcuts and mouse | `.blood/source/pkg/ui/terminal/input.blood`, `session.blood`, `patch/copy.blood` |
 | Editor forwarding | `patch/editor.blood` |
 | Command dividers | `patch/dividers.blood`, `patch/dividers.blood.inc` |
 | Cross-split drag, `Cmd`+click, `Cmd+Enter`, `Cmd+R`, and SSH files mode | `patch/files_drag.blood.inc` |
-| Shell prompt | `.zshrc`, `navigation.zsh`, `suggest.zsh`, `startup.zsh`, overrides in `~/.nextrc` |
+| Shell prompt | `shell/.zshrc`, `navigation.zsh`, `suggest.zsh`, `startup.zsh`, overrides in `~/.nextrc` |
 | Files browser | `files/view.blood`, `rename.blood`, `drag.blood`, `external.blood`, `peek.blood`, `net.blood` |
 | Files text fields and list | `.blood/source/pkg/tui/input.blood`, `kit/table.blood` |
 | Viewers | `view/ui.blood`, `view/grid.blood`, `view/md_ui.blood` |

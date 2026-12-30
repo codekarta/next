@@ -23,7 +23,7 @@ Mismatches include valid variants the grader may not recognize. NO_COMMAND
 combines generation failures and empty responses. INVALID includes multiline
 answers rejected by the prompt. The score measures generation, not shell
 execution success. The output tests use fixed commands selected by exact
-matches in the report. See DEVELOPMENT.md for reproduction instructions.
+matches in the report. See docs/DEVELOPMENT.md for reproduction instructions.
 
 ## Result
 

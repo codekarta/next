@@ -20,10 +20,11 @@ umask 022
 # The installed tree keeps the checkout layout the programs expect.
 stage() {
   d=$1
-  mkdir -p "$d/.blood/bin" "$d/files" "$d/icons" "$d/view/vendor/pdfium" "$d/licenses/blood"
+  mkdir -p "$d/.blood/bin" "$d/config" "$d/shell" "$d/files" "$d/icons" "$d/view/vendor/pdfium" "$d/licenses/blood"
   echo "$version" > "$d/VERSION"
-  cp "$root/start" "$root/.zshrc" "$root/next.toml" "$root/LICENSE" "$root/NOTICE" "$d/"
-  cp "$root/navigation.zsh" "$root/assistant.zsh" "$root/suggest.zsh" "$root/startup.zsh" "$root/background.zsh" "$d/"
+  cp "$root/config/next.toml" "$d/config/"
+  cp "$root/start" "$root/LICENSE" "$root/NOTICE" "$d/"
+  cp "$root/shell/navigation.zsh" "$root/shell/assistant.zsh" "$root/shell/suggest.zsh" "$root/shell/startup.zsh" "$root/shell/background.zsh" "$root/shell/.zshrc" "$d/shell/"
   cp "$here/next" "$here/link-next" "$d/"
   chmod 755 "$d/start" "$d/next" "$d/link-next"
   cp -R "$root/fonts" "$d/fonts"

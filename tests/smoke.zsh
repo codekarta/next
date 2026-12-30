@@ -1,7 +1,8 @@
 #!/bin/zsh
 set -eu
-export ZDOTDIR=$PWD
-source ./.zshrc
+cd "${0:A:h:h}"
+export ZDOTDIR=$PWD/shell
+source ./shell/.zshrc
 [[ $aliases[grep] == bgrep && $aliases[awk] == bawk2 && $aliases[jq] == bjq ]]
 [[ $(grep namespace main.blood) == *'namespace terminal'* ]]
 tmp=$(mktemp -d)

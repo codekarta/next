@@ -2,8 +2,8 @@
 # Run after ask on. Capture proposals as data, never as executable shell input.
 emulate -L zsh
 set -eu
-root=${0:A:h}
-source "$root/assistant.zsh"
+here=${0:A:h}
+source "${here:h:h}/shell/assistant.zsh"
 _next_ask_enabled && _next_ask_ready || { print -u2 'Run ask on first.'; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -27,4 +27,4 @@ while IFS='|' read -r category question reference; do
   answer=${answer//$'\t'/\\t}
   answer=${answer//$work/<fixture>}
   print -r -- "$category"$'\t'"$question"$'\t'"$reference"$'\t'"$answer"
-done < "${1:-$root/assistant_cases.txt}"
+done < "${1:-$here/assistant_cases.txt}"

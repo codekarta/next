@@ -1,6 +1,7 @@
-typeset -g _terminal_root=$ZDOTDIR
+# ZDOTDIR is the shell/ folder inside the project root.
+typeset -g _terminal_root=${ZDOTDIR:h}
 unset ZDOTDIR
-builtin source "$_terminal_root/startup.zsh"
+builtin source "$_terminal_root/shell/startup.zsh"
 local root=$_terminal_root
 path=("$root/.blood/bin" $path)
 (( ! _terminal_loaded )) || typeset -gU path
@@ -34,7 +35,7 @@ zstyle ':completion:*' list-colors 'di=36' 'ex=32'
 zstyle ':completion:*:*:cd:*' file-patterns '*(-/):directories'
 zstyle ':completion:*:*:(cat|cats|open|edit):*' file-patterns '*(-.):files' '*(-/):directories'
 
-builtin source "$_terminal_root/suggest.zsh"
+builtin source "$_terminal_root/shell/suggest.zsh"
 # Zsh rings the bell when a widget fails, which flashes the window.
 # A click that has nothing to do, or lands at the start of the line, is not an error.
 _mouse() {
@@ -104,7 +105,7 @@ bindkey '^I' _accept_path
 _menu_bind
 bindkey $'\e[<' _mouse
 zle_highlight+=(postdisplay:fg=8)
-builtin source "$_terminal_root/navigation.zsh"
+builtin source "$_terminal_root/shell/navigation.zsh"
 open() {
   if (( $# != 1 )); then
     print -u2 'Usage: open <file>'
@@ -194,4 +195,4 @@ if [[ -n ${TERMINAL_OPEN_FILES:-} ]]; then
   precmd_functions+=(_open_files_once)
 fi
 
-builtin source "$_terminal_root/assistant.zsh"
+builtin source "$_terminal_root/shell/assistant.zsh"

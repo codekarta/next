@@ -1,6 +1,6 @@
 emulate -L zsh
 set -eu
-source ./assistant.zsh
+source "${0:A:h:h}/shell/assistant.zsh"
 _next_proposal '$TZ=UTC date +%Y-%m-%d %H:%M:%S'
 read -rz queued
 [[ $queued == "TZ=UTC date '+%Y-%m-%d %H:%M:%S'" ]] || exit 1

@@ -1,22 +1,22 @@
 #!/bin/zsh
 set -eu
-cd ${0:A:h}
+cd ${0:A:h:h}
 root=$PWD
 src=$root/.blood/source
 [[ -d $src ]] || git clone --depth 1 --branch v0.0.25 https://github.com/anomalyco/blood.git "$src"
 [[ $(git -C "$src" rev-parse HEAD) == 427981f4d5a53da52eaa1f70b75170bd23c2de46 ]] || exit 1
 mkdir -p .blood/bin
-"$root/fetch-pdfium"
+"$root/scripts/fetch-pdfium"
 cd "$src"
 compiler=$HOME/.blood/toolchains/v0.0.25/blood
 failed=0
 for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bdu bsort bwc bsed bcsv bhash bmd btoml bsqlite bproto bbench bdev bpm bterm; do
-  [[ -x $root/.blood/bin/$app && ( $app != bterm || ( $root/.blood/bin/next -nt $root/build-tools && $root/.blood/bin/next -nt $root/click.blood.inc && $root/.blood/bin/next -nt $root/patch/zoom.blood && $root/.blood/bin/next -nt $root/patch/tab.blood && $root/.blood/bin/next -nt $root/patch/copy.blood && $root/.blood/bin/next -nt $root/patch/editor.blood && $root/.blood/bin/next -nt $root/patch/pinch.blood && $root/.blood/bin/next -nt $root/patch/drag.blood && $root/.blood/bin/next -nt $root/patch/files_drag.blood.inc && $root/.blood/bin/next -nt $root/patch/brand.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood.inc ) ) ]] && continue
+  [[ -x $root/.blood/bin/$app && ( $app != bterm || ( $root/.blood/bin/next -nt $root/scripts/build-tools && $root/.blood/bin/next -nt $root/patch/click.blood.inc && $root/.blood/bin/next -nt $root/patch/zoom.blood && $root/.blood/bin/next -nt $root/patch/tab.blood && $root/.blood/bin/next -nt $root/patch/copy.blood && $root/.blood/bin/next -nt $root/patch/editor.blood && $root/.blood/bin/next -nt $root/patch/pinch.blood && $root/.blood/bin/next -nt $root/patch/drag.blood && $root/.blood/bin/next -nt $root/patch/files_drag.blood.inc && $root/.blood/bin/next -nt $root/patch/brand.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood.inc ) ) ]] && continue
   entry=${app/-/_}
   [[ $app == bsqlite ]] && entry=bsqlitecli
   if [[ $app == bterm ]]; then
     session=pkg/ui/terminal/session.blood
-    git show HEAD:$session | /usr/bin/awk -v extra="$root/click.blood.inc" '
+    git show HEAD:$session | /usr/bin/awk -v extra="$root/patch/click.blood.inc" '
       /let wants_open: bool =/ { while ((getline line < extra) > 0) print line }
       { print }
     ' > "$session"

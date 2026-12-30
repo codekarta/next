@@ -16,7 +16,7 @@
 - **Tabs and splits.** Work in several shells side by side, and find window actions in the command palette.
 - **Your shell setup.** Your existing aliases and settings carry over.
 
-See the full lists of [basic features](features-basic.md) and [advanced features](features-advanced.md).
+See the full lists of [basic features](docs/features-basic.md) and [advanced features](docs/features-advanced.md).
 
 ## Install
 
@@ -73,7 +73,7 @@ The installers are not signed yet. If macOS blocks the app, choose **Open Anyway
 
 ### Getting started
 
-To run from source, install [Blood](https://github.com/anomalyco/blood) and run `./build-tools` once.
+To run from source, install [Blood](https://github.com/anomalyco/blood) and run `./scripts/build-tools` once.
 
 ```sh
 ./start --window   # open Next in its own window
@@ -84,7 +84,7 @@ Press `Ctrl+D` to exit. The steps below describe the Next window. Inside another
 
 ### Moving around
 
-![The Next shell with clickable ls output, command dividers, and an inline path suggestion](screenshots/shell.png)
+![The Next shell with clickable ls output, command dividers, and an inline path suggestion](docs/screenshots/shell.png)
 
 - Click a folder in the prompt or in `pwd` output to go there.
 - Run `ls`, then click a folder to enter it or a file to open it. Use `ls -1` for one name per line.
@@ -108,7 +108,7 @@ Next includes its own versions of common tools such as `grep`, `awk`, and `jq`. 
 
 ### Browsing files
 
-![The files browser with a Markdown preview beside the list](screenshots/files.png)
+![The files browser with a Markdown preview beside the list](docs/screenshots/files.png)
 
 Run `files` to browse the current folder.
 
@@ -119,11 +119,11 @@ Run `files` to browse the current folder.
 - **Move and copy.** Drag an item onto a folder, or onto the path bar to move it up a level. Hold `Option` or `Ctrl` to copy. Drops never overwrite existing files.
 - **Split.** Use **Split right** or **Split down** to open more folders side by side and drag files between them. Drop a file on a prompt in another split to insert its path.
 
-![Three folders open in splits, with a file being dragged from the left folder into the top-right one](screenshots/drag.png)
+![Three folders open in splits, with a file being dragged from the left folder into the top-right one](docs/screenshots/drag.png)
 
 ### Editing
 
-![The Vim-style editor with syntax highlighting and the find panel](screenshots/editor.png)
+![The Vim-style editor with syntax highlighting and the find panel](docs/screenshots/editor.png)
 
 Run `edit notes.txt` to open a file. If it doesn't exist yet, Next creates it when you first save.
 
@@ -133,7 +133,7 @@ Use the **Find** button to search and replace, with options for case, whole word
 
 ### Previewing documents
 
-![A PDF page and a CSV grid open side by side in splits](screenshots/preview.png)
+![A PDF page and a CSV grid open side by side in splits](docs/screenshots/preview.png)
 
 `open` shows these files inside the terminal. Press `q` to close any preview.
 
@@ -173,7 +173,7 @@ Open Settings with `Cmd+,` to adjust the window. Run `./start --norc` to start w
 
 ## Shortcuts
 
-`Space f` means press `Space`, then `f`. See [all shortcuts](shortcuts.md) for the complete list.
+`Space f` means press `Space`, then `f`. See [all shortcuts](docs/shortcuts.md) for the complete list.
 
 ### Window
 
