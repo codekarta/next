@@ -69,6 +69,18 @@ After installing, you can use Next in two ways:
 
 The installers are not signed yet. If macOS blocks the app, choose **Open Anyway** in System Settings under Privacy & Security. On Windows, choose **More info** and **Run anyway**.
 
+### Updates
+
+Next checks for a new release once a day. On macOS and for portable Linux installs, it installs the update in the background and you get it the next time you start Next. Installs from a `.deb` or `.rpm`, including Windows through WSL, need your password, so Next tells you at the prompt and you run `next --update`.
+
+| Command | What it does |
+|---|---|
+| `next --check-update` | Check whether a newer version exists |
+| `next --update` | Install the newest version |
+| `next --auto-update on` | Install updates automatically (the default) |
+| `next --auto-update notify` | Only tell you about updates |
+| `next --auto-update off` | Stop checking for updates |
+
 ## Usage
 
 ### Getting started

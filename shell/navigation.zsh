@@ -111,6 +111,7 @@ _terminal_precmd() {
   _location
   # A plain ls ends immediately above this prompt.
   [[ ${_listing_dir:-} == "$PWD" ]] || _rows=()
+  (( ! ${+functions[_terminal_update_precmd]} )) || _terminal_update_precmd
 }
 _terminal_preexec() {
   [[ ${TERMINAL_NATIVE:-} != 1 ]] || _terminal_ran=1

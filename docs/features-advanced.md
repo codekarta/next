@@ -138,3 +138,5 @@ These features go beyond a plain shell. Several also work in an external termina
 133. Open help for the current view with F1 or the `?` button in `files`, and with `:help` in the editor. Closing help returns to where you were.
 134. See the selected terminal theme behind `files`, the editor, previews, and help, with bars, highlights, and text shaded to suit it.
 135. Resize the Markdown split by dragging a wider, highlighted divider or with `Space <` and `Space >` in the editor and `Shift+Left` and `Shift+Right` in the preview. Double-click the divider, or press `Space =` in the editor or `=` in the preview, to reset it.
+136. Run `next --check-update` to see whether a newer release exists and `next --update` to install it. Downloads use `curl` and are checked against the release's SHA-256 checksums.
+137. Get updates automatically. Installed copies check once a day in the background, install the update on macOS and for portable Linux installs, and show a one-line notice at the prompt. Installs that need a password, such as `.deb` and `.rpm`, announce the update instead. Change this with `next --auto-update on`, `notify`, or `off`.

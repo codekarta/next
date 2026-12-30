@@ -27,6 +27,7 @@ cask "next-terminal" do
   desc "Clickable terminal with a file browser, editor and document previews"
   homepage "$repo"
 
+  auto_updates true
   depends_on arch: :arm64
   depends_on macos: :sequoia
 

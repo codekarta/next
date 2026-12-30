@@ -74,9 +74,29 @@ sign_in() {
   gh auth status --hostname github.com >/dev/null 2>&1 || die "GitHub sign-in did not finish"
 }
 
+# Prints the newest released commit behind $rel, or $rel when there is none.
+last_released() {
+  tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$rel" 2>/dev/null) || tag=
+  if [ -n "$tag" ]; then git rev-parse "$tag^{commit}"; else echo "$rel"; fi
+}
+
+stop_run() {
+  say "Stopping the unfinished release run $1"
+  gh run cancel "$1" --repo "$repo" >/dev/null 2>&1 || :
+  i=0
+  while [ "$(gh api "repos/$repo/actions/runs/$1" --jq '"\(.status) \(.conclusion // "none")"' | cut -d' ' -f1)" != completed ]; do
+    i=$((i + 1))
+    [ "$i" != 12 ] || gh run cancel "$1" --repo "$repo" --force >/dev/null 2>&1 || :
+    [ "$i" -lt 40 ] || die "run $1 did not stop"
+    pause
+  done
+}
+
 # Sets kind, title and writes $tmp/body for a new release of $head.
 prepare_notes() {
-  git log --no-merges --format=%s "$rel..$head" > "$tmp/subjects"
+  # Commits of an unfinished release belong in these notes too.
+  since=$(last_released)
+  git log --no-merges --format=%s "$since..$head" > "$tmp/subjects"
   [ -s "$tmp/subjects" ] || git log --format=%s "$rel..$head" > "$tmp/subjects"
   count=$(wc -l < "$tmp/subjects" | tr -d ' ')
   sed 's/^/- /' "$tmp/subjects" > "$tmp/list"
@@ -287,14 +307,21 @@ main() {
   else
     sha=$rel
     old=$(active_run)
-    [ -z "$old" ] || die "an earlier release is still running. Wait for it or cancel it: https://github.com/$repo/actions/runs/$old"
+    if [ -n "$old" ] && github_ahead; then
+      die "an earlier release is about to publish. Wait for it: https://github.com/$repo/actions/runs/$old"
+    fi
     prepare_notes
     echo "Release Next $version ($kind) from $count commit$([ "$count" -eq 1 ] || echo s):"
     sed -n '1,10s/^/  /p' "$tmp/list"
     [ "$count" -le 10 ] || echo "  ... and $((count - 10)) more"
     echo "Title: $title"
     [ "$remote" = "$head" ] || echo "This also pushes your local commits to main."
+    [ -z "$old" ] || echo "This replaces the unfinished release at https://github.com/$repo/actions/runs/$old"
     confirm
+    if [ -n "$old" ]; then
+      ! github_ahead || die "the earlier release is about to publish. Wait for it: https://github.com/$repo/actions/runs/$old"
+      stop_run "$old"
+    fi
     merge_into_release
     planned=$(sh .github/release.sh plan "$sha")
     [ "$planned" = "$version" ] || echo "The version is now $planned."

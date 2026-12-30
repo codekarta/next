@@ -189,6 +189,11 @@ if [[ -f $_terminal_root/next ]]; then
   function next {
     if [[ ${1:-} == (--window|-w|--version|-V|--help|-h) ]]; then
       "$_terminal_root/next" "$@"
+    elif [[ ${1:-} == (--check-update|--update|--auto-update) ]]; then
+      "$_terminal_root/next" "$@"
+      local rc=$?
+      (( ! ${+_terminal_update_due} )) || _terminal_update_due=0
+      return $rc
     else
       print "You are already in Next. Use 'next --window' to open another window."
     fi
@@ -213,3 +218,7 @@ fi
 builtin source "$_terminal_root/shell/assistant.zsh"
 
 _terminal_help_hint
+
+if [[ -o interactive && -t 0 && -t 1 && -f $_terminal_root/update && -f $_terminal_root/VERSION && -r $_terminal_root/shell/update.zsh ]]; then
+  builtin source "$_terminal_root/shell/update.zsh"
+fi
