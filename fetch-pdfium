@@ -1,0 +1,76 @@
+#!/bin/zsh
+set -eu
+root=${0:A:h}
+dest=$root/view/vendor/pdfium
+stamp=$dest/VERSION
+tag=chromium/8244
+base="https://github.com/bblanchon/pdfium-binaries/releases/download/${tag}"
+
+os=$(uname -s)
+arch=$(uname -m)
+asset=""
+sha=""
+lib=""
+case "$os:$arch" in
+  Darwin:arm64)
+    asset=pdfium-mac-arm64.tgz
+    sha=507d694c4da611fd9209459644ec85742db0f134baed0fd547f349fa55b334e7
+    lib=lib/libpdfium.dylib
+    ;;
+  Darwin:x86_64)
+    asset=pdfium-mac-x64.tgz
+    sha=82611dfa1f07fb0115910d42c44c6a160736a05fdfa335dff521f50d2844c071
+    lib=lib/libpdfium.dylib
+    ;;
+  Linux:x86_64)
+    asset=pdfium-linux-x64.tgz
+    sha=ad5d71bf468039425f6022ddcb1e4e30059dba4f5b72c65a22cd1f9b4d9aff44
+    lib=lib/libpdfium.so
+    ;;
+  Linux:aarch64|Linux:arm64)
+    asset=pdfium-linux-arm64.tgz
+    sha=b9337879acbcac2d0369d7ff4b8d55a8bb6a32bfa1a77736743bcb5c2c64bfda
+    lib=lib/libpdfium.so
+    ;;
+  MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
+    asset=pdfium-win-x64.tgz
+    sha=10b05c6add7e0cdc5d675321b794215356c3ec48bff410c673d62a83538b798b
+    lib=bin/pdfium.dll
+    ;;
+  MINGW*:aarch64|MSYS*:aarch64|CYGWIN*:aarch64|MINGW*:arm64|MSYS*:arm64)
+    asset=pdfium-win-arm64.tgz
+    sha=37347f9f655fcf70ffcd2c90c1c09a929d6749c46fb6d371363f1aa82eca0a42
+    lib=bin/pdfium.dll
+    ;;
+  *)
+    print -u2 "No PDFium binary for $os $arch"
+    exit 1
+    ;;
+esac
+
+if [[ -f $stamp && $(<$stamp) == "$tag $asset" && -f $dest/lib/${lib:t} ]]; then
+  exit 0
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "$tmp/$asset" "$base/$asset"
+if command -v shasum >/dev/null; then
+  got=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')
+elif command -v sha256sum >/dev/null; then
+  got=$(sha256sum "$tmp/$asset" | awk '{print $1}')
+else
+  print -u2 "Need shasum or sha256sum to verify PDFium"
+  exit 1
+fi
+[[ $got == $sha ]] || { print -u2 "PDFium checksum mismatch for $asset"; exit 1 }
+
+tar -tzf "$tmp/$asset" >/dev/null
+mkdir -p "$tmp/extract" "$dest/lib"
+tar -xzf "$tmp/$asset" -C "$tmp/extract"
+rm -rf "$dest/include" "$dest/licenses"
+cp -R "$tmp/extract/include" "$dest/include"
+cp "$tmp/extract/LICENSE" "$dest/LICENSE"
+[[ -d $tmp/extract/licenses ]] && cp -R "$tmp/extract/licenses" "$dest/licenses"
+cp "$tmp/extract/$lib" "$dest/lib/${lib:t}"
+print -r -- "$tag $asset" > "$stamp"

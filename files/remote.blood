@@ -1,0 +1,264 @@
+namespace files
+
+// Remote counterparts of the listing, search, and open checks in `model.blood`.
+
+pub fn remote_entry(move name: str, move path: str, a: Attrs, is_dir: bool, hidden: bool) -> Entry {
+    let kind = a.kind()
+    Entry {
+        name,
+        path,
+        kind: kind_of(kind, is_dir),
+        is_dir,
+        hidden,
+        size: if is_dir { 0 } else { a.size },
+        modified_ns: a.mtime_ns(),
+        exec: (kind is .File) && (a.mode & 0o111) != 0,
+    }
+}
+
+pub fn remote_load_dir(mut c: Sftp, dir: str) -> Vec<Entry> fails { std.sys.IoError } {
+    let listing = c.list(dir)?
+    let out = Vec.with_capacity<Entry>(listing.items.len())
+    for item in move listing.items {
+        let path = std.path.join(dir, item.name)
+        let kind = item.attrs.kind()
+        let is_dir = kind is .Dir
+        if kind is .Symlink {
+            is_dir = try { c.stat(path)?.kind() is .Dir } catch { std.sys.IoError { .. } => false }
+        }
+        let hidden = is_hidden_name(item.name)
+        out.push(remote_entry(item.name, path, item.attrs, is_dir, hidden))
+    }
+    out
+}
+
+pub struct Probe {
+    pub ask: OpenAsk = .Refuse,
+    pub size: u64 = 0,
+}
+
+/// Judges a remote file from its first bytes.
+pub fn remote_probe(mut c: Sftp, path: str) -> Probe fails { std.sys.IoError } {
+    let a = c.stat(path)?
+    if a.kind() is .Dir { return Probe { ask: .Open } }
+    if !(a.kind() is .File) { return Probe {} }
+    let head = c.read_head(path, 8192)?
+    let n = head.len()
+    // The cut may fall inside a character.
+    if n == 8192 && a.size > n {
+        let back = 0u64
+        while back < 3 && (head[n - 1] & 0xC0) == 0x80 {
+            n -= 1
+            back += 1
+        }
+        if head[n - 1] >= 0xC0 { n -= 1 }
+    }
+    Probe { ask: judge_open(path, (a.mode & 0o7777).to_u16(), head.view_of()[0..n]), size: a.size }
+}
+
+/// Search results for a tree that already carries metadata.
+pub fn remote_search_hits(tree: Vec<Entry>, query: str) -> Vec<Entry> {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let out = Vec.new<Entry>()
+    if query.len() == 0 { return out }
+    for entry in tree {
+        if !matches_query(entry, query, mut matcher) { continue }
+        out.push(entry.clone())
+        if out.len() >= SEARCH_MATCH_CAP { break }
+    }
+    out
+}
+
+/// Lists a tree on the server in one command. Output: "G", ignored paths, an empty
+/// record, then NUL-separated records of `mode size mtime ./path`.
+pub fn find_script(dir: str, show_hidden: bool) -> str {
+    let prune = if show_hidden { "-name .git" } else { "-name '.*' ! -name ." }
+    let script = r#"cd -- @DIR@ || exit 1
+if find . -maxdepth 0 -printf '' 2>/dev/null; then
+  style=gnu
+elif stat -f %p . >/dev/null 2>&1; then
+  style=bsd
+else
+  exit 3
+fi
+printf 'G\0'
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -c core.fsmonitor=false ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null
+fi
+printf '\0'
+if [ $style = gnu ]; then
+  find . -mindepth 1 \( @PRUNE@ \) -prune -o -printf '%y%m %s %T@ %p\0' 2>/dev/null
+else
+  find . -mindepth 1 \( @PRUNE@ \) -prune -o -exec stat -f '%p %z %m %N%n' {} + 2>/dev/null | tr '\n' '\0'
+fi
+exit 0
+"#
+    script.replace("@PRUNE@", prune).replace("@DIR@", sh_quote(dir))
+}
+
+fn parse_mode(text: str) -> Option<u32> {
+    if text.len() < 2 { return .None }
+    let kind: u32 = match text.byte(0) {
+        'f' => 0o100000,
+        'd' => 0o040000,
+        'l' => 0o120000,
+        '0' | '1' | '2' => 0,
+        _ => 0o010000,
+    }
+    let digits = if kind == 0 { text } else { text[1..text.len()] }
+    let bits = try { std.num.parse_u64_radix(digits, 8)? } catch { _ => return .None }
+    if bits > 0o777777 { return .None }
+    .Some(kind | bits.to_u32())
+}
+
+fn safe_rel(rel: str) -> bool {
+    if rel.len() == 0 || rel.starts_with("/") { return false }
+    for part in rel.split("/") {
+        if !safe_name(part) { return false }
+    }
+    true
+}
+
+fn is_ignored(ignored: Set<str>, rel: str) -> bool {
+    if ignored.len() == 0 { return false }
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' && ignored.contains_str(rel[0..i]) { return true }
+    }
+    ignored.contains_str(rel)
+}
+
+/// Reads the output of `find_script`. `.None` means the server could not list this way.
+pub fn parse_found(data: [u8], dir: str, show_hidden: bool) -> Option<Vec<Entry>> {
+    if data.len() < 3 || data[0] != 'G' || data[1] != 0 { return .None }
+    let ignored = Set.new<str>()
+    let out = Vec.new<Entry>()
+    let at = 2u64
+    let listing = false
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), 0)
+        if end >= data.len() { break }
+        let rec = try { std.text.from_utf8_slice(data[at..end])? } catch {
+            std.Malformed { .. } => {
+                at = end + 1
+                continue
+            },
+        }
+        at = end + 1
+        if !listing {
+            if rec.len() == 0 {
+                listing = true
+            } else if rec.ends_with("/") {
+                let _ = ignored.insert(rec[0..rec.len() - 1].clone())
+            } else {
+                let _ = ignored.insert(rec)
+            }
+            continue
+        }
+        let a = rec.find(" ") ?? 0
+        if a == 0 { continue }
+        let b = rec.find_from(" ", a + 1) ?? 0
+        if b == 0 { continue }
+        let c = rec.find_from(" ", b + 1) ?? 0
+        if c == 0 { continue }
+        let .Some(mode) = parse_mode(rec[0..a]) else { continue }
+        let size = std.num.parse_u64(rec[a + 1..b]) ?? 0
+        let stamp = rec[b + 1..c]
+        let secs = std.num.parse_u64(stamp[0..(stamp.find(".") ?? stamp.len())]) ?? 0
+        let full = rec[c + 1..rec.len()]
+        if !full.starts_with("./") { continue }
+        let rel = full[2..full.len()].clone()
+        if !safe_rel(rel) || is_ignored(ignored, rel) { continue }
+        let hidden = path_hidden(rel)
+        if hidden && !show_hidden { continue }
+        let attrs = Attrs { size, mode, mtime: std.num.min(secs, 4_294_967_295).to_u32() }
+        out.push(remote_entry(rel.clone(), std.path.join(dir, rel), attrs, attrs.kind() is .Dir, hidden))
+        if out.len() >= SEARCH_WALK_CAP { break }
+    }
+    if !listing { return .None }
+    .Some(out)
+}
+
+/// Runs a script on the server and collects its output until done or cancelled.
+pub fn remote_run(s: Session, script: str, limit: u64, m: Meter) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = session_command(s, false, sh_wrap(script))
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.new()
+    let cut = false
+    let problem: Option<std.sys.IoError> = .None
+    while true {
+        if m.stopped() {
+            problem = .Some(std.sys.io(.Other { code: 4 }, "cancelled"))
+            break
+        }
+        let n = try { child.read_stdout_within(mut out, 100_000_000)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut { continue }
+                problem = .Some(std.sys.IoError { kind, path })
+                break
+            },
+        }
+        if n == 0 { break }
+        if out.len() >= limit {
+            cut = true
+            break
+        }
+    }
+    if problem is .Some(e) {
+        std.sys.IoChild.abort(move child)
+        fail e.clone()
+    }
+    if cut {
+        std.sys.IoChild.abort(move child)
+        return out.into_vec()
+    }
+    let status = std.sys.IoChild.wait(move child)?
+    if status != (std.sys.Exit.Code { code: 0 }) { fail std.sys.io(.Other { code: 5 }, "remote command") }
+    out.into_vec()
+}
+
+/// Walks a tree over SFTP, breadth first, for servers without a usable `find`.
+pub fn remote_walk(mut c: Sftp, dir: str, show_hidden: bool, m: Meter) -> Vec<Entry> fails { std.sys.IoError } {
+    let out = Vec.new<Entry>()
+    let queue: Vec<str> = [""]
+    let i = 0u64
+    while i < queue.len() && out.len() < SEARCH_WALK_CAP {
+        m.check()?
+        let base = queue[i].clone()
+        i += 1
+        let here = if base.len() == 0 { dir.clone() } else { std.path.join(dir, base) }
+        let listing = try { c.list(here)? } catch {
+            std.sys.IoError { kind, path } => {
+                if base.len() == 0 || !c.alive() { fail std.sys.IoError { kind, path } }
+                continue
+            },
+        }
+        for item in listing.items {
+            if item.name == ".git" { continue }
+            let rel = if base.len() == 0 { item.name.clone() } else { "${base}/${item.name}" }
+            let hidden = path_hidden(rel)
+            if hidden && !show_hidden { continue }
+            let is_dir = item.attrs.kind() is .Dir
+            if is_dir { queue.push(rel.clone()) }
+            let path = std.path.join(dir, rel)
+            out.push(remote_entry(rel, path, item.attrs, is_dir, hidden))
+            m.add(1)
+            if out.len() >= SEARCH_WALK_CAP { break }
+        }
+    }
+    out
+}
+
+pub fn remote_load_tree(s: Session, dir: str, show_hidden: bool, m: Meter) -> Vec<Entry> needs { std.sys.Process } fails { std.sys.IoError } {
+    let data = try { remote_run(s, find_script(dir, show_hidden), 24_000_000, m)? } catch { std.sys.IoError { .. } => [] }
+    m.check()?
+    match parse_found(data, dir, show_hidden) {
+        .Some(found) => return found,
+        .None => (),
+    }
+    let c = Sftp.open(s)?
+    defer Sftp.close(move c)
+    remote_walk(mut c, dir, show_hidden, m)?
+}

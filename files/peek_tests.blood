@@ -1,0 +1,271 @@
+namespace files
+
+fn peek_state(root: str) -> State needs { std.sys.Fs } {
+    let s = State.blank(root.clone(), "")
+    refresh(mut s)
+    s.peek.loader = "/no/such/view"
+    s.peek.scratch = std.path.join(root, ".scratch")
+    s.ext_mod = terminal.MOD_CTRL
+    s.now = 1_000_000_000
+    size_peek(mut s, 120)
+    s
+}
+
+fn click_at(mut s: State, col: u32, row: u32, mods: u8) needs { std.sys.Fs } {
+    send(mut s, mouse(terminal.MOUSE_PRESS, col, row, mods))
+    send(mut s, mouse(terminal.MOUSE_RELEASE, col, row, mods))
+}
+
+fn feed(mut s: State, text: str) { accept_peek(mut s, std.bytes.of_str(text)) }
+
+test "a click previews beside the list and arrows follow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-peek-ui")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "dir"))?
+            std.sys.write_text(std.path.join(root, "a.txt"), "one")?
+            std.sys.write_text(std.path.join(root, "b.txt"), "two")?
+            let s = peek_state(root)
+            let app = tui.TestApp.new<Msg>(120, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert !peek_shown(s) && list_width(s) == 120
+
+            click_at(mut s, 5, 7, 0)
+            assert s.pending is .Stay && s.peek.kind is .Loading
+            assert s.peek.path.ends_with("a.txt") && !s.peek.delay
+            feed(mut s, "text 0 1 \nhello preview\n")
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.row(5).contains("a.txt") && app.row(5).contains("Name")
+            assert app.row(6).contains("hello preview") && app.row(6).contains("dir/")
+            assert app.contains("close preview")
+
+            // Clicks inside the pane leave the list alone.
+            click_at(mut s, 80, 8, 0)
+            assert s.table.selected == 1 && s.pending is .Stay
+
+            send(mut s, press(terminal.KEY_DOWN))
+            assert s.peek.path.ends_with("b.txt") && s.peek.wanted && s.peek.delay
+
+            // Dragging over the pane does not target the folder on that row.
+            send(mut s, mouse(terminal.MOUSE_PRESS, 5, 8, 0))
+            send(mut s, mouse(terminal.MOUSE_DRAG, 80, 6, 0))
+            assert s.drag.src.len() > 0 && s.drag.dest == ""
+            send(mut s, mouse(terminal.MOUSE_RELEASE, 80, 6, 0))
+
+            send(mut s, press(terminal.KEY_ESCAPE))
+            assert !peek_shown(s) && s.pending is .Stay
+
+            s.now += 1_000_000_000
+            click_at(mut s, 5, 7, 0)
+            s.now += 100_000_000
+            click_at(mut s, 5, 7, 0)
+            assert s.pending is .Open { .. }
+            s.pending = .Stay
+
+            click_at(mut s, 5, 6, 0)
+            assert s.dir.ends_with("dir") && !peek_shown(s)
+
+            let narrow = peek_state(root)
+            size_peek(mut narrow, 80)
+            click_at(mut narrow, 5, 7, 0)
+            assert narrow.pending is .Open { .. }
+            true
+        } catch { _ => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+fn shown_state() -> State {
+    let s = State.blank("/w", "")
+    s.entries = [sample("a.pdf", false)]
+    s.visible = [0]
+    s.peek.loader = "view"
+    s.width = 120
+    show_peek(mut s, sample("a.pdf", false), false)
+    size_peek(mut s, 120)
+    s.peek.wanted = false
+    s
+}
+
+test "previews scroll, turn pages, and release images" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        feed(mut s, "text 0 1 \n${std.text.repeat("line\n", 40)}")
+        send(mut s, mouse(terminal.MOUSE_SCROLL_DOWN, 80, 10, 0))
+        assert s.peek.top == 3
+        send(mut s, press(terminal.KEY_PAGE_DOWN))
+        assert s.peek.top == 14
+        for _ in 0..10 { send(mut s, press(terminal.KEY_PAGE_DOWN)) }
+        assert s.peek.top == 28
+
+        feed(mut s, "table 0 2 Sheet one\n${std.text.repeat("x", 200)}\n")
+        assert s.peek.label == "Sheet one"
+        send(mut s, mouse(terminal.MOUSE_SCROLL_RIGHT, 80, 10, 0))
+        assert s.peek.left == 8
+
+        s.peek.next_id = 0x0a0b40
+        feed(mut s, "kitty 20 8 0 3 Page 1 of 3\nIMAGE")
+        assert s.outbox == "IMAGE" && s.peek.label == "Page 1 of 3"
+        let app = tui.TestApp.new<Msg>(120, 20)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.ansi_str().contains("38;2;10;11;64")
+        assert app.ansi_str().contains(placeholder_row(1, 1))
+        send(mut s, press(terminal.KEY_PAGE_DOWN))
+        assert s.peek.page == 1 && s.peek.wanted
+        s.outbox = ""
+        let _ = on_msg(mut s, .ClosePeek)
+        assert s.outbox.contains("a=d,d=I") && !peek_shown(s)
+
+        let t = shown_state()
+        let data = std.bytes.of_str("blocks 2 1 0 1 \n")
+        for _ in 0..12 { data.push(200) }
+        accept_peek(mut t, data.view_of())
+        assert t.peek.kind is .Blocks
+        app.draw { mut v => draw(mut t, mut v) }
+        assert app.contains("▀▀")
+        feed(mut t, "blocks 2 1 0 1 \nshort")
+        assert t.peek.kind is .Note
+        feed(mut t, "")
+        assert t.peek.kind is .Note
+    }
+}
+
+test "long lines wrap and placeholder numbers match" {
+    let out: Vec<str> = []
+    wrap_into(mut out, "abcdefg", 3)
+    assert std.text.join(out, "|") == "abc|def|g"
+    assert skip_cells("abcdef", 2) == "cdef"
+    for i in 0..297u64 { assert ui.tokens.kitty_diacritic_index(DIACRITICS[i]) == .Some(i.to_u16()) }
+}
+
+fn job_args(words: [str]) -> Vec<u8> {
+    let args = std.bytes.Bytes.new()
+    for w in words {
+        args.push_str(w)
+        args.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move args)
+}
+
+test "background previews load, wait, and cancel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Job } {
+        let tmp = std.r#test.TempDir.with_prefix("files-peek-job")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.write_text(std.path.join(root, "a.txt"), "one")?
+            std.sys.write_text(std.path.join(root, "b.txt"), "two")?
+            let s = peek_state(root)
+            click_at(mut s, 5, 6, 0)
+            size_peek(mut s, 120)
+            pump_peek(mut s)
+            assert s.peek.kind is .Note && !s.peek.running
+
+            send(mut s, press(terminal.KEY_DOWN))
+            s.peek.loader = "/usr/bin/true"
+            pump_peek(mut s)
+            assert s.peek.wanted && !s.peek.running
+            s.now += PEEK_DELAY_NS
+            pump_peek(mut s)
+            assert s.peek.running
+            std.sys.write_text(std.path.join(s.peek.scratch, "out"), "text 0 1 \nloaded\n")?
+            for _ in 0..500 {
+                pump_peek(mut s)
+                if !s.peek.running { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert s.peek.kind is .Text && s.peek.lines[0] == "loaded"
+
+            assert Job.start(job_args(["/bin/sleep", "30"]).view_of()) == 1
+            s.peek.running = true
+            assert Job.running() == 1
+            close_peek(mut s)
+            pump_peek(mut s)
+            assert !s.peek.running && Job.running() == 0
+            true
+        } catch { _ => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "modified clicks and ctrl+o open externally" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        assert external_mod(true, true) == terminal.MOD_SUPER
+        assert external_mod(true, false) == terminal.MOD_ALT
+        assert external_mod(false, true) == terminal.MOD_CTRL
+        let tmp = std.r#test.TempDir.with_prefix("files-external")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let a = std.path.join(root, "a.txt")
+            let b = std.path.join(root, "b.sh")
+            std.sys.write_text(a, "one")?
+            std.sys.write_text(b, "echo hi")?
+            std.sys.write_text(std.path.join(root, "c"), "#!/bin/sh\n")?
+            std.sys.Fs.symlink("b.sh", std.path.join(root, "d.txt"))?
+            assert !external_risky(a) && external_risky(b)
+            assert external_risky(std.path.join(root, "c")) && external_risky(std.path.join(root, "d.txt"))
+
+            let s = peek_state(root)
+            click_at(mut s, 5, 6, terminal.MOD_CTRL)
+            assert s.launch == a && !peek_shown(s) && s.pending is .Stay
+            s.launch = ""
+
+            // A modified drag is still a drag.
+            drag_to(mut s, 6, 7, terminal.MOD_CTRL)
+            assert s.launch == "" && s.confirm_path == ""
+
+            click_at(mut s, 5, 7, terminal.MOD_CTRL)
+            assert s.launch == "" && s.confirm_external
+            let app = tui.TestApp.new<Msg>(120, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Open in external app?")
+            send(mut s, press(terminal.KEY_ENTER))
+            assert s.launch == b && s.pending is .Stay && !s.confirm_external
+            s.launch = ""
+
+            s.table.select(0, s.visible.len(), s.view_rows)
+            send(mut s, terminal.Event.Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+            assert s.launch == a
+            s.launch = ""
+
+            s.token = "abcd"
+            s.ext_mod = terminal.MOD_SUPER
+            let _ = wire(mut s, "abcd;ext")
+            assert s.launch == a && s.pending is .Stay
+            s.launch = ""
+            let app2 = tui.TestApp.new<Msg>(120, 24)
+            route(mut app2, mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_SUPER, kind: terminal.KEY_PRESS })
+            assert s.launch == a && s.pending is .Stay
+            s.launch = ""
+            let _ = wire(mut s, "abcd;ext;6;5")
+            assert s.launch == a
+            let _ = wire(mut s, "abcd;ext;7;5")
+            assert s.confirm_external
+            s.launch = ""
+            let _ = wire(mut s, "abcd;ext")
+            assert s.confirm_external && s.launch == ""
+            let _ = on_msg(mut s, .CancelOpen)
+            assert !s.confirm_external && s.confirm_path == ""
+            true
+        } catch { _ => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "styled previews draw text and pictures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        feed(mut s, "rich 3 720897 1 1710886\n\u{1f}255,16777216,1,Hello, world\n\n\u{1f}720897,0,16,4\nIMAGE")
+        assert s.peek.kind is .Rich && s.peek.lines.len() == 3 && s.outbox == "IMAGE"
+        let app = tui.TestApp.new<Msg>(120, 20)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("Hello, world")
+        assert app.ansi_str().contains(placeholder_row(0, 1))
+        s.outbox = ""
+        let _ = on_msg(mut s, .ClosePeek)
+        assert s.outbox.contains("i=720897")
+    }
+}

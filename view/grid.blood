@@ -1,0 +1,423 @@
+namespace view
+
+// Rows above the cells: title, selected value, column letters. One tab row sits below.
+const GRID_TOP: u64 = 3
+const GRID_CHROME: u64 = 4
+
+const INK_BAR: str = "\u{1b}[0;1;38;5;210;48;5;236m"
+const INK_QUIET: str = "\u{1b}[0;38;5;245m"
+const INK_HEAD: str = "\u{1b}[0;38;5;250;48;5;236m"
+const INK_MARK: str = "\u{1b}[0;1;38;5;210;48;5;238m"
+const INK_PICK: str = "\u{1b}[0;1;7m"
+const INK_LINE: str = "\u{1b}[0;38;5;240m"
+const INK_OFF: str = "\u{1b}[0m"
+
+pub struct Grid {
+    pub title: str,
+    pub sheets: Vec<Sheet>,
+    pub sheet: u64 = 0,
+    pub row: u64 = 0,
+    pub col: u64 = 0,
+    pub top: u64 = 0,
+    pub left: u64 = 0,
+    pub cols: u64 = 80,
+    pub lines: u64 = 24,
+    pub can_draw: bool = false,
+    pub note: str = "",
+}
+
+pub fn col_name(col: u64) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out = ""
+    let n = col + 1
+    while n > 0 {
+        let at = (n - 1) % 26
+        out = "${letters[at..at + 1]}${out}"
+        n = (n - 1) / 26
+    }
+    out
+}
+
+/// `text` cut to at most `width` cells, ending in an ellipsis when cut.
+fn cut_cells(text: str, width: u64) -> str {
+    if std.text.str_width(text) <= width { return text.clone() }
+    if width == 0 { return "" }
+    let used = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let cl = std.text.cluster_at(text, i)
+        if used + cl.width + 1 > width { break }
+        used += cl.width
+        i = cl.end
+    }
+    "${text[0..i]}…"
+}
+
+fn fit_line(text: str, width: u64, right: bool) -> str {
+    let body = cut_cells(text, width)
+    let used = std.text.str_width(body)
+    let pad = std.text.repeat(" ", if width > used { width - used } else { 0 })
+    if right { "${pad}${body}" } else { "${body}${pad}" }
+}
+
+fn grid_body(g: Grid) -> u64 { if g.lines > GRID_CHROME { g.lines - GRID_CHROME } else { 1 } }
+
+fn grid_gutter(g: Grid) -> u64 {
+    std.num.max("${g.sheets[g.sheet].height}".len(), 3) + 2
+}
+
+fn grid_span(g: Grid) -> u64 {
+    let gutter = grid_gutter(g)
+    if g.cols > gutter { g.cols - gutter } else { 1 }
+}
+
+/// Cells a column takes, including one space on each side and the divider.
+fn col_span(g: Grid, col: u64) -> u64 {
+    std.num.min(g.sheets[g.sheet].widths[col] + 3, std.num.max(grid_span(g), 4))
+}
+
+fn sub_floor(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+fn grid_follow(mut g: Grid) {
+    let height = g.sheets[g.sheet].height
+    let width = g.sheets[g.sheet].width
+    g.row = std.num.min(g.row, sub_floor(height, 1))
+    g.col = std.num.min(g.col, sub_floor(width, 1))
+    let body = grid_body(g)
+    if g.row < g.top { g.top = g.row }
+    if g.row >= g.top + body { g.top = g.row - body + 1 }
+    g.top = std.num.min(g.top, sub_floor(height, body))
+    if width == 0 {
+        g.left = 0
+        return
+    }
+    if g.col < g.left { g.left = g.col }
+    // The leftmost column from which the selected one still fits.
+    let span = grid_span(g)
+    let first = g.col
+    let used = col_span(g, g.col)
+    while first > g.left && used + col_span(g, first - 1) <= span {
+        first -= 1
+        used += col_span(g, first)
+    }
+    g.left = first
+}
+
+fn grid_switch(mut g: Grid, sheet: u64) {
+    if sheet == g.sheet || sheet >= g.sheets.len() { return }
+    g.sheet = sheet
+    g.row = 0
+    g.col = 0
+    g.top = 0
+    g.left = 0
+}
+
+fn tab_label(g: Grid, i: u64) -> str { " ${cut_cells(g.sheets[i].name, 24)} " }
+
+/// First tab shown, chosen so the active tab is always visible.
+fn first_tab(g: Grid) -> u64 {
+    let first = g.sheet
+    let used = std.text.str_width(tab_label(g, first)) + 1
+    while first > 0 {
+        let w = std.text.str_width(tab_label(g, first - 1)) + 1
+        if used + w > g.cols { break }
+        used += w
+        first -= 1
+    }
+    first
+}
+
+fn grid_scroll(mut g: Grid, down: bool, by: u64) {
+    let body = grid_body(g)
+    let limit = sub_floor(g.sheets[g.sheet].height, body)
+    g.top = if down { std.num.min(g.top + by, limit) } else { sub_floor(g.top, by) }
+    g.row = std.num.clamp(g.row, g.top, g.top + body - 1)
+}
+
+fn grid_pan(mut g: Grid, right: bool) {
+    let width = g.sheets[g.sheet].width
+    if width == 0 { return }
+    if right {
+        if g.left + 1 < width { g.left += 1 }
+        if g.col < g.left { g.col = g.left }
+    } else {
+        g.left = sub_floor(g.left, 1)
+        let used = 0u64
+        let last = g.left
+        while last < width && (last == g.left || used + col_span(g, last) <= grid_span(g)) {
+            used += col_span(g, last)
+            last += 1
+        }
+        if g.col >= last { g.col = last - 1 }
+    }
+}
+
+fn grid_click(mut g: Grid, x: u64, y: u64) {
+    if y + 1 == g.lines {
+        let at = 0u64
+        for i in first_tab(g)..g.sheets.len() {
+            let w = std.text.str_width(tab_label(g, i))
+            if x >= at && x < at + w {
+                grid_switch(mut g, i)
+                return
+            }
+            at += w + 1
+        }
+        return
+    }
+    let body = grid_body(g)
+    if y < GRID_TOP || y >= GRID_TOP + body { return }
+    let row = g.top + y - GRID_TOP
+    if row >= g.sheets[g.sheet].height { return }
+    g.row = row
+    let at = grid_gutter(g)
+    for c in g.left..g.sheets[g.sheet].width {
+        if at >= g.cols { break }
+        let w = col_span(g, c)
+        if x >= at && x < at + w {
+            g.col = c
+            return
+        }
+        at += w
+    }
+}
+
+/// Applies one event. Returns 0 to close, 2 for drawn pages, or -1 to stay.
+pub fn grid_event(mut g: Grid, ev: terminal.Event) -> i32 {
+    let body = grid_body(g)
+    let count = g.sheets.len()
+    if ev is .Mouse { kind, button, col, row, mods, .. } {
+        let sideways = (mods & terminal.MOD_SHIFT) != 0
+        if kind == terminal.MOUSE_SCROLL_UP {
+            if sideways { grid_pan(mut g, false) } else { grid_scroll(mut g, false, 3) }
+        } else if kind == terminal.MOUSE_SCROLL_DOWN {
+            if sideways { grid_pan(mut g, true) } else { grid_scroll(mut g, true, 3) }
+        } else if kind == terminal.MOUSE_SCROLL_LEFT {
+            grid_pan(mut g, false)
+        } else if kind == terminal.MOUSE_SCROLL_RIGHT {
+            grid_pan(mut g, true)
+        } else if kind == terminal.MOUSE_PRESS && button == 0 {
+            grid_click(mut g, col.to_u64(), row.to_u64())
+        } else {
+            return -1
+        }
+        g.note = ""
+        grid_follow(mut g)
+        return -1
+    }
+    let .Key { code, mods, kind, .. } = ev else { return -1 }
+    if kind == terminal.KEY_RELEASE { return -1 }
+    if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return -1 }
+    g.note = ""
+    if (mods & terminal.MOD_CTRL) != 0 {
+        if code == 'c' { return 0 }
+        if code == 'd' || code == 'f' { g.row += body }
+        if code == 'u' || code == 'b' { g.row = sub_floor(g.row, body) }
+        grid_follow(mut g)
+        return -1
+    }
+    let back_tab = code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0
+    if code == 'q' || code == 'Q' || code == terminal.KEY_ESCAPE { return 0 }
+    if code == 't' || code == 'T' {
+        if g.can_draw { return 2 }
+    } else if back_tab || code == '[' || code == 'p' {
+        grid_switch(mut g, (g.sheet + count - 1) % count)
+    } else if code == terminal.KEY_TAB || code == ']' || code == 'n' {
+        grid_switch(mut g, (g.sheet + 1) % count)
+    } else if code == 'j' || code == terminal.KEY_DOWN || code == terminal.KEY_ENTER {
+        g.row += 1
+    } else if code == 'k' || code == terminal.KEY_UP {
+        g.row = sub_floor(g.row, 1)
+    } else if code == 'l' || code == terminal.KEY_RIGHT {
+        g.col += 1
+    } else if code == 'h' || code == terminal.KEY_LEFT {
+        g.col = sub_floor(g.col, 1)
+    } else if code == ' ' || code == terminal.KEY_PAGE_DOWN {
+        g.row += body
+    } else if code == 'b' || code == terminal.KEY_PAGE_UP {
+        g.row = sub_floor(g.row, body)
+    } else if code == 'g' {
+        g.row = 0
+    } else if code == 'G' {
+        g.row = g.sheets[g.sheet].height
+    } else if code == '0' || code == terminal.KEY_HOME {
+        g.col = 0
+    } else if code == '$' || code == terminal.KEY_END {
+        g.col = g.sheets[g.sheet].width
+    }
+    grid_follow(mut g)
+    -1
+}
+
+fn put_at(mut out: str, y: u64) { out.push("\u{1b}[${y + 1};1H") }
+
+fn grid_header(g: Grid) -> str {
+    let keys = ""
+    if g.sheets.len() > 1 { keys.push("Tab sheet   ") }
+    if g.can_draw { keys.push("t pages   ") }
+    keys.push("q close ")
+    let s = g.sheets[g.sheet]
+    let size = "${s.height}×${s.width}"
+    let more = if s.truncated { " (partial)" } else { "" }
+    let left = " Sheet  ${g.title}  ${size}${more}  "
+    let kw = std.text.str_width(keys)
+    if g.cols < kw + 20 { return fit_line(left, g.cols, false) }
+    "${fit_line(left, g.cols - kw, false)}${keys}"
+}
+
+pub fn grid_frame(g: Grid) -> str {
+    let out = "\u{1b}[?2026h\u{1b}[?25l\u{1b}[?7l\u{1b}[0m\u{1b}[2J"
+    put_at(mut out, 0)
+    out.push("${INK_BAR}${grid_header(g)}${INK_OFF}")
+    let s = g.sheets[g.sheet]
+    put_at(mut out, 1)
+    if g.note.len() > 0 {
+        out.push(cut_cells(" ${g.note}", g.cols))
+    } else if s.height > 0 {
+        let label = " ${col_name(g.col)}${g.row + 1} "
+        out.push("\u{1b}[1m${cut_cells(label, g.cols)}${INK_OFF}")
+        let rest = sub_floor(g.cols, label.len() + 2)
+        if rest > 0 { out.push("${INK_LINE}│ ${INK_OFF}${cut_cells(cell_text(s, g.row, g.col), rest)}") }
+    }
+    if s.height == 0 || s.width == 0 {
+        put_at(mut out, GRID_TOP)
+        out.push("${INK_QUIET}${cut_cells(" This sheet is empty", g.cols)}${INK_OFF}")
+    } else if g.cols > grid_gutter(g) + 3 {
+        let gutter = grid_gutter(g)
+        // Visible columns and the width each one gets; the last may be cut short.
+        let spans: Vec<u64> = Vec.new()
+        let used = 0u64
+        let room = g.cols - gutter
+        while g.left + spans.len() < s.width && room >= used + 4 {
+            let w = std.num.min(col_span(g, g.left + spans.len()), room - used)
+            spans.push(w)
+            used += w
+        }
+        put_at(mut out, 2)
+        out.push("${INK_HEAD}${std.text.repeat(" ", gutter)}")
+        for k in 0..spans.len() {
+            let c = g.left + k
+            let inner = spans[k] - 1
+            let name = cut_cells(col_name(c), inner)
+            let before = (inner - name.len()) / 2
+            let ink = if c == g.col { INK_MARK } else { INK_HEAD }
+            out.push("${ink}${std.text.repeat(" ", before)}${fit_line(name, inner - before, false)} ")
+        }
+        out.push(INK_OFF)
+        let end = std.num.min(g.top + grid_body(g), s.height)
+        for r in g.top..end {
+            put_at(mut out, GRID_TOP + r - g.top)
+            let ink = if r == g.row { INK_MARK } else { INK_HEAD }
+            out.push("${ink}${fit_line("${r + 1}", gutter - 1, true)} ${INK_OFF}")
+            let slot = row_slot(s, r)
+            for k in 0..spans.len() {
+                let c = g.left + k
+                let inner = spans[k] - 3
+                let body = if slot < s.rows.len() {
+                    let at = cell_slot(s.rows[slot], c)
+                    if at < s.rows[slot].cells.len() {
+                        fit_line(s.rows[slot].cells[at].text, inner, s.rows[slot].cells[at].numeric)
+                    } else {
+                        std.text.repeat(" ", inner)
+                    }
+                } else {
+                    std.text.repeat(" ", inner)
+                }
+                if r == g.row && c == g.col {
+                    out.push("${INK_PICK} ${body} ${INK_OFF}")
+                } else {
+                    out.push(" ${body} ")
+                }
+                out.push("${INK_LINE}│${INK_OFF}")
+            }
+        }
+    }
+    if g.lines > GRID_TOP {
+        put_at(mut out, g.lines - 1)
+        let used = 0u64
+        for i in first_tab(g)..g.sheets.len() {
+            let label = tab_label(g, i)
+            let w = std.text.str_width(label)
+            if used >= g.cols { break }
+            let ink = if i == g.sheet { INK_MARK } else { INK_HEAD }
+            out.push("${ink}${cut_cells(label, g.cols - used)}${INK_OFF}")
+            used += w
+            if used < g.cols { out.push(" ") }
+            used += 1
+        }
+    }
+    out.push("\u{1b}[?7h\u{1b}[?2026l")
+    out
+}
+
+
+pub fn grid_resize(mut g: Grid, size: terminal.Winsize) {
+    g.cols = if size.ws_col == 0 { 80 } else { size.ws_col.to_u64() }
+    g.lines = if size.ws_row == 0 { 24 } else { size.ws_row.to_u64() }
+    grid_follow(mut g)
+}
+
+@derive(std.Eq, Copy)
+struct Spot {
+    sheet: u64,
+    row: u64,
+    col: u64,
+    top: u64,
+    left: u64,
+    note: u64,
+}
+
+fn grid_spot(g: Grid) -> Spot {
+    Spot { sheet: g.sheet, row: g.row, col: g.col, top: g.top, left: g.left, note: g.note.len() }
+}
+
+/// Applies a batch of input, reporting whether anything visible changed.
+pub fn grid_input(mut g: Grid, mut keys: terminal.InputStream, mut rx: std.bytes.Bytes, report: bool, now: u64, mut dirty: bool, mut resized: bool) -> i32 {
+    loop {
+        let ev = if report { terminal.decode_host_report(mut keys, rx.view_of(), now) } else { terminal.decode(mut keys, rx.view_of(), now) }
+        if ev is terminal.Event.None { break }
+        if ev is .Resize { .. } {
+            resized = true
+            if keys.cursor.resumed { dirty = true }
+            continue
+        }
+        let before = grid_spot(g)
+        let exit = grid_event(mut g, ev)
+        if exit >= 0 { return exit }
+        if before != grid_spot(g) { dirty = true }
+    }
+    terminal.compact_input(mut keys, mut rx)
+    -1
+}
+
+pub fn run_grid(mut g: Grid) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let host = terminal.Host.open()
+    defer terminal.Host.close(move host)
+    if !host.is_tty() { return 1 }
+    let size = host.size()
+    grid_resize(mut g, size)
+    let _ = host.write(std.bytes.of_str(grid_frame(g)))
+    let buf = Vec.filled<u8>(1024, 0)
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let deadline = keys.wait_deadline(0)
+        host.sync_input_deadline(deadline)
+        let n = host.read(deadline, mut buf)
+        if n < 0 { return 1 }
+        rx.push_bytes(buf.view_of()[0..n.to_u64()])
+        let dirty = false
+        let resized = false
+        let exit = grid_input(mut g, mut keys, mut rx, host.last_read_was_report(), host.now(), mut dirty, mut resized)
+        if exit >= 0 { return exit }
+        if resized {
+            let now_size = host.size()
+            if now_size != size {
+                size = now_size
+                grid_resize(mut g, size)
+                dirty = true
+            }
+        }
+        if dirty { let _ = host.write(std.bytes.of_str(grid_frame(g))) }
+    }
+}

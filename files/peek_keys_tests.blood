@@ -1,0 +1,117 @@
+namespace files
+
+fn chord_ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "space and cmd+p or ctrl+p toggle the preview" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        s.tree_ready = true
+        close_peek(mut s)
+        let app = tui.TestApp.new<Msg>(120, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("space/ctrl+p")
+
+        route(mut app, mut s, press(' '))
+        assert peek_shown(s) && s.peek.path == "/w/a.pdf" && !s.peek.delay && s.peek.cols == 63
+        assert s.search.text() == ""
+        send(mut s, terminal.Event.Key { code: ' ', mods: 0, kind: terminal.KEY_REPEAT })
+        assert peek_shown(s)
+        route(mut app, mut s, press(' '))
+        assert !peek_shown(s)
+
+        // While searching, Space types and the chord still toggles.
+        let _ = s.search.insert("a")
+        route(mut app, mut s, chord_ev('p', terminal.MOD_CTRL))
+        assert peek_shown(s)
+        route(mut app, mut s, chord_ev('p', terminal.MOD_CTRL))
+        assert !peek_shown(s)
+        route(mut app, mut s, chord_ev('p', terminal.MOD_CTRL))
+        assert peek_shown(s) && !is_peek_key(s, press(' '))
+        route(mut app, mut s, press(' '))
+        assert s.search.text() == "a "
+        s.entries = [sample("a.pdf", false)]
+        s.visible = [0]
+
+        s.cmd_rename = true
+        route(mut app, mut s, chord_ev('p', terminal.MOD_CTRL))
+        assert !peek_shown(s)
+        for ev in app.feed_bytes(std.bytes.of_str("\u{1b}[112;9u")) { route(mut app, mut s, ev) }
+        assert peek_shown(s)
+
+        close_peek(mut s)
+        s.search.clear()
+        size_peek(mut s, 80)
+        send(mut s, press(' '))
+        assert !peek_shown(s) && s.notice.contains("90 columns") && s.pending is .Stay
+    }
+}
+
+test "the divider resizes the preview and remembers its share" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        s.now = 1_000_000_000
+        feed(mut s, "text 0 1 \n${std.text.repeat("x", 100)}\n${std.text.repeat("line\n", 20)}")
+        let app = tui.TestApp.new<Msg>(120, 20)
+        route(mut app, mut s, mouse(terminal.MOUSE_MOVE, 54, 10, 0))
+        app.draw { mut v => draw(mut s, mut v) }
+        assert s.peek.hover_edge && app.contains("┃")
+
+        // Grabbing beside the line keeps the same offset.
+        route(mut app, mut s, mouse(terminal.MOUSE_PRESS, 55, 10, 0))
+        route(mut app, mut s, mouse(terminal.MOUSE_DRAG, 41, 12, 0))
+        assert list_width(s) == 40 && s.peek.cols == 77 && s.drag.src == ""
+        route(mut app, mut s, mouse(terminal.MOUSE_RELEASE, 41, 12, 0))
+        assert !s.peek.resizing && peek_shown(s)
+
+        for ev in app.feed_bytes(std.bytes.of_str("\u{1b}[1;2D")) { route(mut app, mut s, ev) }
+        assert list_width(s) == 36 && s.dir == "/w"
+        route(mut app, mut s, chord_ev(terminal.KEY_RIGHT, terminal.MOD_SHIFT))
+        assert list_width(s) == 40
+
+        send(mut s, press(terminal.KEY_ESCAPE))
+        send(mut s, press(' '))
+        assert list_width(s) == 40
+        size_peek(mut s, 180)
+        assert list_width(s) == 60
+        size_peek(mut s, 120)
+
+        for _ in 0..40 { send(mut s, chord_ev(terminal.KEY_LEFT, terminal.MOD_SHIFT)) }
+        assert list_width(s) == LIST_MIN_COLS
+        for _ in 0..40 { send(mut s, chord_ev(terminal.KEY_RIGHT, terminal.MOD_SHIFT)) }
+        assert list_width(s) == 120 - PEEK_MIN_COLS
+
+        // Widening the preview pulls a scrolled view back in range.
+        let long = "${std.text.repeat("x", 60)}\n"
+        feed(mut s, "text 0 1 \n${std.text.repeat(long, 20)}")
+        scroll_peek(mut s, true, 1000)
+        assert s.peek.top == 48
+        click_at(mut s, 88, 10, 0)
+        s.now += 100_000_000
+        click_at(mut s, 88, 10, 0)
+        assert list_width(s) == 54 && !s.peek.resizing && s.peek.top == 8
+
+        // A lost release ends the resize.
+        s.now += 1_000_000_000
+        send(mut s, mouse(terminal.MOUSE_PRESS, 54, 10, 0))
+        send(mut s, mouse(terminal.MOUSE_MOVE, 70, 10, 0))
+        assert !s.peek.resizing
+    }
+}
+
+test "images refit after the divider is released" {
+    provide { std.sys.SystemFs, Job } {
+        let s = shown_state()
+        feed(mut s, "kitty 20 8 0 1 \nIMAGE")
+        s.peek.made_cols = s.peek.cols
+        s.peek.made_rows = s.peek.rows
+        send(mut s, mouse(terminal.MOUSE_PRESS, 54, 10, 0))
+        send(mut s, mouse(terminal.MOUSE_DRAG, 44, 10, 0))
+        pump_peek(mut s)
+        assert !s.peek.wanted
+        send(mut s, mouse(terminal.MOUSE_RELEASE, 44, 10, 0))
+        pump_peek(mut s)
+        assert s.peek.wanted && s.peek.delay
+    }
+}

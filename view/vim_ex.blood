@@ -1,0 +1,744 @@
+namespace view
+
+fn open_cmd(mut ed: Editor, kind: u32, init: str) {
+    ed.cmd_back = ed.mode
+    ed.cmd_kind = kind
+    ed.cmd = init.clone()
+    ed.cmd_at = init.len()
+    ed.cmd_origin = cur(ed)
+    ed.cmd_scroll = ed.scroll
+    ed.comp = []
+    ed.hist_at = if kind == 58 { ed.cmd_hist.len() } else { ed.search_hist.len() }
+    ed.mode = .Command
+    if kind != 58 {
+        ed.saved_query = ed.find.query.clone()
+        ed.saved_shown = ed.find.shown
+    }
+}
+
+fn close_cmd(mut ed: Editor, restore: bool) {
+    if !(ed.mode is .Command) { return }
+    ed.mode = ed.cmd_back
+    ed.comp = []
+    if ed.cmd_kind != 58 {
+        ed.row = ed.cmd_origin.r
+        ed.col = ed.cmd_origin.c
+        ed.scroll = ed.cmd_scroll
+        let q = ed.saved_query.clone()
+        set_query(mut ed, move q)
+        ed.find.shown = ed.saved_shown
+    }
+    if restore { ed.pend = Pending {} }
+    clamp_cursor(mut ed)
+}
+
+fn inc_search(mut ed: Editor) {
+    if ed.cmd_kind == 58 { return }
+    let q = if ed.cmd.len() == 0 { Query {} } else { vim_query(ed, ed.cmd) }
+    set_query(mut ed, move q)
+    ed.find.shown = true
+    ed.scroll = ed.cmd_scroll
+    let o = ed.cmd_origin
+    ed.row = o.r
+    ed.col = o.c
+    if ed.find.hits.len() > 0 {
+        let i = next_hit(ed, o, ed.cmd_kind == 63, false)
+        let p = ed.find.hits[i].a
+        ed.row = p.r
+        ed.col = p.c
+    }
+}
+
+fn cmd_key(mut ed: Editor, k: u32) {
+    if k == terminal.KEY_ESCAPE || k == ctrl(99) { close_cmd(mut ed, true); return }
+    if k == terminal.KEY_ENTER {
+        let line = ed.cmd.clone()
+        let kind = ed.cmd_kind
+        close_cmd(mut ed, false)
+        if kind == 58 {
+            ed.pend = Pending {}
+            if line.len() > 0 {
+                ed.cmd_hist.retain { h => h != line }
+                ed.cmd_hist.push(line.clone())
+                run_ex(mut ed, line)
+            }
+            ed.changed = false
+            return
+        }
+        if line.len() > 0 {
+            ed.search_hist.retain { h => h != line }
+            ed.search_hist.push(line.clone())
+        }
+        begin_vim_search(mut ed, line, kind == 63)
+        let pd = ed.pend
+        ed.pend = Pending {}
+        do_motion(mut ed, pd, 110)
+        return
+    }
+    if k == terminal.KEY_TAB || k == K_STAB {
+        if ed.cmd_kind == 58 { complete_cmd(mut ed, k == K_STAB) }
+        return
+    }
+    ed.comp = []
+    if k == terminal.KEY_UP || k == terminal.KEY_DOWN || k == ctrl(112) || k == ctrl(110) {
+        let up = k == terminal.KEY_UP || k == ctrl(112)
+        let len = if ed.cmd_kind == 58 { ed.cmd_hist.len() } else { ed.search_hist.len() }
+        if up && ed.hist_at > 0 { ed.hist_at -= 1 } else if !up && ed.hist_at < len { ed.hist_at += 1 } else { return }
+        let i = ed.hist_at
+        ed.cmd = if i >= len { "" } else if ed.cmd_kind == 58 { ed.cmd_hist[i].clone() } else { ed.search_hist[i].clone() }
+        ed.cmd_at = ed.cmd.len()
+        inc_search(mut ed)
+        return
+    }
+    if k == terminal.KEY_BACKSPACE && ed.cmd.len() == 0 { close_cmd(mut ed, true); return }
+    if k == ctrl(114) {
+        field_insert(mut ed.cmd, mut ed.cmd_at, reg_get(ed, 0).text)
+        inc_search(mut ed)
+        return
+    }
+    if field_key(mut ed.cmd, mut ed.cmd_at, k) { inc_search(mut ed) }
+}
+
+fn ex_names() -> Vec<str> {
+    ["write", "quit", "wq", "xit", "edit", "substitute", "global", "vglobal", "delete", "yank", "move", "copy", "normal", "sort", "nohlsearch", "registers", "marks", "set", "undo", "redo", "join", "put", "jumps"]
+}
+
+fn opt_names() -> Vec<str> {
+    ["number", "nonumber", "relativenumber", "norelativenumber", "ignorecase", "noignorecase", "smartcase", "nosmartcase", "tabstop=", "shiftwidth=", "expandtab", "noexpandtab", "autoindent", "noautoindent", "scrolloff="]
+}
+
+fn completions(line: str) -> (str, Vec<str>) {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < line.len() && !is_alpha(cp_at(line, i)) {
+        if line.byte(i) == 39 { i += 1 }
+        i += 1
+    }
+    i = umin(i, line.len())
+    let word = tail(line, i)
+    let base = head(line, i)
+    let pool = ex_names()
+    if word.starts_with("set ") || word.starts_with("se ") {
+        let sp = (std.text.rfind(line, " ") ?? 0) + 1
+        base = head(line, sp)
+        word = tail(line, sp)
+        pool = opt_names()
+    } else if word.contains(" ") || word.contains("/") {
+        return (base, out)
+    }
+    for name in pool {
+        if name.starts_with(word) { out.push(name.clone()) }
+    }
+    (base, out)
+}
+
+fn complete_cmd(mut ed: Editor, back: bool) {
+    if ed.comp.len() == 0 {
+        let (base, list) = completions(ed.cmd)
+        if list.len() == 0 { return }
+        ed.comp = list
+        ed.comp_base = base
+        ed.comp_at = if back { ed.comp.len() - 1 } else { 0 }
+    } else {
+        let n = ed.comp.len()
+        ed.comp_at = if back { (ed.comp_at + n - 1) % n } else { (ed.comp_at + 1) % n }
+    }
+    ed.cmd = "${ed.comp_base}${ed.comp[ed.comp_at]}"
+    ed.cmd_at = ed.cmd.len()
+}
+
+// ---------- ranges ----------
+
+fn read_num(s: str, mut i: u64) -> u64 {
+    let v = 0u64
+    while is_digit(cp_at(s, i)) {
+        v = umin(v * 10 + (cp_at(s, i) - 48).to_u64(), 100000000)
+        i += 1
+    }
+    v
+}
+
+/// Reads one address. Returns a 1-based line number in `out`; `found` says whether one was present.
+fn read_addr(mut ed: Editor, s: str, mut i: u64, mut out: i64) -> bool {
+    let c = cp_at(s, i)
+    let here = ed.row.to_i64() + 1
+    let v = here
+    let found = true
+    if is_digit(c) {
+        v = read_num(s, mut i).to_i64()
+    } else if c == 46 {
+        i += 1
+    } else if c == 36 {
+        v = nlines(ed).to_i64()
+        i += 1
+    } else if c == 39 {
+        let m = cp_at(s, i + 1)
+        i = umin(i + 2, s.len())
+        let .Some(p) = mark_get(ed, m) else {
+            oops(mut ed, "Mark not set")
+            return false
+        }
+        v = p.r.to_i64() + 1
+    } else if c == 47 || c == 63 {
+        i += 1
+        let pat = read_delim(s, mut i, c)
+        begin_vim_search(mut ed, pat, c == 63)
+        let from = if c == 63 { pos(ed.row, 0) } else { pos(ed.row, llen(ed, ed.row)) }
+        let .Some(t) = search_target(mut ed, from, c == 63, 1) else { return false }
+        v = t.r.to_i64() + 1
+    } else if c != 43 && c != 45 {
+        found = false
+    }
+    while cp_at(s, i) == 43 || cp_at(s, i) == 45 {
+        let sign = cp_at(s, i)
+        i += 1
+        let d = if is_digit(cp_at(s, i)) { read_num(s, mut i).to_i64() } else { 1i64 }
+        v = if sign == 43 { v + d } else { v - d }
+    }
+    out = v
+    found
+}
+
+fn read_delim(s: str, mut i: u64, d: u32) -> str {
+    let out = ""
+    while i < s.len() {
+        let c = cp_at(s, i)
+        let e = nx(s, i)
+        if c == d { i = e; return out }
+        if c == 92 && e < s.len() {
+            let f = nx(s, e)
+            if cp_at(s, e) != d { out.push("\\") }
+            out.push(s[e..f])
+            i = f
+            continue
+        }
+        out.push(s[i..e])
+        i = e
+    }
+    out
+}
+
+fn abbrev(name: str, full: str, min: u64) -> bool {
+    name.len() >= min && full.starts_with(name)
+}
+
+fn run_ex(mut ed: Editor, line: str) {
+    let s = line.trim_start_view().clone()
+    let i = 0u64
+    while cp_at(s, i) == 58 || cp_at(s, i) == 32 { i += 1 }
+    if i >= s.len() { return }
+    let total_l = nlines(ed).to_i64()
+    let a = ed.row.to_i64() + 1
+    let b = a
+    let ranged = false
+    ed.failed = false
+    if cp_at(s, i) == 37 {
+        a = 1
+        b = total_l
+        ranged = true
+        i += 1
+    } else {
+        ranged = read_addr(mut ed, s, mut i, mut a)
+        if ed.failed { return }
+        b = a
+        while cp_at(s, i) == 44 || cp_at(s, i) == 59 {
+            i += 1
+            let _ = read_addr(mut ed, s, mut i, mut b)
+            if ed.failed { return }
+            ranged = true
+        }
+    }
+    while cp_at(s, i) == 32 { i += 1 }
+    if a > b { let t = a; a = b; b = t }
+    let st = i
+    while is_alpha(cp_at(s, i)) { i += 1 }
+    let name = sub(s, st, i)
+    if i == st && i < s.len() {
+        let c = cp_at(s, i)
+        if c == 38 || c == 60 || c == 62 || c == 61 {
+            i += 1
+            name = chs(c)
+        } else {
+            oops(mut ed, "Not an editor command: ${s}")
+            return
+        }
+    }
+    if name == "" {
+        if ranged {
+            push_jump(mut ed)
+            let r = clamp_line(a, total_l)
+            goto(mut ed, pos(r, fnb(ed, r)))
+        }
+        return
+    }
+    if ranged && (a < 0 || b > total_l) {
+        oops(mut ed, "Invalid range")
+        return
+    }
+    let lo = clamp_line(a, total_l)
+    let hi = clamp_line(b, total_l)
+    let bang = cp_at(s, i) == 33
+    if bang { i += 1 }
+    let rest = tail(s, i)
+    let arg = rest.trim()
+
+    if name == "wq" || abbrev(name, "xit", 1) || abbrev(name, "exit", 3) || name == "wqa" || name == "xa" {
+        if name == "wq" || name == "wqa" || ed.dirty {
+            ed.quit_after_save = true
+            ed.save_as = arg.clone()
+            ed.action = .Save
+        } else { ed.action = .Quit }
+        return
+    }
+    if abbrev(name, "write", 1) || abbrev(name, "update", 2) {
+        ed.save_as = arg.clone()
+        ed.action = .Save
+        return
+    }
+    if abbrev(name, "quit", 1) || name == "qa" || abbrev(name, "qall", 2) || abbrev(name, "close", 3) {
+        if ed.dirty && !bang {
+            oops(mut ed, "No write since last change (add ! to override)")
+            return
+        }
+        ed.force_quit = bang
+        ed.action = .Quit
+        return
+    }
+    if abbrev(name, "edit", 1) {
+        if arg.len() > 0 { oops(mut ed, "This editor works on one file"); return }
+        if ed.dirty && !bang { oops(mut ed, "No write since last change (add ! to override)"); return }
+        ed.action = .Reload
+        return
+    }
+    if abbrev(name, "substitute", 1) || name == "&" {
+        ex_sub(mut ed, rest, lo, hi)
+        return
+    }
+    if abbrev(name, "global", 1) || abbrev(name, "vglobal", 1) {
+        let inv = bang || name.starts_with("v")
+        ex_global(mut ed, rest, if ranged { lo } else { 0 }, if ranged { hi } else { last_row(ed) }, inv)
+        return
+    }
+    if abbrev(name, "delete", 1) || abbrev(name, "yank", 1) {
+        let reg = 0u32
+        let j = 0u64
+        if arg.len() > 0 && !is_digit(cp_at(arg, 0)) { reg = cp_at(arg, 0); j = nx(arg, 0) }
+        while cp_at(arg, j) == 32 { j += 1 }
+        let cnt = read_num(arg, mut j)
+        let r1 = if cnt > 0 { hi } else { lo }
+        let r2 = if cnt > 0 { umin(hi + cnt - 1, last_row(ed)) } else { hi }
+        apply_op(mut ed, if name.starts_with("d") { OP_DEL } else { OP_YANK }, lines_region(r1, r2), reg, 1)
+        return
+    }
+    if abbrev(name, "move", 1) || name == "t" || abbrev(name, "copy", 2) {
+        let j = 0u64
+        let dest = 0i64
+        if !read_addr(mut ed, arg, mut j, mut dest) {
+            if !ed.failed { oops(mut ed, "Invalid address") }
+            return
+        }
+        if dest < 0 || dest > total_l { oops(mut ed, "Invalid range"); return }
+        let d = dest.to_u64()
+        let body = ed.lines.slice(lo, hi + 1)
+        let cnt = body.len()
+        if name.starts_with("m") {
+            if d > lo && d <= hi { oops(mut ed, "Cannot move a range of lines into itself"); return }
+            if d == lo || d == hi + 1 { goto(mut ed, pos(hi, fnb(ed, hi))); return }
+            del_lines(mut ed, lo, hi)
+            let at = if d > hi { d - cnt } else { d }
+            ins_lines(mut ed, at, move body)
+            goto(mut ed, pos(at + cnt - 1, fnb(ed, at + cnt - 1)))
+        } else {
+            ins_lines(mut ed, d, move body)
+            goto(mut ed, pos(d + cnt - 1, fnb(ed, d + cnt - 1)))
+        }
+        return
+    }
+    if abbrev(name, "normal", 4) {
+        let keys = parse_keys(rest.trim_start_view())
+        if keys.len() == 0 { oops(mut ed, "Argument required"); return }
+        if !ranged {
+            ex_normal(mut ed, keys)
+            return
+        }
+        let r = lo
+        let end = hi
+        while r <= end && r <= last_row(ed) {
+            let was = nlines(ed)
+            goto(mut ed, pos(r, 0))
+            ex_normal(mut ed, keys)
+            end = sat(end + nlines(ed), was)
+            r += 1
+            if ed.budget == 0 || !(ed.action is .None) { break }
+        }
+        ed.failed = false
+        return
+    }
+    if abbrev(name, "sort", 3) {
+        let r1 = if ranged { lo } else { 0 }
+        let r2 = if ranged { hi } else { last_row(ed) }
+        let body = ed.lines.slice(r1, r2 + 1)
+        if arg.contains("n") {
+            body.sort_by { x, y => order_i64(first_num(x), first_num(y)) }
+        } else if arg.contains("i") {
+            body.sort_by { x, y => order_str(std.text.lower(x), std.text.lower(y)) }
+        } else {
+            body.sort()
+        }
+        let out = Vec.new<str>()
+        for idx in 0..body.len() {
+            if arg.contains("u") && out.len() > 0 && out[out.len() - 1] == body[idx] { continue }
+            out.push(body[idx].clone())
+        }
+        if bang { out.reverse() }
+        replace_lines(mut ed, r1, r2, move out)
+        goto(mut ed, pos(r1, fnb(ed, r1)))
+        return
+    }
+    if abbrev(name, "nohlsearch", 3) { ed.find.shown = false; return }
+    if abbrev(name, "registers", 3) || abbrev(name, "display", 2) { show_regs(mut ed); return }
+    if abbrev(name, "marks", 5) || abbrev(name, "jumps", 2) { show_marks(mut ed, name.starts_with("j")); return }
+    if abbrev(name, "set", 2) || abbrev(name, "setlocal", 4) { ex_set(mut ed, arg); return }
+    if abbrev(name, "undo", 1) { editor_undo(mut ed); return }
+    if abbrev(name, "redo", 3) { editor_redo(mut ed); return }
+    if abbrev(name, "join", 1) { join_lines(mut ed, lo, umax(hi - lo, 1), !bang); return }
+    if abbrev(name, "put", 2) {
+        let r = reg_get(ed, cp_at(arg, 0))
+        goto(mut ed, pos(hi, 0))
+        put_reg(mut ed, Reg { text: r.text.clone(), kind: .Lines }, !bang && !(ranged && b == 0), 1, false)
+        return
+    }
+    if name == ">" || name == "<" || name == "=" {
+        let o = if name == ">" { OP_RIGHT } else if name == "<" { OP_LEFT } else { OP_INDENT }
+        apply_op(mut ed, o, lines_region(lo, hi), 0, 1 + std.text.count(arg, name))
+        return
+    }
+    oops(mut ed, "Not an editor command: ${s}")
+}
+
+fn clamp_line(v: i64, total_l: i64) -> u64 {
+    if v < 1 { return 0 }
+    if v > total_l { return (total_l - 1).to_u64() }
+    (v - 1).to_u64()
+}
+
+fn first_num(s: str) -> i64 {
+    let i = 0u64
+    while i < s.len() && !is_digit(cp_at(s, i)) { i += 1 }
+    if i >= s.len() { return -1000000000000 }
+    let neg = i > 0 && s.byte(i - 1) == 45
+    let v = read_num(s, mut i).to_i64()
+    if neg { -v } else { v }
+}
+
+fn ex_normal(mut ed: Editor, keys: Vec<u32>) {
+    play_keys(mut ed, keys, 1)
+    if ed.mode is .Command { close_cmd(mut ed, true) }
+    leave_insert(mut ed)
+    exit_visual(mut ed)
+    ed.pend = Pending {}
+    ed.one_shot = false
+    ed.failed = false
+}
+
+// ---------- substitute and global ----------
+
+fn ex_sub(mut ed: Editor, rest: str, lo: u64, hi: u64) {
+    let i = 0u64
+    let d = cp_at(rest, 0)
+    let pat = ed.last_sub_pat.clone()
+    let tpl = ed.last_sub.clone()
+    if d != 0 && d != 32 && !is_alpha(d) && !is_digit(d) && d != 38 {
+        i = nx(rest, 0)
+        pat = read_delim(rest, mut i, d)
+        tpl = read_delim(rest, mut i, d)
+        if pat.len() == 0 { pat = ed.find.last_vim.clone() }
+        ed.last_sub_pat = pat.clone()
+        ed.last_sub = tpl.clone()
+    }
+    if pat.len() == 0 { oops(mut ed, "No previous regular expression"); return }
+    let flags = tail(rest, i)
+    let global = flags.contains("g")
+    let q = vim_query(ed, pat)
+    if flags.contains("i") { q.fold = true }
+    if flags.contains("I") { q.fold = false }
+    ed.find.last_vim = pat.clone()
+    set_query(mut ed, q.clone())
+    ed.find.shown = false
+    if ed.find.error.len() > 0 {
+        let e = ed.find.error.clone()
+        oops(mut ed, e)
+        return
+    }
+    if flags.contains("c") && !ed.in_global && ed.depth == 0 {
+        ed.sub_query = q
+        ed.sub_end = hi
+        ed.sub_from = pos(lo, 0)
+        ed.sub_global = global
+        ed.sub_count = 0
+        ed.confirm_sub = true
+        ed.find.shown = true
+        if !sub_seek(mut ed) {
+            ed.confirm_sub = false
+            ed.find.shown = false
+            oops(mut ed, "Pattern not found: ${pat}")
+        }
+        return
+    }
+    let res = substitute(mut ed, q, tpl, lo, hi, global, true, .None)
+    if res.count == 0 {
+        if !flags.contains("e") && !ed.in_global { oops(mut ed, "Pattern not found: ${pat}") }
+        return
+    }
+    goto(mut ed, pos(res.last, fnb(ed, res.last)))
+    say(mut ed, "${res.count} ${plural(res.count, "substitution", "substitutions")}")
+}
+
+fn sub_seek(mut ed: Editor) -> bool {
+    let q = ed.sub_query.clone()
+    set_query(mut ed, move q)
+    let i = hit_from(ed, ed.sub_from)
+    if i >= ed.find.hits.len() || ed.find.hits[i].a.r > ed.sub_end { return false }
+    let p = ed.find.hits[i].a
+    goto(mut ed, p)
+    ed.sub_from = p
+    say(mut ed, "Replace with ${ed.last_sub}? (y/n/a/q/l)")
+    true
+}
+
+fn confirm_sub_key(mut ed: Editor, k: u32) {
+    let q = ed.sub_query.clone()
+    let tpl = ed.last_sub.clone()
+    let at = ed.sub_from
+    refresh_hits(mut ed)
+    let i = hit_from(ed, at)
+    let stop = false
+    if i >= ed.find.hits.len() {
+        stop = true
+    } else if k == 121 || k == 108 {
+        let h = ed.find.hits[i]
+        let was = nlines(ed)
+        let tail_len = llen(ed, h.b.r) - h.b.c
+        let res = substitute(mut ed, q, tpl, at.r, at.r, true, true, .Some(at))
+        ed.sub_count += res.count
+        ed.sub_end = sat(ed.sub_end + nlines(ed), was)
+        let end = pos(res.last, sat(llen(ed, res.last), tail_len))
+        if !ed.sub_global { ed.sub_from = pos(res.last + 1, 0) } else if h.a == h.b { ed.sub_from = if at_eol(ed, end) { pos(end.r + 1, 0) } else { after_ch(ed, end) } } else { ed.sub_from = end }
+        stop = k == 108
+    } else if k == 110 {
+        let h = ed.find.hits[i]
+        if !ed.sub_global { ed.sub_from = pos(at.r + 1, 0) } else if h.a == h.b { ed.sub_from = if at_eol(ed, at) { pos(at.r + 1, 0) } else { after_ch(ed, at) } } else { ed.sub_from = h.b }
+    } else if k == 97 {
+        let res = substitute(mut ed, q, tpl, at.r, ed.sub_end, ed.sub_global, true, .Some(pos(at.r, at.c + FROM_MARK)))
+        ed.sub_count += res.count
+        stop = true
+        goto(mut ed, pos(res.last, fnb(ed, res.last)))
+    } else if k == 113 || k == terminal.KEY_ESCAPE || k == ctrl(99) {
+        stop = true
+    } else {
+        return
+    }
+    if stop || !sub_seek(mut ed) {
+        ed.confirm_sub = false
+        ed.find.shown = false
+        say(mut ed, "${ed.sub_count} ${plural(ed.sub_count, "substitution", "substitutions")}")
+    }
+}
+
+fn order_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn order_str(a: str, b: str) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn ex_global(mut ed: Editor, rest: str, lo: u64, hi: u64, invert: bool) {
+    if ed.in_global { oops(mut ed, "Cannot do :global recursive"); return }
+    let d = cp_at(rest, 0)
+    if d == 0 || is_alpha(d) || is_digit(d) || d == 92 { oops(mut ed, "Regular expression missing from :global"); return }
+    let i = nx(rest, 0)
+    let pat = read_delim(rest, mut i, d)
+    if pat.len() == 0 { pat = ed.find.last_vim.clone() }
+    if pat.len() == 0 { oops(mut ed, "No previous regular expression"); return }
+    let cmd = tail(rest, i).trim_start_view().clone()
+    let q = vim_query(ed, pat)
+    set_query(mut ed, move q)
+    ed.find.last_vim = pat.clone()
+    ed.find.shown = false
+    if ed.find.error.len() > 0 {
+        let e = ed.find.error.clone()
+        oops(mut ed, e)
+        return
+    }
+    let marks = Vec.new<u64>()
+    let h = hit_from(ed, pos(lo, 0))
+    for r in lo..=hi {
+        while h < ed.find.hits.len() && ed.find.hits[h].a.r < r { h += 1 }
+        let hit = h < ed.find.hits.len() && ed.find.hits[h].a.r == r
+        if hit != invert { marks.push(r) }
+    }
+    if marks.len() == 0 {
+        say(mut ed, if invert { "Pattern found in every line: ${pat}" } else { "Pattern not found: ${pat}" })
+        return
+    }
+    if cmd.len() == 0 || cmd == "p" || cmd == "print" {
+        let out = Vec.new<str>()
+        for r in marks { out.push("${r + 1}  ${ed.lines[r]}") }
+        show_info(mut ed, "Matching lines", move out)
+        return
+    }
+    let was = nlines(ed)
+    if cmd.trim() == "d" || cmd.trim() == "delete" {
+        // Bulk delete keeps `:g/pat/d` fast on large files.
+        let keep = Vec.new<str>()
+        let gone = Vec.new<str>()
+        let m = 0u64
+        for r in lo..=hi {
+            if m < marks.len() && marks[m] == r {
+                gone.push(ed.lines[r].clone())
+                m += 1
+            } else { keep.push(ed.lines[r].clone()) }
+        }
+        store(mut ed, 0, std.text.join(gone, "\n"), .Lines, false)
+        let last = sat(marks[marks.len() - 1] + 1, marks.len())
+        replace_lines(mut ed, lo, hi, move keep)
+        let r = umin(last, last_row(ed))
+        goto(mut ed, pos(r, fnb(ed, r)))
+        say(mut ed, "${gone.len()} fewer ${plural(gone.len(), "line", "lines")}")
+        return
+    }
+    ed.gmarks = marks
+    ed.in_global = true
+    let k = 0u64
+    while k < ed.gmarks.len() {
+        let r = ed.gmarks[k]
+        k += 1
+        if r > last_row(ed) { continue }
+        goto(mut ed, pos(r, 0))
+        let count_before = ed.gmarks.len()
+        run_ex(mut ed, cmd)
+        k = sat(k, sat(count_before, ed.gmarks.len()))
+        if ed.failed || !(ed.action is .None) { break }
+    }
+    ed.in_global = false
+    ed.gmarks = []
+    let now = nlines(ed)
+    if !ed.failed && now != was {
+        say(mut ed, if now < was { "${was - now} fewer lines" } else { "${now - was} more lines" })
+    }
+}
+
+// ---------- options and listings ----------
+
+fn show_info(mut ed: Editor, title: str, move rows: Vec<str>) {
+    ed.info_title = title.clone()
+    ed.info = rows
+    ed.info_at = 0
+    ed.panel = .Info
+}
+
+fn show_regs(mut ed: Editor) {
+    let out = Vec.new<str>()
+    let names = "\"0123456789abcdefghijklmnopqrstuvwxyz-+.:/"
+    for i in 0..names.len() {
+        let c = cp_at(names, i)
+        if !reg_has(ed, c) { continue }
+        let r = reg_get(ed, c)
+        let kind = match r.kind { .Chars => "c", .Lines => "l", .Block => "b" }
+        out.push("${kind}  \"${chs(c)}   ${r.text.replace("\n", "^J")}")
+    }
+    if out.len() == 0 { out.push("No registers filled") }
+    show_info(mut ed, "Registers", move out)
+}
+
+fn info_row(ed: Editor, label: str, p0: Pos) -> str {
+    let p = clamp_pos(ed, p0)
+    "${label}  ${p.r + 1}:${p.c}   ${ed.lines[p.r].trim()}"
+}
+
+fn show_marks(mut ed: Editor, jumps: bool) {
+    let out = Vec.new<str>()
+    if jumps {
+        for i in 0..ed.jumps.len() { out.push(info_row(ed, if i == ed.jump_at { ">" } else { " " }, ed.jumps[i])) }
+    } else {
+        let ms = ed.marks.clone()
+        ms.sort_by { a, b => order_u64(a.name.to_u64(), b.name.to_u64()) }
+        for m in ms { out.push(info_row(ed, chs(m.name), m.at)) }
+    }
+    if out.len() == 0 { out.push(if jumps { "No jumps yet" } else { "No marks set" }) }
+    show_info(mut ed, if jumps { "Jumps" } else { "Marks" }, move out)
+}
+
+fn opt_canonical(n: str) -> str {
+    if n == "nu" || n == "number" { return "number" }
+    if n == "rnu" || n == "relativenumber" { return "relativenumber" }
+    if n == "ic" || n == "ignorecase" { return "ignorecase" }
+    if n == "scs" || n == "smartcase" { return "smartcase" }
+    if n == "ts" || n == "tabstop" { return "tabstop" }
+    if n == "sw" || n == "shiftwidth" { return "shiftwidth" }
+    if n == "et" || n == "expandtab" { return "expandtab" }
+    if n == "ai" || n == "autoindent" { return "autoindent" }
+    if n == "so" || n == "scrolloff" { return "scrolloff" }
+    ""
+}
+
+fn bool_opt(o: Opts, n: str) -> bool {
+    if n == "number" { return o.number }
+    if n == "relativenumber" { return o.relative }
+    if n == "ignorecase" { return o.ignorecase }
+    if n == "smartcase" { return o.smartcase }
+    if n == "expandtab" { return o.expandtab }
+    o.autoindent
+}
+
+fn set_bool_opt(mut o: Opts, n: str, v: bool) {
+    if n == "number" { o.number = v } else if n == "relativenumber" { o.relative = v } else if n == "ignorecase" { o.ignorecase = v } else if n == "smartcase" { o.smartcase = v } else if n == "expandtab" { o.expandtab = v } else { o.autoindent = v }
+}
+
+fn opt_text(o: Opts, n: str) -> str {
+    if n == "tabstop" { return "tabstop=${o.tabstop}" }
+    if n == "shiftwidth" { return "shiftwidth=${o.shiftwidth}" }
+    if n == "scrolloff" { return "scrolloff=${o.scrolloff}" }
+    if bool_opt(o, n) { n.clone() } else { "no${n}" }
+}
+
+fn ex_set(mut ed: Editor, arg: str) {
+    if arg.len() == 0 || arg == "all" {
+        let out = Vec.new<str>()
+        let all: Vec<str> = ["number", "relativenumber", "ignorecase", "smartcase", "tabstop", "shiftwidth", "expandtab", "autoindent", "scrolloff"]
+        for n in all { out.push(opt_text(ed.opts, n)) }
+        show_info(mut ed, "Options", move out)
+        return
+    }
+    for raw in arg.split(" ") {
+        if raw.len() == 0 { continue }
+        let w = raw.clone()
+        let ask = w.ends_with("?")
+        let inv = w.ends_with("!")
+        if ask || inv { w = head(w, w.len() - 1) }
+        let eq = w.find("=") ?? w.len()
+        let key = head(w, eq)
+        let val = tail(w, eq + 1)
+        let on = true
+        let n = opt_canonical(key)
+        if n.len() == 0 && key.starts_with("no") { n = opt_canonical(tail(key, 2)); on = false }
+        if n.len() == 0 && key.starts_with("inv") { n = opt_canonical(tail(key, 3)); inv = true }
+        if n.len() == 0 { oops(mut ed, "Unknown option: ${raw}"); return }
+        let numeric = n == "tabstop" || n == "shiftwidth" || n == "scrolloff"
+        if ask || (numeric && eq == w.len()) {
+            let t = opt_text(ed.opts, n)
+            say(mut ed, move t)
+            continue
+        }
+        if numeric {
+            let v = std.num.parse_u64(val) ?? 1000000
+            if v > 999 || (v == 0 && n != "scrolloff") || (v > 64 && n != "scrolloff") { oops(mut ed, "Invalid argument: ${raw}"); return }
+            if n == "tabstop" { ed.opts.tabstop = v } else if n == "shiftwidth" { ed.opts.shiftwidth = v } else { ed.opts.scrolloff = v }
+            continue
+        }
+        if eq < w.len() { oops(mut ed, "Invalid argument: ${raw}"); return }
+        let v = if inv { !bool_opt(ed.opts, n) } else { on }
+        set_bool_opt(mut ed.opts, n, v)
+    }
+}

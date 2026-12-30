@@ -1,0 +1,652 @@
+namespace files
+
+// A small SFTP version 3 client over the pipes of `ssh -s host sftp`.
+
+const FXP_INIT: u8 = 1
+const FXP_VERSION: u8 = 2
+const FXP_OPEN: u8 = 3
+const FXP_CLOSE: u8 = 4
+const FXP_READ: u8 = 5
+const FXP_WRITE: u8 = 6
+const FXP_LSTAT: u8 = 7
+const FXP_SETSTAT: u8 = 9
+const FXP_FSETSTAT: u8 = 10
+const FXP_OPENDIR: u8 = 11
+const FXP_READDIR: u8 = 12
+const FXP_REMOVE: u8 = 13
+const FXP_MKDIR: u8 = 14
+const FXP_RMDIR: u8 = 15
+const FXP_REALPATH: u8 = 16
+const FXP_STAT: u8 = 17
+const FXP_RENAME: u8 = 18
+const FXP_READLINK: u8 = 19
+const FXP_SYMLINK: u8 = 20
+const FXP_STATUS: u8 = 101
+const FXP_HANDLE: u8 = 102
+const FXP_DATA: u8 = 103
+const FXP_NAME: u8 = 104
+const FXP_ATTRS: u8 = 105
+const FXP_EXTENDED: u8 = 200
+
+const FX_OK: u32 = 0
+const FX_EOF: u32 = 1
+const FXF_READ: u32 = 1
+const FXF_WRITE: u32 = 2
+const FXF_CREAT: u32 = 8
+const FXF_TRUNC: u32 = 16
+const FXF_EXCL: u32 = 32
+
+const SFTP_CHUNK: u64 = 32768
+const SFTP_WINDOW: u64 = 32
+const SFTP_MAX_PACKET: u64 = 4_194_304
+const SFTP_WAIT_NS: u64 = 60_000_000_000
+
+@derive(std.Eq, Copy)
+pub struct Attrs {
+    pub size: u64 = 0,
+    pub mode: u32 = 0,
+    pub mtime: u32 = 0,
+}
+
+pub fn Attrs.kind(a: Attrs) -> std.sys.FileKind {
+    let t = a.mode & 0o170000
+    if t == 0o040000 { return .Dir }
+    if t == 0o100000 { return .File }
+    if t == 0o120000 { return .Symlink }
+    .Other
+}
+
+pub fn Attrs.perm(a: Attrs) -> u32 { a.mode & 0o777 }
+
+pub fn Attrs.mtime_ns(a: Attrs) -> i64 { a.mtime.to_i64() * 1_000_000_000 }
+
+pub struct RemoteItem {
+    pub name: str,
+    pub attrs: Attrs,
+}
+
+pub struct RemoteList {
+    pub items: Vec<RemoteItem> = [],
+    /// Names that were not UTF-8 or not a single safe path component.
+    pub skipped: u64 = 0,
+}
+
+/// A remote name must stay inside the folder it was listed in.
+pub fn safe_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 1024 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == 0 { return false }
+    }
+    true
+}
+
+pub struct Sftp {
+    child: std.sys.IoChild,
+    inbox: std.bytes.Bytes,
+    next_id: u32,
+    posix_rename: bool,
+    broken: bool,
+}
+
+struct Packet {
+    kind: u8,
+    body: Vec<u8>,
+    at: u64,
+    bad: bool,
+}
+
+fn sftp_err(kind: std.sys.IoKind, path: str) -> std.sys.IoError { std.sys.io(kind, path) }
+
+fn Packet.need(mut p: Packet, n: u64) -> bool {
+    if p.bad || n > p.body.len() - p.at {
+        p.bad = true
+        return false
+    }
+    true
+}
+
+fn Packet.u32(mut p: Packet) -> u32 {
+    if !p.need(4) { return 0 }
+    let v = std.bytes.load_u32_be(p.body, p.at)
+    p.at += 4
+    v
+}
+
+fn Packet.u64(mut p: Packet) -> u64 {
+    let hi = p.u32().to_u64()
+    let lo = p.u32().to_u64()
+    (hi << 32) | lo
+}
+
+fn Packet.blob(mut p: Packet) -> Vec<u8> {
+    let n = p.u32().to_u64()
+    if !p.need(n) { return [] }
+    let v = p.body.slice(p.at, p.at + n)
+    p.at += n
+    v
+}
+
+fn Packet.text(mut p: Packet) -> str {
+    let v = p.blob()
+    std.text.from_utf8_lossy(v)
+}
+
+fn Packet.attrs(mut p: Packet) -> Attrs {
+    let a = Attrs {}
+    let flags = p.u32()
+    if (flags & 1) != 0 { a.size = p.u64() }
+    if (flags & 2) != 0 {
+        let _ = p.u64()
+    }
+    if (flags & 4) != 0 { a.mode = p.u32() }
+    if (flags & 8) != 0 {
+        let _ = p.u32()
+        a.mtime = p.u32()
+    }
+    if (flags & 0x80000000) != 0 {
+        let count = p.u32()
+        for _i in 0..count {
+            if p.bad { break }
+            let _ = p.blob()
+            let _ = p.blob()
+        }
+    }
+    a
+}
+
+fn put_blob(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+fn put_text(mut b: std.bytes.Bytes, text: str) {
+    b.push_u32_be(text.len().to_u32())
+    b.push_str(text)
+}
+
+fn put_attrs(mut b: std.bytes.Bytes, mode: Option<u32>, mtime: Option<u32>) {
+    let flags = 0u32
+    if mode is .Some(_) { flags = flags | 4 }
+    if mtime is .Some(_) { flags = flags | 8 }
+    b.push_u32_be(flags)
+    if mode is .Some(m) { b.push_u32_be(m) }
+    if mtime is .Some(t) {
+        b.push_u32_be(t)
+        b.push_u32_be(t)
+    }
+}
+
+fn begin_packet(mut b: std.bytes.Bytes, kind: u8, id: u32) -> u64 {
+    let at = b.len()
+    b.push_u32_be(0)
+    b.push_byte(kind)
+    b.push_u32_be(id)
+    at
+}
+
+fn end_packet(mut b: std.bytes.Bytes, at: u64) {
+    let n = (b.len() - at - 4).to_u32()
+    b.put_u32_be(at, n)
+}
+
+fn Sftp.fill(mut c: Sftp, n: u64) fails { std.sys.IoError } {
+    while c.inbox.len() < n {
+        let got = try { c.child.read_stdout_within(mut c.inbox, SFTP_WAIT_NS)? } catch {
+            std.sys.IoError { kind, path } => {
+                c.broken = true
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if got == 0 {
+            c.broken = true
+            fail sftp_err(.BrokenPipe, "sftp")
+        }
+    }
+}
+
+fn Sftp.send(mut c: Sftp, data: [u8]) fails { std.sys.IoError } {
+    if c.broken { fail sftp_err(.BrokenPipe, "sftp") }
+    try { c.child.write_all(data)? } catch {
+        std.sys.IoError { kind, path } => {
+            c.broken = true
+            fail std.sys.IoError { kind, path }
+        },
+    }
+}
+
+fn Sftp.recv(mut c: Sftp) -> Packet fails { std.sys.IoError } {
+    c.fill(5)?
+    let n = std.bytes.load_u32_be(c.inbox, 0).to_u64()
+    if n < 5 || n > SFTP_MAX_PACKET {
+        c.broken = true
+        fail sftp_err(.Invalid, "sftp")
+    }
+    c.fill(n + 4)?
+    let kind = c.inbox.view_of()[4]
+    let body = c.inbox.view_of()[5..n + 4].to_vec()
+    c.inbox.consume(n + 4)
+    Packet { kind, body, at: 0, bad: false }
+}
+
+pub fn Sftp.open(s: Session) -> Sftp needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = session_command(s, true, "sftp")
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    let c = Sftp { child, inbox: std.bytes.Bytes.new(), next_id: 1, posix_rename: false, broken: false }
+    errdefer Sftp.close(move c)
+    let hello = std.bytes.Bytes.new()
+    let at = begin_packet(mut hello, FXP_INIT, 3)
+    end_packet(mut hello, at)
+    c.send(hello)?
+    let p = c.recv()?
+    if p.kind != FXP_VERSION || p.u32() < 3 { fail sftp_err(.Invalid, "sftp") }
+    while p.at < p.body.len() && !p.bad {
+        let name = p.text()
+        let _ = p.blob()
+        if name == "posix-rename@openssh.com" { c.posix_rename = true }
+    }
+    c
+}
+
+pub fn Sftp.close(move c: Sftp) needs { std.sys.Process } {
+    let Sftp { child, .. } = move c
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn Sftp.alive(c: Sftp) -> bool { !c.broken }
+
+fn Sftp.take_id(mut c: Sftp) -> u32 {
+    c.next_id = (c.next_id + 1) % 1_000_000_000
+    c.next_id
+}
+
+fn status_error(code: u32, path: str) -> std.sys.IoError {
+    match code {
+        2 => sftp_err(.NotFound, path),
+        3 => sftp_err(.Denied, path),
+        1 => sftp_err(.UnexpectedEof, path),
+        8 => sftp_err(.Invalid, path),
+        _ => sftp_err(.Other { code: 5 }, path),
+    }
+}
+
+fn Packet.reply(mut p: Packet, id: u32) -> bool { p.u32() == id && !p.bad }
+
+/// Sends one request and returns its reply with the id consumed.
+fn Sftp.call(mut c: Sftp, kind: u8, args: [u8]) -> Packet fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(args.len() + 9)
+    let id = c.take_id()
+    let at = begin_packet(mut b, kind, id)
+    b.push_bytes(args)
+    end_packet(mut b, at)
+    c.send(b)?
+    let p = c.recv()?
+    if !p.reply(id) {
+        c.broken = true
+        fail sftp_err(.Invalid, "sftp")
+    }
+    p
+}
+
+fn expect(mut p: Packet, kind: u8, path: str) fails { std.sys.IoError } {
+    if p.kind == kind { return }
+    if p.kind == FXP_STATUS { fail status_error(p.u32(), path) }
+    fail sftp_err(.Invalid, path)
+}
+
+fn expect_ok(mut p: Packet, path: str) fails { std.sys.IoError } {
+    expect(mut p, FXP_STATUS, path)?
+    let code = p.u32()
+    if p.bad { fail sftp_err(.Invalid, path) }
+    if code != FX_OK { fail status_error(code, path) }
+}
+
+fn one_path(path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, path)
+    b
+}
+
+fn two_paths(a: str, z: str) -> std.bytes.Bytes {
+    let b = one_path(a)
+    put_text(mut b, z)
+    b
+}
+
+fn Sftp.simple(mut c: Sftp, kind: u8, path: str) fails { std.sys.IoError } {
+    let p = c.call(kind, one_path(path))?
+    expect_ok(mut p, path)?
+}
+
+fn Sftp.stat_with(mut c: Sftp, kind: u8, path: str) -> Attrs fails { std.sys.IoError } {
+    let p = c.call(kind, one_path(path))?
+    expect(mut p, FXP_ATTRS, path)?
+    let a = p.attrs()
+    if p.bad { fail sftp_err(.Invalid, path) }
+    a
+}
+
+pub fn Sftp.stat(mut c: Sftp, path: str) -> Attrs fails { std.sys.IoError } { c.stat_with(FXP_STAT, path)? }
+pub fn Sftp.lstat(mut c: Sftp, path: str) -> Attrs fails { std.sys.IoError } { c.stat_with(FXP_LSTAT, path)? }
+
+/// True unless the server says the path is missing.
+pub fn Sftp.taken(mut c: Sftp, path: str) -> bool {
+    try { let _ = c.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+}
+
+fn Sftp.one_name(mut c: Sftp, kind: u8, path: str) -> str fails { std.sys.IoError } {
+    let p = c.call(kind, one_path(path))?
+    expect(mut p, FXP_NAME, path)?
+    if p.u32() < 1 { fail sftp_err(.Invalid, path) }
+    let raw = p.blob()
+    if p.bad { fail sftp_err(.Invalid, path) }
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail sftp_err(.Invalid, path) }
+}
+
+pub fn Sftp.realpath(mut c: Sftp, path: str) -> str fails { std.sys.IoError } { c.one_name(FXP_REALPATH, path)? }
+pub fn Sftp.read_link(mut c: Sftp, path: str) -> str fails { std.sys.IoError } { c.one_name(FXP_READLINK, path)? }
+pub fn Sftp.remove(mut c: Sftp, path: str) fails { std.sys.IoError } { c.simple(FXP_REMOVE, path)? }
+pub fn Sftp.rmdir(mut c: Sftp, path: str) fails { std.sys.IoError } { c.simple(FXP_RMDIR, path)? }
+
+/// OpenSSH takes the target first.
+pub fn Sftp.symlink(mut c: Sftp, target: str, link: str) fails { std.sys.IoError } {
+    let p = c.call(FXP_SYMLINK, two_paths(target, link))?
+    expect_ok(mut p, link)?
+}
+
+/// Renames without replacing `to`.
+pub fn Sftp.rename(mut c: Sftp, from: str, to: str) fails { std.sys.IoError } {
+    if c.taken(to) { fail sftp_err(.Exists, to) }
+    let p = c.call(FXP_RENAME, two_paths(from, to))?
+    expect_ok(mut p, from)?
+}
+
+/// Replaces `to` in one step when the server can.
+pub fn Sftp.replace(mut c: Sftp, from: str, to: str) fails { std.sys.IoError } {
+    if c.posix_rename {
+        let b = one_path("posix-rename@openssh.com")
+        put_text(mut b, from)
+        put_text(mut b, to)
+        let p = c.call(FXP_EXTENDED, b)?
+        expect_ok(mut p, to)?
+        return
+    }
+    c.remove(to)?
+    c.rename(from, to)?
+}
+
+pub fn Sftp.mkdir(mut c: Sftp, path: str, mode: u32) fails { std.sys.IoError } {
+    let b = one_path(path)
+    put_attrs(mut b, .Some(mode), .None)
+    let p = c.call(FXP_MKDIR, b)?
+    expect_ok(mut p, path)?
+}
+
+pub fn Sftp.set_attrs(mut c: Sftp, path: str, mode: Option<u32>, mtime: Option<u32>) fails { std.sys.IoError } {
+    let b = one_path(path)
+    put_attrs(mut b, mode, mtime)
+    let p = c.call(FXP_SETSTAT, b)?
+    expect_ok(mut p, path)?
+}
+
+fn Sftp.handle(mut c: Sftp, kind: u8, args: [u8], path: str) -> Vec<u8> fails { std.sys.IoError } {
+    let p = c.call(kind, args)?
+    expect(mut p, FXP_HANDLE, path)?
+    let h = p.blob()
+    if p.bad { fail sftp_err(.Invalid, path) }
+    h
+}
+
+fn Sftp.open_file(mut c: Sftp, path: str, flags: u32, mode: Option<u32>) -> Vec<u8> fails { std.sys.IoError } {
+    let b = one_path(path)
+    b.push_u32_be(flags)
+    put_attrs(mut b, mode, .None)
+    c.handle(FXP_OPEN, b, path)?
+}
+
+fn Sftp.close_file(mut c: Sftp, h: [u8], path: str) fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    put_blob(mut b, h)
+    let p = c.call(FXP_CLOSE, b)?
+    expect_ok(mut p, path)?
+}
+
+fn Sftp.close_quiet(mut c: Sftp, h: [u8]) {
+    try { c.close_file(h, "")? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn Sftp.list(mut c: Sftp, dir: str) -> RemoteList fails { std.sys.IoError } {
+    let h = c.handle(FXP_OPENDIR, one_path(dir), dir)?
+    defer c.close_quiet(h)
+    let out = RemoteList {}
+    let b = std.bytes.Bytes.new()
+    put_blob(mut b, h)
+    while true {
+        let p = c.call(FXP_READDIR, b)?
+        if p.kind == FXP_STATUS {
+            let code = p.u32()
+            if code == FX_EOF { break }
+            fail status_error(code, dir)
+        }
+        expect(mut p, FXP_NAME, dir)?
+        let count = p.u32()
+        for _i in 0..count {
+            let raw = p.blob()
+            let _ = p.blob()
+            let attrs = p.attrs()
+            if p.bad { fail sftp_err(.Invalid, dir) }
+            let name = try { std.text.from_utf8(raw)? } catch {
+                std.Malformed { .. } => {
+                    out.skipped += 1
+                    continue
+                },
+            }
+            if name == "." || name == ".." { continue }
+            if !safe_name(name) {
+                out.skipped += 1
+                continue
+            }
+            out.items.push(RemoteItem { name, attrs })
+        }
+    }
+    out
+}
+
+fn read_args(h: [u8], off: u64, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_blob(mut b, h)
+    b.push_u64_be(off)
+    b.push_u32_be(n.to_u32())
+    b
+}
+
+/// Reads up to `n` bytes from the start of a file.
+pub fn Sftp.read_head(mut c: Sftp, path: str, n: u64) -> Vec<u8> fails { std.sys.IoError } {
+    let h = c.open_file(path, FXF_READ, .None)?
+    defer c.close_quiet(h)
+    let out = std.bytes.Bytes.new()
+    while out.len() < n {
+        let want = std.num.min(n - out.len(), SFTP_CHUNK)
+        let p = c.call(FXP_READ, read_args(h, out.len(), want))?
+        if p.kind == FXP_STATUS {
+            let code = p.u32()
+            if code == FX_EOF { break }
+            fail status_error(code, path)
+        }
+        expect(mut p, FXP_DATA, path)?
+        let data = p.blob()
+        if p.bad || data.len() > want { fail sftp_err(.Invalid, path) }
+        if data.len() == 0 { break }
+        out.push_bytes(data)
+    }
+    out.into_vec()
+}
+
+/// Shared between a background job and the view that watches it.
+pub struct Meter {
+    pub done: std.sync.Atomic<u64>,
+    pub total: std.sync.Atomic<u64>,
+    pub stop: std.sync.Atomic<bool>,
+}
+
+pub fn Meter.new() -> Meter {
+    Meter { done: std.sync.Atomic.new<u64>(0), total: std.sync.Atomic.new<u64>(0), stop: std.sync.Atomic.new<bool>(false) }
+}
+
+pub fn Meter.add(m: Meter, n: u64) { let _ = m.done.fetch_add(n, .Relaxed) }
+pub fn Meter.grow(m: Meter, n: u64) { let _ = m.total.fetch_add(n, .Relaxed) }
+pub fn Meter.stopped(m: Meter) -> bool { m.stop.load(.Relaxed) }
+pub fn Meter.cancel(m: Meter) { m.stop.store(true, .Relaxed) }
+pub fn Meter.reset(m: Meter) {
+    m.done.store(0, .Relaxed)
+    m.total.store(0, .Relaxed)
+    m.stop.store(false, .Relaxed)
+}
+pub fn Meter.check(m: Meter) fails { std.sys.IoError } {
+    if m.stopped() { fail sftp_err(.Other { code: 4 }, "cancelled") }
+}
+
+/// Downloads `path` into a new local file, keeping several reads in flight.
+pub fn Sftp.download(mut c: Sftp, path: str, local: str, m: Meter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = c.open_file(path, FXF_READ, .None)?
+    defer c.close_quiet(h)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(local), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let off = 0u64
+    while true {
+        m.check()?
+        let b = std.bytes.Bytes.new()
+        let first = c.next_id
+        for i in 0..SFTP_WINDOW {
+            let at = begin_packet(mut b, FXP_READ, (first + i.to_u32()) % 1_000_000_000)
+            b.push_bytes(read_args(h, off + i * SFTP_CHUNK, SFTP_CHUNK))
+            end_packet(mut b, at)
+        }
+        c.next_id = (first + SFTP_WINDOW.to_u32()) % 1_000_000_000
+        c.send(b)?
+        let parts = Vec.new<Vec<u8>>()
+        let seen = Vec.filled<bool>(SFTP_WINDOW, false)
+        for _i in 0..SFTP_WINDOW { parts.push([]) }
+        let failure: Option<std.sys.IoError> = .None
+        for _i in 0..SFTP_WINDOW {
+            let p = c.recv()?
+            let id = p.u32()
+            let slot = ((id.to_u64() + 1_000_000_000 - first.to_u64()) % 1_000_000_000)
+            if slot >= SFTP_WINDOW || seen[slot] {
+                c.broken = true
+                fail sftp_err(.Invalid, path)
+            }
+            seen[slot] = true
+            if p.kind == FXP_DATA {
+                let data = p.blob()
+                if p.bad || data.len() > SFTP_CHUNK { fail sftp_err(.Invalid, path) }
+                parts[slot] = data
+            } else if p.kind == FXP_STATUS {
+                let code = p.u32()
+                if code != FX_EOF { failure = .Some(status_error(code, path)) }
+            } else {
+                failure = .Some(sftp_err(.Invalid, path))
+            }
+        }
+        if failure is .Some(e) { fail e.clone() }
+        let got = 0u64
+        for part in parts {
+            if part.len() > 0 { std.sys.Fs.write_all(fd, part)? }
+            got += part.len()
+            if part.len() < SFTP_CHUNK { break }
+        }
+        off += got
+        m.add(got)
+        if got == 0 { break }
+    }
+}
+
+/// Uploads a local file to a new remote file that must not exist yet.
+pub fn Sftp.upload(mut c: Sftp, local: str, path: str, mode: u32, mtime: Option<u32>, m: Meter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(local, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = c.open_file(path, FXF_WRITE | FXF_CREAT | FXF_EXCL, .Some(0o600))?
+    errdefer c.remove_quiet(path)
+    errdefer c.close_quiet(h)
+    let off = 0u64
+    let data = std.bytes.Bytes.new()
+    while true {
+        m.check()?
+        data.clear()
+        let want = SFTP_CHUNK * SFTP_WINDOW
+        while data.len() < want {
+            let n = std.sys.Fs.read_at(fd, off + data.len(), want - data.len(), mut data)?
+            if n == 0 { break }
+        }
+        if data.len() == 0 { break }
+        let b = std.bytes.Bytes.with_capacity(data.len() + 2048)
+        let sent = 0u64
+        let count = 0u64
+        while sent < data.len() {
+            let n = std.num.min(SFTP_CHUNK, data.len() - sent)
+            let at = begin_packet(mut b, FXP_WRITE, c.take_id())
+            put_blob(mut b, h)
+            b.push_u64_be(off + sent)
+            put_blob(mut b, data.view_of()[sent..sent + n])
+            end_packet(mut b, at)
+            sent += n
+            count += 1
+        }
+        c.send(b)?
+        let failure: Option<std.sys.IoError> = .None
+        for _i in 0..count {
+            let p = c.recv()?
+            let _ = p.u32()
+            try { expect_ok(mut p, path)? } catch { e => failure = .Some(e) }
+        }
+        if failure is .Some(e) { fail e.clone() }
+        off += sent
+        m.add(sent)
+    }
+    let b = std.bytes.Bytes.new()
+    put_blob(mut b, h)
+    put_attrs(mut b, .Some(mode & 0o777), mtime)
+    let p = c.call(FXP_FSETSTAT, b)?
+    // Some servers refuse attribute changes; the contents still arrived.
+    try { expect_ok(mut p, path)? } catch { std.sys.IoError { .. } => () }
+    c.close_file(h, path)?
+}
+
+/// Overwrites the contents of an existing remote file in place.
+pub fn Sftp.overwrite(mut c: Sftp, local: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(local)?
+    let h = c.open_file(path, FXF_WRITE | FXF_TRUNC, .None)?
+    errdefer c.close_quiet(h)
+    let off = 0u64
+    while off < data.len() {
+        let n = std.num.min(SFTP_CHUNK, data.len() - off)
+        let b = std.bytes.Bytes.new()
+        put_blob(mut b, h)
+        b.push_u64_be(off)
+        put_blob(mut b, data.view_of()[off..off + n])
+        let p = c.call(FXP_WRITE, b)?
+        expect_ok(mut p, path)?
+        off += n
+    }
+    c.close_file(h, path)?
+}
+
+pub fn Sftp.remove_quiet(mut c: Sftp, path: str) {
+    try { c.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Removes a tree this client created.
+pub fn Sftp.discard(mut c: Sftp, path: str, depth: u64) {
+    let a = try { c.lstat(path)? } catch { std.sys.IoError { .. } => return }
+    if !(a.kind() is .Dir) {
+        c.remove_quiet(path)
+        return
+    }
+    if depth > 300 { return }
+    try { c.set_attrs(path, .Some(0o700), .None)? } catch { std.sys.IoError { .. } => () }
+    let listing = try { c.list(path)? } catch { std.sys.IoError { .. } => RemoteList {} }
+    for item in listing.items { c.discard(std.path.join(path, item.name), depth + 1) }
+    try { c.rmdir(path)? } catch { std.sys.IoError { .. } => () }
+}

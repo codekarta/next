@@ -1,0 +1,145 @@
+namespace view.cats
+
+fn usage() -> str {
+    "Usage: cats [file...]\nPrint files with highlighting, and show images inline.\n"
+}
+
+fn tool_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("TERMINAL_ROOT") {
+        .Some(root) => {
+            let local = std.path.join(std.path.join(root, ".blood/bin"), name)
+            let exists = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+            if exists { return local }
+        },
+        .None => (),
+    }
+    name.clone()
+}
+
+fn raw_arg(mut argv: Vec<std.bytes.Bytes>, word: str) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(word)
+    argv.push(move bytes)
+}
+
+fn run_bbat(args: [str]) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = Vec.new()
+    raw_arg(mut argv, tool_path("bbat"))
+    raw_arg(mut argv, "--paging=never")
+    raw_arg(mut argv, "--")
+    for arg in args { raw_arg(mut argv, arg) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let status = try { std.sys.run_raw_inherit(cmd, opts)? } catch { std.sys.IoError { .. } => return 1 }
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { .. } => 1,
+        .Unknown => 1,
+    }
+}
+
+fn write_out(text: str) -> i32 needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out(std.bytes.of_str(text))?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => try { std.num.parse_u64(value)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback },
+        .None => fallback,
+    }
+}
+
+fn tty_metrics() -> (u64, u64, u64, u64) needs { std.sys.Env, std.os.Libc } {
+    let cols = env_u64("COLUMNS", 80)
+    let rows = env_u64("LINES", 24)
+    let xpixel = 0u64
+    let ypixel = 0u64
+    try {
+        let ws = std.os.term_winsize(1)?
+        if ws.cols > 0 { cols = ws.cols.to_u64() }
+        if ws.rows > 0 { rows = ws.rows.to_u64() }
+        xpixel = ws.x_pixels.to_u64()
+        ypixel = ws.y_pixels.to_u64()
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+    (cols, rows, xpixel, ypixel)
+}
+
+fn show_image(path: str) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let picture = try { view.load_image(path)? } catch { _ => return 1 }
+    let (cols, rows, xpixel, ypixel) = tty_metrics()
+    let native = view.native_images()
+    let (cell_w, cell_h) = if native {
+        view.cell_pixels(cols, rows, xpixel, ypixel)
+    } else {
+        (1u64, 2u64)
+    }
+    let (fit_cols, fit_rows) = view.fit_cells(picture, cols, rows, cell_w, cell_h, 1)
+    let drawn = if native {
+        let (pixel_w, pixel_h) = view.kitty_pixels(picture, fit_cols, fit_rows, cell_w, cell_h)
+        try { view.kitty_escape(picture, pixel_w, pixel_h, fit_cols)? } catch { _ => return 1 }
+    } else {
+        try { view.half_block_escape(picture, fit_cols, fit_rows * 2, 0)? } catch { _ => return 1 }
+    }
+    write_out(drawn)
+}
+
+fn print_path(name: str) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if name == "-" { return run_bbat(["-"]) }
+    let exists = try { std.sys.Fs.exists(name)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("cats: ${name}: No such file or directory")
+        return 1
+    }
+    let stat = try { std.sys.Fs.stat(name)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("cats: ${name}: Could not open")
+        return 1
+    } }
+    if stat.kind is .Dir {
+        std.sys.Stdio.eprintln("cats: ${name}: Is a directory")
+        return 1
+    }
+    if !(stat.kind is .File) {
+        std.sys.Stdio.eprintln("cats: ${name}: Not a regular file")
+        return 1
+    }
+    let picture = try { Option<image.Image>.Some(view.load_image(name)?) } catch { _ => Option<image.Image>.None }
+    match picture {
+        .Some(_) => {
+            if std.sys.Stdio.is_tty(1) { return show_image(name) }
+            let data = try { std.sys.Fs.read(name)? } catch { std.sys.IoError { .. } => return 1 }
+            try { std.sys.Stdio.write_out(data.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        },
+        .None => run_bbat([name.clone()]),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    match std.sys.Env.arg(0) {
+        .Some(flag) => if flag == "-h" || flag == "--help" {
+            try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        },
+        .None => (),
+    }
+    let args = std.os.args()
+    let names: Vec<str> = if args.len() == 0 { ["-"] } else { args }
+    let status = 0u8
+    for name in names {
+        let code = print_path(name)
+        if code != 0 { status = 1 }
+    }
+    status
+}
+
+test "cats usage mentions highlighting" {
+    assert usage().contains("highlighting")
+}

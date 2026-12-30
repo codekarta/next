@@ -1,0 +1,390 @@
+namespace files
+
+/// Which icon set the terminal's font can draw.
+@derive(std.Eq, std.Show, Copy)
+pub enum IconStyle {
+    /// Glyphs from the bundled JetBrains Mono Nerd Font.
+    Nerd,
+    /// Emoji for terminals without that font.
+    Emoji,
+    Off,
+}
+
+/// One icon: a Nerd Font code point and color, plus an emoji fallback.
+@derive(std.Eq, std.Show, Copy)
+pub struct Icon {
+    pub glyph: u32,
+    pub color: u32,
+    pub emoji: u32,
+}
+
+fn ic(glyph: u32, color: u32, emoji: u32) -> Icon {
+    Icon { glyph, color, emoji }
+}
+
+// Emoji fallbacks. Each is two cells wide without a variation selector.
+const E_DIR: u32 = 0x1F4C1
+const E_OPEN: u32 = 0x1F4C2
+const E_FILE: u32 = 0x1F4C4
+const E_TEXT: u32 = 0x1F4DD
+const E_BOOK: u32 = 0x1F4D6
+const E_BOOKS: u32 = 0x1F4DA
+const E_RED_BOOK: u32 = 0x1F4D5
+const E_BLUE_BOOK: u32 = 0x1F4D8
+const E_NOTEBOOK: u32 = 0x1F4D3
+const E_CHART: u32 = 0x1F4CA
+const E_SLIDES: u32 = 0x1F4C8
+const E_IMAGE: u32 = 0x1F3A8
+const E_PHOTO: u32 = 0x1F4F7
+const E_AUDIO: u32 = 0x1F3B5
+const E_VIDEO: u32 = 0x1F3AC
+const E_PKG: u32 = 0x1F4E6
+const E_DISC: u32 = 0x1F4BF
+const E_DB: u32 = 0x1F4BE
+const E_LOCK: u32 = 0x1F512
+const E_KEY: u32 = 0x1F511
+const E_LINK: u32 = 0x1F517
+const E_CFG: u32 = 0x1F527
+const E_BUILD: u32 = 0x1F528
+const E_RUN: u32 = 0x26A1
+const E_TERM: u32 = 0x1F4BB
+const E_WEB: u32 = 0x1F310
+const E_CODE: u32 = 0x1F9E9
+const E_DATA: u32 = 0x1F9F1
+const E_DROP: u32 = 0x1FA78
+const E_GIT: u32 = 0x1F500
+const E_SCROLL: u32 = 0x1F4DC
+const E_CLIP: u32 = 0x1F4CB
+const E_FONT: u32 = 0x1F524
+const E_BIN: u32 = 0x1F522
+const E_TEST: u32 = 0x1F9EA
+const E_TOOLS: u32 = 0x1F9F0
+const E_SHAPE: u32 = 0x1F4D0
+
+const C_BLUE: u32 = 0x61AFEF
+const C_SKY: u32 = 0x7CC4FA
+const C_CYAN: u32 = 0x56C8D8
+const C_GREEN: u32 = 0x8CCF7E
+const C_TEAL: u32 = 0x4EC9A0
+const C_YELLOW: u32 = 0xE8C468
+const C_ORANGE: u32 = 0xF0974F
+const C_RED: u32 = 0xEF6B73
+const C_PINK: u32 = 0xE88AC0
+const C_PURPLE: u32 = 0xC792EA
+const C_BROWN: u32 = 0xC9A27E
+const C_GRAY: u32 = 0xA8B0BC
+const C_LIGHT: u32 = 0xD5DAE1
+
+pub fn folder_icon() -> Icon { ic(0xF024B, C_SKY, E_DIR) }
+pub fn open_folder_icon() -> Icon { ic(0xF0770, C_YELLOW, E_OPEN) }
+pub fn file_icon() -> Icon { ic(0xF0214, C_GRAY, E_FILE) }
+pub fn link_icon() -> Icon { ic(0xF0339, C_CYAN, E_LINK) }
+
+fn dir_icon(name: str) -> Icon {
+    match name {
+        ".git" | ".svn" | ".hg" => ic(0xE5FB, C_ORANGE, E_GIT),
+        ".github" => ic(0xE5FD, C_LIGHT, E_GIT),
+        ".gitlab" => ic(0xF0BA0, C_ORANGE, E_GIT),
+        ".vscode" => ic(0xF0A1E, C_BLUE, E_CFG),
+        ".idea" => ic(0xE808, C_PINK, E_CFG),
+        "node_modules" => ic(0xE5FA, C_GREEN, E_PKG),
+        ".config" | "config" | "configs" | "conf" | "settings" | "etc" => ic(0xF107F, C_GRAY, E_CFG),
+        "src" | "source" | "sources" | "app" | "cmd" | "internal" => ic(0xF10F7, C_GREEN, E_CODE),
+        "lib" | "libs" | "pkg" | "packages" | "modules" | "vendor" | "deps" => ic(0xF0253, C_TEAL, E_PKG),
+        "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e" => ic(0xF0093, C_GREEN, E_TEST),
+        "doc" | "docs" | "documentation" | "documents" | "manual" => ic(0xF0C82, C_SKY, E_BOOKS),
+        "library" => ic(0xF125F, C_BROWN, E_BOOKS),
+        "downloads" | "download" => ic(0xF024D, C_GREEN, 0x1F4E5),
+        "desktop" => ic(0xF0379, C_SKY, E_TERM),
+        "pictures" | "images" | "image" | "img" | "icons" | "photos" | "screenshots" => ic(0xF024F, C_PURPLE, E_IMAGE),
+        "assets" | "static" | "resources" | "res" => ic(0xF069D, C_YELLOW, 0x2B50),
+        "music" | "audio" | "sounds" | "sound" => ic(0xF1359, C_PINK, E_AUDIO),
+        "movies" | "videos" | "video" => ic(0xF19FA, C_ORANGE, E_VIDEO),
+        "public" | "shared" => ic(0xF024C, C_TEAL, 0x1F465),
+        "applications" | "apps" => ic(0xF08C6, C_SKY, E_TERM),
+        "build" | "dist" | "out" | "output" | "target" | "release" => ic(0xF19F0, C_ORANGE, 0x1F4E4),
+        "bin" | "sbin" | "tools" | "scripts" | "script" | "utils" => ic(0xF19FC, C_GREEN, E_TOOLS),
+        ".ssh" | ".gnupg" | "secrets" | "keys" | "certs" => ic(0xF08AC, C_YELLOW, E_KEY),
+        "private" => ic(0xF0250, C_RED, E_LOCK),
+        "data" | "db" | "database" | "migrations" => ic(0xF12E3, C_YELLOW, E_DB),
+        "fonts" | "font" => ic(0xF06D6, C_PINK, E_FONT),
+        "tmp" | "temp" | "cache" | ".cache" | "caches" | "logs" | "log" => ic(0xF0ABA, C_GRAY, 0x23F3),
+        ".trash" | "trash" => ic(0xF0A79, C_GRAY, E_DIR),
+        "home" | "users" => ic(0xF10B5, C_SKY, 0x1F3E0),
+        "volumes" | "mnt" | "media" => ic(0xF02CA, C_GRAY, E_DB),
+        ".docker" | "docker" => ic(0xF0868, C_BLUE, 0x1F433),
+        ".venv" | "venv" | "__pycache__" => ic(0xF0320, C_YELLOW, 0x1F40D),
+        ".cargo" | ".rustup" => ic(0xF1617, C_ORANGE, 0x1F980),
+        ".npm" => ic(0xF06F7, C_RED, E_PKG),
+        ".blood" => ic(0xF058C, C_RED, E_DROP),
+        "components" | "widgets" | "ui" | "views" | "view" => ic(0xF0328, C_CYAN, E_CODE),
+        "api" | "server" | "backend" | "services" => ic(0xF0870, C_TEAL, E_WEB),
+        "backup" | "backups" | "archive" | "archives" => ic(0xF06EB, C_BROWN, E_PKG),
+        "patch" | "patches" => ic(0xF08DE, C_ORANGE, 0x1FA79),
+        _ => folder_icon(),
+    }
+}
+
+fn named_icon(name: str) -> Option<Icon> {
+    .Some(match name {
+        "readme" | "readme.md" | "readme.txt" | "readme.rst" | "readme.markdown" => ic(0xF02FC, C_SKY, E_BOOK),
+        "license" | "licence" | "license.md" | "license.txt" | "licence.md" | "copying" | "notice" | "ofl.txt" => ic(0xF05D1, C_YELLOW, E_SCROLL),
+        "changelog" | "changelog.md" | "changes.md" | "history.md" | "news.md" => ic(0xF02DA, C_GREEN, E_SCROLL),
+        "todo" | "todo.md" | "todo.txt" => ic(0xF0756, C_GREEN, 0x2705),
+        "agents.md" | "claude.md" | ".cursorrules" => ic(0xF06A9, C_PURPLE, 0x1F916),
+        "makefile" | "gnumakefile" | "justfile" | ".justfile" | "rakefile" | "taskfile.yml" | "taskfile.yaml" => ic(0xE673, C_ORANGE, E_BUILD),
+        "cmakelists.txt" => ic(0xE794, C_GREEN, E_BUILD),
+        "dockerfile" | "containerfile" | ".dockerignore" | "docker-compose.yml" | "docker-compose.yaml"
+            | "compose.yml" | "compose.yaml" => ic(0xF0868, C_BLUE, 0x1F433),
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitconfig" | ".gitkeep" | ".mailmap" => ic(0xF02A2, C_ORANGE, E_GIT),
+        ".gitlab-ci.yml" => ic(0xF0BA0, C_ORANGE, E_GIT),
+        "package.json" | ".npmrc" | ".npmignore" => ic(0xF06F7, C_RED, E_PKG),
+        "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "cargo.lock" | "gemfile.lock"
+            | "poetry.lock" | "composer.lock" | "go.sum" | "flake.lock" | "bun.lockb" => ic(0xF033E, C_GRAY, E_LOCK),
+        "tsconfig.json" | "jsconfig.json" => ic(0xE69D, C_BLUE, E_CFG),
+        ".nvmrc" | ".node-version" => ic(0xF0399, C_GREEN, E_CFG),
+        "cargo.toml" => ic(0xF1617, C_ORANGE, 0x1F980),
+        "go.mod" | "go.work" => ic(0xF07D3, C_CYAN, E_CODE),
+        "gemfile" => ic(0xF0D2D, C_RED, 0x1F48E),
+        "requirements.txt" | "pyproject.toml" | "pipfile" | ".python-version" => ic(0xF0320, C_YELLOW, 0x1F40D),
+        "pom.xml" => ic(0xE82C, C_RED, E_BUILD),
+        "build.gradle" | "build.gradle.kts" | "settings.gradle" | "gradlew" => ic(0xE7F2, C_TEAL, E_BUILD),
+        "composer.json" => ic(0xE783, C_BROWN, E_PKG),
+        ".editorconfig" => ic(0xE652, C_LIGHT, E_CFG),
+        ".prettierrc" | ".prettierignore" => ic(0xE6B4, C_PINK, E_CFG),
+        ".eslintrc" | ".eslintrc.json" | ".eslintrc.js" | ".eslintignore" | "eslint.config.js" | "eslint.config.mjs" => ic(0xE7D2, C_PURPLE, E_CFG),
+        "vite.config.js" | "vite.config.ts" | "vite.config.mjs" => ic(0xE8D6, C_PURPLE, E_RUN),
+        "webpack.config.js" | "webpack.config.ts" => ic(0xF072B, C_BLUE, E_CFG),
+        "tailwind.config.js" | "tailwind.config.ts" => ic(0xF13FF, C_CYAN, E_CFG),
+        ".babelrc" | "babel.config.js" => ic(0xF0A25, C_YELLOW, E_CFG),
+        "jenkinsfile" => ic(0xE66E, C_RED, E_BUILD),
+        ".nextrc" | ".zshrc" | ".zprofile" | ".zshenv" | ".zlogin" | ".zlogout" => ic(0xE6B9, C_GREEN, E_TERM),
+        ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" | ".inputrc" => ic(0xF1183, C_GREEN, E_TERM),
+        ".zsh_history" | ".bash_history" | ".terminal_history" => ic(0xF02DA, C_GRAY, E_SCROLL),
+        ".vimrc" | ".gvimrc" => ic(0xE62B, C_GREEN, E_CFG),
+        ".emacs" => ic(0xE632, C_PURPLE, E_CFG),
+        ".env" | ".env.local" | ".env.example" | ".env.development" | ".env.production" => ic(0xF0306, C_YELLOW, E_KEY),
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "authorized_keys" | "known_hosts" => ic(0xF0306, C_YELLOW, E_KEY),
+        ".ds_store" | "thumbs.db" | "desktop.ini" => ic(0xF0613, C_GRAY, E_FILE),
+        "favicon.ico" => ic(0xE623, C_YELLOW, 0x2B50),
+        _ => return .None,
+    })
+}
+
+fn ext_icon(ext: str) -> Option<Icon> {
+    .Some(match ext {
+        // Documents
+        "txt" | "text" => ic(0xF0219, C_LIGHT, E_TEXT),
+        "md" | "markdown" | "mdown" | "mkd" | "mdx" => ic(0xF0354, C_SKY, E_TEXT),
+        "rst" | "adoc" | "asciidoc" => ic(0xF0219, C_TEAL, E_TEXT),
+        "org" => ic(0xE633, C_TEAL, E_TEXT),
+        "tex" | "latex" | "sty" | "cls" | "bib" => ic(0xE81F, C_GREEN, E_SCROLL),
+        "log" => ic(0xF0279, C_GRAY, E_CLIP),
+        "pdf" => ic(0xF0226, C_RED, E_RED_BOOK),
+        "doc" | "docx" | "docm" | "dot" | "dotx" | "odt" | "rtf" | "pages" => ic(0xF022C, C_BLUE, E_BLUE_BOOK),
+        "epub" | "mobi" | "azw" | "azw3" | "fb2" | "djvu" | "cbz" | "cbr" => ic(0xF05DA, C_GREEN, E_BOOK),
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "numbers" => ic(0xF021B, C_GREEN, E_CHART),
+        "csv" | "tsv" => ic(0xF0218, C_GREEN, E_CHART),
+        "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "odp" => ic(0xF0227, C_ORANGE, E_SLIDES),
+        "eml" | "msg" | "mbox" => ic(0xF01EE, C_SKY, 0x1F4E7),
+        "ics" | "ical" => ic(0xF00ED, C_RED, 0x1F4C5),
+        "vcf" | "vcard" => ic(0xF05D2, C_SKY, 0x1F4C7),
+        "ipynb" => ic(0xE80F, C_ORANGE, E_NOTEBOOK),
+        // Images and design
+        "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "ico" | "icns" | "ppm" | "pgm" | "pbm"
+            | "qoi" | "tga" | "exr" | "hdr" | "avif" | "jxl" => ic(0xF021F, C_PURPLE, E_IMAGE),
+        "jpg" | "jpeg" | "jfif" | "heic" | "heif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" => ic(0xF0100, C_PURPLE, E_PHOTO),
+        "svg" | "svgz" | "eps" => ic(0xF0721, C_ORANGE, E_SHAPE),
+        "psd" | "psb" => ic(0xE7B8, C_BLUE, E_IMAGE),
+        "ai" => ic(0xE7B4, C_ORANGE, E_IMAGE),
+        "xd" => ic(0xE8E9, C_PINK, E_IMAGE),
+        "fig" => ic(0xE7DA, C_PURPLE, E_IMAGE),
+        "sketch" | "xcf" | "kra" | "afdesign" | "afphoto" | "drawio" | "excalidraw" => ic(0xF03D8, C_ORANGE, E_IMAGE),
+        "blend" => ic(0xF00AB, C_ORANGE, E_SHAPE),
+        "obj" | "stl" | "fbx" | "gltf" | "glb" | "3mf" | "dae" | "usdz" | "ply" => ic(0xF01A7, C_CYAN, E_SHAPE),
+        "dwg" | "dxf" | "step" | "stp" | "iges" | "scad" => ic(0xF0EEB, C_CYAN, E_SHAPE),
+        // Audio and video
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "oga" | "opus" | "m4a" | "m4b" | "wma" | "aiff"
+            | "aif" | "alac" | "mid" | "midi" | "amr" | "caf" => ic(0xF075A, C_PINK, E_AUDIO),
+        "m3u" | "m3u8" | "pls" => ic(0xF0CB8, C_PINK, E_AUDIO),
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "flv" | "wmv" | "m4v" | "mpg" | "mpeg" | "3gp" | "ogv" | "m2ts" => ic(0xF022B, C_ORANGE, E_VIDEO),
+        "srt" | "vtt" | "ass" | "ssa" | "sub" => ic(0xF0A16, C_YELLOW, 0x1F4AC),
+        // Archives and packages
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "7z" | "rar" | "zst"
+            | "lz" | "lz4" | "lzma" | "cab" | "br" | "z" => ic(0xF05C4, C_BROWN, E_PKG),
+        "iso" | "img" | "dmg" | "vhd" | "vhdx" | "vmdk" | "qcow2" | "vdi" => ic(0xF05EE, C_GRAY, E_DISC),
+        "deb" => ic(0xF08DA, C_PINK, E_PKG),
+        "rpm" => ic(0xF111B, C_RED, E_PKG),
+        "apk" | "aab" => ic(0xF0032, C_GREEN, 0x1F916),
+        "ipa" => ic(0xF0035, C_LIGHT, 0x1F4F1),
+        "pkg" | "mpkg" | "whl" | "gem" | "crate" | "nupkg" | "snap" | "flatpak" | "vsix" | "xpi" | "crx" => ic(0xF03D7, C_BROWN, E_PKG),
+        "torrent" => ic(0xF0347, C_GREEN, 0x1F9F2),
+        // Executables and binaries
+        "exe" | "msi" | "msix" | "com" | "scr" => ic(0xF05B3, C_BLUE, E_RUN),
+        "appimage" | "run" => ic(0xF033D, C_YELLOW, 0x1F427),
+        "dll" | "so" | "dylib" | "a" | "lib" | "o" | "ko" => ic(0xF0431, C_GRAY, E_CODE),
+        "bin" | "dat" | "elf" | "hex" | "zwc" | "pyc" | "class" | "beam" => ic(0xF03A0, C_GRAY, E_BIN),
+        "wasm" | "wat" => ic(0xE8E0, C_PURPLE, E_CODE),
+        // Fonts and security
+        "ttf" | "otf" | "woff" | "woff2" | "eot" | "ttc" | "pfb" => ic(0xF06D6, C_PINK, E_FONT),
+        "pem" | "crt" | "cer" | "der" | "p12" | "pfx" | "csr" | "p7b" => ic(0xF1186, C_YELLOW, E_KEY),
+        "key" | "pub" | "ppk" | "keystore" | "jks" => ic(0xF0306, C_YELLOW, E_KEY),
+        "gpg" | "pgp" | "asc" | "age" | "enc" | "kdbx" | "sig" => ic(0xF099D, C_YELLOW, E_LOCK),
+        "lock" => ic(0xF033E, C_GRAY, E_LOCK),
+        "sha256" | "sha512" | "sha1" | "md5" | "sum" => ic(0xF0216, C_GRAY, 0x2705),
+        // Data and config
+        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" | "har" | "webmanifest" => ic(0xF0626, C_YELLOW, E_DATA),
+        "yaml" | "yml" => ic(0xF107B, C_RED, E_CFG),
+        "toml" => ic(0xE6B2, C_ORANGE, E_CFG),
+        "xml" | "xsd" | "xsl" | "xslt" | "plist" | "dtd" | "rss" | "atom" | "csproj" | "xaml" | "resx" => ic(0xF05C0, C_ORANGE, E_DATA),
+        "ini" | "cfg" | "conf" | "config" | "cnf" | "properties" | "prefs" | "rc" | "env" => ic(0xF0493, C_GRAY, E_CFG),
+        "db" | "sqlite" | "sqlite3" | "db3" | "mdb" | "accdb" | "duckdb" | "realm" => ic(0xF01BC, C_YELLOW, E_DB),
+        "sql" | "psql" | "plsql" => ic(0xF01BC, C_ORANGE, E_DB),
+        "parquet" | "avro" | "orc" | "arrow" | "feather" | "h5" | "hdf5" | "npy" | "npz" | "pkl" | "mat" => ic(0xF0C7E, C_TEAL, E_DB),
+        "onnx" | "pt" | "pth" | "safetensors" | "gguf" | "tflite" | "ckpt" => ic(0xF09D1, C_PINK, 0x1F9E0),
+        "proto" | "thrift" | "capnp" | "fbs" => ic(0xF109B, C_CYAN, E_DATA),
+        "graphql" | "gql" => ic(0xF0877, C_PINK, E_DATA),
+        "prisma" => ic(0xE86E, C_TEAL, E_DB),
+        "tf" | "tfvars" | "hcl" => ic(0xF1062, C_PURPLE, E_CFG),
+        "diff" | "patch" => ic(0xF08AA, C_ORANGE, 0x1FA79),
+        "bak" | "backup" | "old" | "orig" => ic(0xF0670, C_GRAY, E_FILE),
+        "tmp" | "temp" | "swp" | "part" | "crdownload" => ic(0xF12E1, C_GRAY, 0x23F3),
+        "lnk" | "url" | "webloc" | "desktop" => ic(0xF1177, C_CYAN, E_LINK),
+        "gpx" | "kml" | "kmz" | "shp" | "osm" => ic(0xF034D, C_GREEN, 0x1F4CD),
+        "fasta" | "fa" | "fastq" | "fq" | "sam" | "bam" | "pdb" => ic(0xF0684, C_TEAL, 0x1F9EC),
+        // Programming languages
+        "blood" => ic(0xF058C, C_RED, E_DROP),
+        "inc" => ic(0xF022E, C_GRAY, E_CODE),
+        "js" | "mjs" | "cjs" => ic(0xF031E, C_YELLOW, E_CODE),
+        "ts" | "cts" => ic(0xF06E6, C_BLUE, E_CODE),
+        "jsx" => ic(0xF0708, C_YELLOW, E_CODE),
+        "tsx" => ic(0xF0708, C_CYAN, E_CODE),
+        "vue" => ic(0xF0844, C_GREEN, E_CODE),
+        "svelte" => ic(0xE8B7, C_ORANGE, E_CODE),
+        "astro" => ic(0xE735, C_PURPLE, 0x1F680),
+        "coffee" => ic(0xE751, C_BROWN, 0x2615),
+        "html" | "htm" | "xhtml" => ic(0xF031D, C_ORANGE, E_WEB),
+        "css" => ic(0xF031C, C_BLUE, E_IMAGE),
+        "scss" | "sass" => ic(0xF07EC, C_PINK, E_IMAGE),
+        "less" => ic(0xE758, C_BLUE, E_IMAGE),
+        "styl" => ic(0xE759, C_GREEN, E_IMAGE),
+        "hbs" | "handlebars" | "mustache" => ic(0xE60F, C_ORANGE, E_WEB),
+        "ejs" => ic(0xE618, C_YELLOW, E_WEB),
+        "pug" | "jade" => ic(0xE686, C_BROWN, E_WEB),
+        "j2" | "jinja" | "jinja2" | "njk" | "twig" | "liquid" | "tmpl" | "tpl" | "gotmpl" | "erb" | "haml" => ic(0xF0174, C_ORANGE, E_WEB),
+        "py" | "pyw" | "pyi" | "pyx" => ic(0xF0320, C_YELLOW, 0x1F40D),
+        "rs" => ic(0xF1617, C_ORANGE, 0x1F980),
+        "go" => ic(0xF07D3, C_CYAN, E_CODE),
+        "c" => ic(0xF0671, C_BLUE, E_CODE),
+        "h" | "hpp" | "hh" | "hxx" => ic(0xF022E, C_PURPLE, E_CODE),
+        "cpp" | "cc" | "cxx" | "c++" | "ino" => ic(0xF0672, C_BLUE, E_CODE),
+        "cs" | "csx" => ic(0xF031B, C_PURPLE, E_CODE),
+        "fs" | "fsx" | "fsi" => ic(0xE7A7, C_CYAN, E_CODE),
+        "java" | "jar" | "war" => ic(0xF0B37, C_ORANGE, 0x2615),
+        "kt" | "kts" => ic(0xF1219, C_PURPLE, E_CODE),
+        "scala" | "sc" | "sbt" => ic(0xE737, C_RED, E_CODE),
+        "groovy" | "gradle" => ic(0xE775, C_TEAL, E_CODE),
+        "clj" | "cljs" | "cljc" | "edn" => ic(0xE768, C_GREEN, E_CODE),
+        "swift" => ic(0xF06E5, C_ORANGE, 0x1F426),
+        "m" | "mm" => ic(0xE84D, C_BLUE, E_CODE),
+        "dart" => ic(0xE798, C_CYAN, 0x1F3AF),
+        "rb" | "rake" | "gemspec" => ic(0xF0D2D, C_RED, 0x1F48E),
+        "cr" => ic(0xE7AC, C_LIGHT, 0x1F48E),
+        "php" | "phtml" => ic(0xF031F, C_PURPLE, 0x1F418),
+        "pl" | "pm" | "raku" => ic(0xE769, C_BLUE, 0x1F42B),
+        "lua" | "luau" => ic(0xF08B1, C_BLUE, 0x1F319),
+        "r" | "rmd" | "qmd" => ic(0xF07D4, C_BLUE, E_CHART),
+        "jl" => ic(0xE80D, C_PURPLE, E_CODE),
+        "hs" | "lhs" | "cabal" => ic(0xF0C92, C_PURPLE, E_CODE),
+        "ml" | "mli" => ic(0xE84E, C_ORANGE, 0x1F42A),
+        "ex" | "exs" | "heex" => ic(0xE7CD, C_PURPLE, 0x1F4A7),
+        "erl" | "hrl" => ic(0xE7B1, C_RED, E_CODE),
+        "elm" => ic(0xE7CE, C_CYAN, E_CODE),
+        "gleam" => ic(0xE914, C_PINK, E_CODE),
+        "zig" | "zon" => ic(0xE8EF, C_ORANGE, E_RUN),
+        "nim" => ic(0xE841, C_YELLOW, 0x1F451),
+        "d" => ic(0xE7AF, C_RED, E_CODE),
+        "v" => ic(0xE6AC, C_BLUE, E_CODE),
+        "lisp" | "lsp" | "cl" | "el" | "scm" | "ss" | "rkt" | "fnl" => ic(0xF0627, C_PURPLE, E_CODE),
+        "sol" => ic(0xE8A6, C_GRAY, E_CODE),
+        "nix" => ic(0xF1105, C_SKY, E_CFG),
+        "f" | "f90" | "f95" | "for" => ic(0xF121A, C_PURPLE, E_CODE),
+        "cob" | "cbl" => ic(0xE900, C_BLUE, E_CODE),
+        "asm" | "s" | "nasm" => ic(0xE6AB, C_ORANGE, E_BIN),
+        "glsl" | "hlsl" | "wgsl" | "metal" | "vert" | "frag" | "shader" | "cu" => ic(0xF061A, C_GREEN, E_CODE),
+        "gd" | "tscn" | "godot" => ic(0xE7EE, C_BLUE, 0x1F3AE),
+        "unity" | "prefab" => ic(0xF06AF, C_LIGHT, 0x1F3AE),
+        "vim" => ic(0xE62B, C_GREEN, E_CFG),
+        "cmake" | "mk" | "mak" | "ninja" | "bzl" | "bazel" => ic(0xE673, C_ORANGE, E_BUILD),
+        // Shell
+        "sh" | "bash" | "ksh" | "command" | "awk" | "sed" => ic(0xF018D, C_GREEN, E_TERM),
+        "zsh" => ic(0xE6B9, C_GREEN, E_TERM),
+        "fish" => ic(0xF023A, C_GREEN, 0x1F41F),
+        "ps1" | "psm1" | "psd1" => ic(0xF0A0A, C_BLUE, E_TERM),
+        "bat" | "cmd" => ic(0xF018D, C_YELLOW, E_TERM),
+        _ => return .None,
+    })
+}
+
+fn ext_of(name: str) -> str {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' { return name[i + 1..name.len()].clone() }
+    }
+    ""
+}
+
+/// Picks the icon for a file or folder from its name and kind.
+pub fn icon_for(entry: Entry) -> Icon {
+    if entry.kind is .Link { return link_icon() }
+    if entry.kind is .Other { return ic(0xF07E5, C_GRAY, 0x1F50C) }
+    let name = ascii_lower(leaf_name(entry))
+    let ext = ext_of(name)
+    if entry.is_dir {
+        return match ext {
+            "app" => ic(0xF08C6, C_SKY, E_TERM),
+            "framework" | "bundle" | "kext" | "plugin" => ic(0xF0431, C_GRAY, E_CODE),
+            "xcodeproj" | "xcworkspace" => ic(0xE8E8, C_BLUE, E_BUILD),
+            "photoslibrary" => ic(0xF02F9, C_PURPLE, E_PHOTO),
+            _ => dir_icon(name),
+        }
+    }
+    if named_icon(name) is .Some(found) { return found }
+    if name.starts_with("dockerfile.") || name.starts_with("docker-compose.") { return ic(0xF0868, C_BLUE, 0x1F433) }
+    if name.starts_with(".env.") { return ic(0xF0306, C_YELLOW, E_KEY) }
+    if name.starts_with("license") { return ic(0xF05D1, C_YELLOW, E_SCROLL) }
+    if ext.len() > 0 {
+        if ext_icon(ext) is .Some(found) { return found }
+    }
+    if entry.exec { return ic(0xF018D, C_GREEN, E_RUN) }
+    file_icon()
+}
+
+/// The text drawn in the two-cell icon column.
+pub fn icon_text(i: Icon, style: IconStyle) -> str {
+    match style {
+        .Nerd => std.text.from_scalar(i.glyph),
+        .Emoji => std.text.from_scalar(i.emoji),
+        .Off => "",
+    }
+}
+
+pub fn icon_color(i: Icon) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.hex(i.color)
+}
+
+/// `FILES_ICONS=nerd|emoji|off` overrides the choice made from the environment.
+pub fn choose_icon_style(forced: str, native: bool, term: str, program: str) -> IconStyle {
+    match forced {
+        "nerd" => return .Nerd,
+        "emoji" => return .Emoji,
+        "off" | "none" => return .Off,
+        _ => (),
+    }
+    if native { return .Nerd }
+    if term == "dumb" || term == "linux" { return .Off }
+    // These terminals ship Nerd Font symbols themselves.
+    if term == "xterm-kitty" || term == "xterm-ghostty" || program == "ghostty" || program == "WezTerm" { return .Nerd }
+    .Emoji
+}

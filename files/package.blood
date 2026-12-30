@@ -1,0 +1,29 @@
+Package {
+    name: "files"
+    version: "0.1.0"
+    entry: "files.main"
+    ffi: Ffi {
+        symbols: ["files_job_*"]
+        macos: Link {
+            c_sources: ["job.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["job.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["job.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["shell32"]
+        }
+    }
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "fuzzy", source: .Blood },
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true },
+        Dep { name: "regex", source: .Blood },
+    ]
+}

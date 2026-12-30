@@ -1,0 +1,56 @@
+# Build output
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.dylib
+*.so
+*.dSYM/
+/terminal
+/view/view
+/patch/patch
+*.zwc
+*.bak
+
+# Downloaded dependencies and models
+view/vendor/pdfium/
+view/vendor/office2pdf/
+*.gguf
+
+# Release packages
+/dist/
+*.dmg
+*.deb
+*.rpm
+*.nupkg
+
+# Shell state written when the project folder is used as ZDOTDIR
+.zsh_history*
+.zsh_sessions/
+.zcompdump*
+.histfile
+
+# Secrets and signing keys
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.gpg
+*.asc
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Scratch files
+/files/abc.txt

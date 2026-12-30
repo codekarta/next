@@ -1,0 +1,134 @@
+# Advanced Next features
+
+These features go beyond a plain shell. Several also work in an external terminal; items marked native window apply only to `./start --window`.
+
+1. Launch a native Next window in the current directory with `./start --window`.
+2. Double-click the window title to expand the window to the screen, and double-click again to restore the previous size. (native window)
+3. Click within the active command to move the cursor.
+4. Click a prompt breadcrumb to navigate to that directory.
+5. Underline clickable paths and listing entries only on hover in the native window. (native window)
+6. Click a folder in plain `ls` output to enter it.
+7. Click a file in plain `ls` output to open it inside the terminal.
+8. Show clickable hidden entries with `ls -a` or `ls -A`.
+9. Keep names clickable in long listings such as `ls -l` and `ls -la`.
+10. List a specific directory with clickable entries using `ls directory` or `ls -la directory`.
+11. Browse the current folder in a full-screen terminal view with `files`.
+12. Search names in the current folder and its subfolders, filter by folders, files, images, docs, PDF, or sheets, sort columns, and show hidden items in `files`.
+13. Open a folder or file from `files` without leaving the terminal. Text, images, and known previews open directly. Unknown binary files stay closed. Executables ask for confirmation first.
+14. Press Left to go up a folder and Right to enter the selected folder or open the selected file in `files`.
+15. Press `g` in `files` to leave the browser and `cd` to the folder you were viewing.
+16. Press Ctrl-G before a click in an external terminal to enable one-time mouse navigation.
+17. Print files with syntax highlighting using `cats`.
+18. Show images inline with `cats`.
+19. Use `open` and `edit` interchangeably for text files, images, and document previews.
+20. Create a new text file by opening a new path and saving it.
+21. Edit text in a full-screen Blood editor inside the terminal that understands everyday Vim commands.
+22. Use Normal, Insert, Replace, Visual, Visual Line, Visual Block, and Command-line modes.
+23. Show relative line numbers, syntax highlighting with italic comments, indent guides, and the active line while editing.
+24. Save changes with `:w`, `Space w`, or Cmd-S (Ctrl-Shift-S outside macOS).
+25. Close the editor with `:q`, `ZZ`, `Space q`, Cmd-W, or the × button. Esc only cancels. Unsaved changes open a dialog with Save, Discard, and Cancel.
+26. Undo and redo with `u` and Ctrl-R, or Cmd-Z and Cmd-Shift-Z. Each Vim command, including a whole Insert session, is one undo step.
+27. Search with `/`, `?`, `*`, and `#`, see matches as you type, and move between them with `n` and `N`.
+28. Click in the editor to move the cursor, drag to select, Shift-click to extend, double-click for a word, triple-click for a line, and use the wheel or scrollbar to scroll.
+29. Keep binary files out of the editor and show a hex dump for types without a richer preview.
+30. Preview PNG, JPEG, and other images with colored text blocks in this terminal.
+31. Show images inline with Kitty graphics from `cats` in the native window. (native window)
+32. Fit images to the terminal dimensions and preserve their aspect ratio.
+33. Show the first frame of animated images.
+34. Press q, Esc, or Enter to close an image and return to the shell.
+35. Open images and text files from `files` with a working terminal.
+36. Preview PDF files as drawn pages inside the terminal, including common Unicode fonts. Press `n`/`p` or the arrow keys to change pages, and `t` to switch to extracted text.
+37. Preview `.docx` and `.odt` files as extracted text inside the terminal.
+38. Preview `.xlsx` workbooks as tables inside the terminal.
+39. Preview CSV and TSV files as aligned tables inside the terminal.
+40. Pretty-print JSON files inside the terminal.
+41. Open Markdown files in a split view with the editor on the left and a live rendered preview on the right.
+42. Switch between the Markdown split and a full-window preview with Ctrl+K, or hide the split with `Space s`.
+43. Press `e` in the Markdown preview to return to the Vim-style editor at the same place.
+44. Inspect SQLite databases by table and sample rows inside the terminal.
+45. List ZIP and tar archive contents inside the terminal.
+46. Scroll a document preview with `j`/`k`, Space, and the arrow keys, then press `q` to close it.
+47. Drag across terminal text to select it, even while the prompt is accepting mouse clicks. (native window)
+48. Double-click to select a word and triple-click to select a line. (native window)
+49. Hold Option and drag to make a rectangular block selection. (native window)
+50. Shift-click to extend the current selection. (native window)
+51. Hold Shift and drag to select text while a program such as Vim or tmux is using the mouse. (native window)
+52. Copy the selection with Cmd-C, paste with Cmd-V, and select the whole buffer with Cmd-A. (native window)
+53. Copy text as soon as a selection is finished. (native window)
+54. Paste with a right-click. Hold Shift and right-click to paste while a program such as Vim is using the mouse. (native window)
+55. Keep click-to-open paths and click-to-move-cursor working: a click without a drag still navigates. (native window)
+56. Pinch in or out on the trackpad to change the terminal font size. Two-finger double-tap restores the default size. (native window)
+57. Click a path component in `pwd` output to navigate to that directory.
+58. Open images in the native window with Kitty graphics at the terminal pixel size. (native window)
+59. Search file and folder names in subfolders from `files`.
+60. Match a glob such as `*.blood` or a regular expression such as `feat.*md` automatically while searching names in `files`.
+61. Filter `files` by Images, Docs, PDF, and Sheet after All, Folders, and Files.
+62. Open Markdown, text, images, and known document previews from `files`.
+63. Keep unknown binary files closed in `files`, and ask before opening an executable.
+64. Scroll the `files` list with the mouse wheel or trackpad, and show a scrollbar on the right when the listing is taller than the view.
+65. Show a colored icon beside every file and folder in `files`, chosen by file type and name, such as PDF, Word, Excel, images, audio, video, archives, databases, programming languages, `Makefile`, and `.gitignore`.
+66. Give well-known folders such as `src`, `docs`, `tests`, and `Downloads` their own icons in `files`.
+67. Fall back to emoji icons in `files` when the terminal lacks the bundled icon font, and choose a set with `FILES_ICONS=nerd`, `emoji`, or `off`.
+68. Drag a file or folder in `files` onto another folder to move it there, or onto the path bar at the top to move it up one level. Press Esc to cancel.
+69. Drag files and folders between `files` views in any vertical or horizontal split. Drop on a folder to put the item inside it, or anywhere else in that split to put it in the open folder. (native window)
+70. Hold Option or Ctrl while dropping in `files` to copy the item instead of moving it.
+71. Keep both items under a numbered name, or cancel, when a drop in `files` would clash with an existing name. Drops never overwrite anything.
+72. Drag an item from `files` onto a shell prompt in another split to insert its path. (native window)
+73. Hide the Kind, Modified, and Size columns in narrow `files` splits so names stay readable.
+74. Show the icon and name of the item being dragged in `files` beside the mouse pointer, along with whether dropping will move or copy it.
+75. Fit each PDF page inside the available terminal or split space, centered below the header, and refit it when the pane is resized.
+76. Click Split right or Split down in the top bar of `files` to open another `files` view of the same folder in a new split. (native window)
+77. Click the × button in the top bar of `files` to close that split without confirmation. On the only pane in a tab, it returns to the shell. (native window)
+78. Preview `.docx` Word documents as drawn pages and `.pptx` presentations as drawn slides, with the same page keys as a PDF. Press `t` to switch to extracted text, which also opens when pages cannot be drawn.
+79. Browse `.xlsx`, CSV, and TSV files in a read-only grid with column letters, row numbers, and the selected cell's full value. Move with the arrow keys, `hjkl`, the mouse wheel, or a click.
+80. Switch between named sheets in a workbook with Tab and Shift-Tab or by clicking a tab, and see dates, percentages, and currency formatted.
+81. Press `t` in an `.xlsx` grid to see the workbook's drawn pages, and `t` again to return to the grid.
+82. Press Enter in `files` to open the selected folder or file, even right after clicking a filter. Tab and Shift-Tab switch filters, and the active filter is highlighted.
+83. Combine counts, operators, motions, and text objects in the editor, as in `3dw`, `ci"`, `yap`, and `>ip`.
+84. Repeat the last change with `.`, record macros with `q{a-z}`, and play them with `@{a-z}` or `@@`.
+85. Use Vim registers, marks, and the jump list with Ctrl-O and Ctrl-I.
+86. Run Ex commands with ranges, including `:s`, `:g`, `:v`, `:d`, `:y`, `:m`, `:t`, `:normal`, `:sort`, and `:set`, with history and Tab completion.
+87. Copy, cut, paste, select all, save, undo, find, and close in the editor with Cmd on macOS and Ctrl-Shift elsewhere. Ctrl shortcuts belong to Vim. `Space` followed by a letter reaches the same actions in any terminal.
+88. Share the system clipboard with other apps. Yanks go to the clipboard and deletes stay in Vim registers.
+89. Select a rectangular block with Ctrl-V or Option-drag, then copy, paste, or edit every row of it.
+90. Find and replace in a floating panel with match case, whole word, regex, and in-selection options. Regex replacements accept `$1`, `${name}`, and `$0`.
+91. See key hints after `Space`, `g`, `z`, or `"`, search all editor actions in a command palette, and right-click for an editing menu.
+92. Follow the terminal's light or dark background in the editor, with a color-coded status line, a cursor shaped by mode, and search marks on the scrollbar.
+93. Forward Cmd shortcuts and Shift-click to the editor while it is open. (native window)
+94. Rename the selected file or folder in `files` with Cmd+R (native window on macOS) or Ctrl+R (elsewhere), or F2. Edit the name in place, press Enter to save or Esc to cancel. Existing items are never overwritten.
+95. Click a file in `files` to see a read-only preview in a pane on the right. The arrow keys move the preview along with the selection, and Enter or a double-click opens the full viewer or editor. Windows narrower than 90 columns open the full viewer directly.
+96. Scroll the side preview with the wheel or Page Up and Page Down, and turn PDF pages, slides, and sheets with the arrows in its header. Esc closes the preview.
+97. Open a file from `files` in its default desktop app with Cmd-click (native window on macOS), Option-click (other Mac terminals), Ctrl-click (Windows and Linux), Ctrl-O, or the App button in the preview. Executables, scripts, and installers ask for confirmation first.
+98. Open a missing path with `open` or `edit` in an empty editor marked `[new]`. The file is created on the first save, and leaving without saving creates nothing.
+99. Type `:` commands and `/` or `?` searches on the bottom row of the editor, as in Vim. Tab completions appear in one row above it.
+100. List folders before files in plain `ls`, filling columns from top to bottom and sizing each column to its own names.
+101. Shorten very long names in the middle of plain `ls` output when that fits more columns. Shortened entries stay clickable.
+102. Print one full, clickable name per line with `ls -1`. Combine it with hidden entries or a directory, as in `ls -1a` or `ls -1 directory`.
+103. Switch an `ssh` session in the native window to files mode with the **Files** button in the top bar, Cmd+E (Ctrl+Shift+B on Linux), or `files [dir]` at the remote prompt. Local files appear on the left and remote files on the right while the session keeps running.
+104. Return to the SSH terminal with the same button or shortcut, Esc, `q`, ×, Cmd+W, or the × on the tab. The SSH connection stays open, and both file views keep their search, selection, and running transfers.
+105. Open the remote view in the shell's current folder, and press `g` there to return and `cd` the remote shell to the folder shown. This works with bash and zsh on the server.
+106. Drag between machines to copy in either direction. Within one machine a drag moves, or copies with Option or Ctrl. Name clashes offer Keep both, and drops never overwrite.
+107. Search remote subfolders and transfer files in the background, with progress in the status line and Esc to cancel.
+108. Open and edit remote files in the usual viewer. Saved edits upload when the editor closes, and `files` asks first if the file changed on the server.
+109. Drop a remote item on a local prompt to insert `host:/path`, or on a prompt for the same host to insert the plain path.
+110. Open the selected file from `files` in its default desktop app with Cmd+Enter. (native window on macOS)
+111. Separate each command and its output from the next with a divider line, like Warp blocks. Press Cmd+L (Ctrl+Shift+L on Linux and Windows) to show or hide the dividers on all output, including earlier commands. The choice is remembered. (native window)
+112. Spot failed commands by the blood red divider below them. Other dividers stay gray. (native window)
+113. Open and close the side preview in `files` with Space when the search is empty, or with Cmd+P (native window on macOS) or Ctrl+P (elsewhere), even while searching.
+114. Resize the side preview in `files` by dragging its divider or pressing Shift+Left and Shift+Right. Double-click the divider to reset it. The content refits, and the width is kept while that `files` view is open.
+115. Lay out Markdown across the full width of the window and reflow it when the window is resized.
+116. Render Markdown tables, nested and task lists, quotes, GitHub-style alerts, footnotes, front matter, highlights, emoji shortcodes, math, and common inline HTML.
+117. See headings in larger type and Mermaid diagrams drawn as graphics, including flowcharts, sequence, state, class, pie, mind map, ER, git graph, and timeline diagrams. (native window; other terminals use text)
+118. Read Gantt, journey, XY, quadrant, kanban, and sankey Mermaid charts as simple text charts. Unsupported kinds show their source with a note.
+119. Get syntax highlighting in Markdown code blocks and in the Markdown source, and copy a code block with one click.
+120. See local images inline in Markdown documents.
+121. Search a Markdown preview, jump between headings with an outline, and follow links to headings, local files, and web pages.
+122. Keep the Markdown preview scrolled in step with the editor, and drag the divider to resize the split.
+123. Preview Markdown beside the list in `files` with the same styling, headings, and diagrams, without the editor.
+124. Install Next from a macOS, Linux, or Windows installer, or with Homebrew, apt, dnf/yum, or Chocolatey.
+125. Enable local English commands with `ask on` in Next's Zsh prompt (installers bundle llama.cpp). First enable downloads Unsloth Qwen3.5-0.8B Q4_K_M (~533 MB). Use `ask "show hidden files"` or `ask "rename old.txt to new.txt"`. Simple requests skip thinking, selected multi-condition phrases enable it. Review every proposal before pressing Enter or cancel with Ctrl+C. `ask off` disables assistance and retains cached weights.
+125. Install the latest Next release with a single `curl ... | sh` command, or `irm ... | iex` on Windows.
+126. After `ask on`, type simple English questions directly at the Next Zsh prompt. Next supplies the OS, Zsh version and working directory. The model can request one read-only lookup of local file names, directories, process names or common utilities. Use ask explicitly for ambiguous shell input.
+127. While local inference runs, Next shows a temporary Thinking… message with a clickable Abort button. Ctrl+C also cancels generation.
+128. The Zsh prompt shows ask:on when the local server responds, ask:idle when enabled but unavailable, and no label when disabled. Run `ask status` to check the mode. `ask on` loads Qwen into a shared local process and `ask off` stops it while retaining the downloaded model.
+129. Every generated command appears under Proposed and waits for Enter at the editable Zsh prompt.

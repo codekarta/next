@@ -1,0 +1,413 @@
+namespace view
+
+const MAX_SHEET_ROWS: u64 = 1_048_576
+const MAX_SHEET_COLS: u64 = 16_384
+const MAX_BOOK_CELLS: u64 = 2_000_000
+
+pub struct Cell {
+    pub col: u64,
+    pub text: str,
+    pub numeric: bool = false,
+}
+
+pub struct SheetRow {
+    pub index: u64,
+    pub cells: Vec<Cell>,
+}
+
+/// One worksheet. Only filled rows and cells are stored, in ascending order.
+pub struct Sheet {
+    pub name: str,
+    pub rows: Vec<SheetRow>,
+    pub height: u64 = 0,
+    pub width: u64 = 0,
+    pub widths: Vec<u64>,
+    pub truncated: bool = false,
+}
+
+/// Position of row `index` in `sheet.rows`, or `sheet.rows.len()` when that row is empty.
+pub fn row_slot(sheet: Sheet, index: u64) -> u64 {
+    let lo = 0u64
+    let hi = sheet.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = sheet.rows[mid].index
+        if at == index { return mid }
+        if at < index { lo = mid + 1 } else { hi = mid }
+    }
+    sheet.rows.len()
+}
+
+pub fn cell_slot(row: SheetRow, col: u64) -> u64 {
+    let lo = 0u64
+    let hi = row.cells.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = row.cells[mid].col
+        if at == col { return mid }
+        if at < col { lo = mid + 1 } else { hi = mid }
+    }
+    row.cells.len()
+}
+
+pub fn cell_text(sheet: Sheet, row: u64, col: u64) -> str {
+    let r = row_slot(sheet, row)
+    if r == sheet.rows.len() { return "" }
+    let c = cell_slot(sheet.rows[r], col)
+    if c == sheet.rows[r].cells.len() { return "" }
+    sheet.rows[r].cells[c].text.clone()
+}
+
+/// Makes untrusted text safe for one terminal row.
+pub fn one_line(text: str) -> str {
+    let clean = true
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 || b == 0xc2u8 {
+            clean = false
+            break
+        }
+    }
+    if clean { return text.clone() }
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let end = char_end(text, i)
+        let c = std.text.decode_char(text, i).c
+        if c == 10 || c == 9 {
+            out.push(" ")
+        } else if c >= 32 && c != 127 && !(c >= 128 && c < 160) {
+            out.push(text[i..end])
+        }
+        i = end
+    }
+    out
+}
+
+fn finish_sheet(mut sheet: Sheet) {
+    let sorted = true
+    for i in 1..std.num.max(sheet.rows.len(), 1) {
+        if sheet.rows[i].index <= sheet.rows[i - 1].index { sorted = false }
+    }
+    if !sorted { sheet.rows.sort_by { a, b => order_u64(a.index, b.index) } }
+    for r in 0..sheet.rows.len() {
+        let last = sheet.rows[r].index + 1
+        if last > sheet.height { sheet.height = last }
+        let count = sheet.rows[r].cells.len()
+        let ordered = true
+        for c in 1..std.num.max(count, 1) {
+            if sheet.rows[r].cells[c].col <= sheet.rows[r].cells[c - 1].col { ordered = false }
+        }
+        if !ordered { sheet.rows[r].cells.sort_by { a, b => order_u64(a.col, b.col) } }
+        if count > 0 && sheet.rows[r].cells[count - 1].col + 1 > sheet.width {
+            sheet.width = sheet.rows[r].cells[count - 1].col + 1
+        }
+    }
+    sheet.widths = Vec.filled<u64>(sheet.width, 4)
+    for r in 0..std.num.min(sheet.rows.len(), 500) {
+        for cell in sheet.rows[r].cells {
+            let head = cell.text[0..cell.text.floor_char_boundary(std.num.min(cell.text.len(), 160))]
+            let w = std.num.min(std.text.str_width(head), 40)
+            if w > sheet.widths[cell.col] { sheet.widths[cell.col] = w }
+        }
+    }
+}
+
+fn book_strings(archive: zip.Archive) -> Vec<str> fails { Fail } {
+    let values: Vec<str> = Vec.new()
+    let data = part_bytes(archive, "xl/sharedStrings.xml")
+    if data.len() == 0 { return values }
+    let sc = scan_part(data.view_of())?
+    let current = ""
+    let in_text = false
+    let phonetic = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read workbook strings") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "t") { in_text = !phonetic }
+                        else if token.named(buf, "rPh") { phonetic = true }
+                        else if token.named(buf, "si") { current.clear() }
+                    },
+                    .EmptyTag => if token.named(buf, "si") { values.push("") },
+                    .Text => if in_text { current.push(xml.decode(token.content(buf))) },
+                    .Cdata => if in_text { current.push(bytes_text(token.content(buf))) },
+                    .EndTag => {
+                        if token.named(buf, "t") { in_text = false }
+                        else if token.named(buf, "rPh") { phonetic = false }
+                        else if token.named(buf, "si") { values.push(one_line(current)) }
+                    },
+                    .Comment | .Pi | .Declaration => (),
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    values
+}
+
+fn book_styles(archive: zip.Archive) -> Vec<NumFmt> fails { Fail } {
+    let styles: Vec<NumFmt> = Vec.new()
+    let data = part_bytes(archive, "xl/styles.xml")
+    if data.len() == 0 { return styles }
+    let custom = Map.new<u64, NumFmt>()
+    let sc = scan_part(data.view_of())?
+    let in_cells = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read workbook styles") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    if token.named(buf, "numFmt") {
+                        custom.insert(parse_index(attr_of(token, buf, "numFmtId"), 0), custom_fmt(attr_of(token, buf, "formatCode")))
+                    } else if token.named(buf, "cellXfs") {
+                        in_cells = token.kind is .StartTag
+                    } else if in_cells && token.named(buf, "xf") {
+                        let id = parse_index(attr_of(token, buf, "numFmtId"), 0)
+                        styles.push(custom.lookup(id) ?? builtin_fmt(id))
+                    }
+                } else if token.kind is .EndTag && token.named(buf, "cellXfs") {
+                    break
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    styles
+}
+
+/// Zero-based (row, col) of a reference such as "C12".
+fn cell_ref(reference: str, row: u64, col: u64) -> (u64, u64) {
+    if reference.len() == 0 { return (row, col) }
+    let c = 0u64
+    let i = 0u64
+    while i < reference.len() && i < 4 {
+        let b = reference.byte(i)
+        if b >= 'A' && b <= 'Z' { c = c * 26 + (b - 'A').to_u64() + 1 }
+        else if b >= 'a' && b <= 'z' { c = c * 26 + (b - 'a').to_u64() + 1 }
+        else { break }
+        i += 1
+    }
+    let r = parse_index(reference[i..reference.len()], 0)
+    (if r > 0 { r - 1 } else { row }, if c > 0 { c - 1 } else { col })
+}
+
+fn read_sheet(move name: str, data: [u8], strings: [str], styles: [NumFmt], date1904: bool, mut budget: u64) -> Sheet fails { Fail } {
+    let sheet = Sheet { name, rows: [], widths: [] }
+    let sc = scan_part(data)?
+    let general = NumFmt {}
+    let cells: Vec<Cell> = Vec.new()
+    let row = 0u64
+    let next_row = 0u64
+    let col = 0u64
+    let next_col = 0u64
+    let kind = ""
+    let style = 0u64
+    let value = ""
+    let formula = ""
+    let field = 0u8
+    let phonetic = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read this worksheet") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "c") {
+                            let (r, c) = cell_ref(attr_of(token, buf, "r"), row, next_col)
+                            if r != row && cells.len() == 0 { row = r }
+                            col = c
+                            next_col = c + 1
+                            kind = attr_of(token, buf, "t")
+                            style = parse_index(attr_of(token, buf, "s"), 0)
+                            value.clear()
+                            formula.clear()
+                        } else if token.named(buf, "v") {
+                            field = 1
+                        } else if token.named(buf, "t") {
+                            if !phonetic { field = 1 }
+                        } else if token.named(buf, "f") {
+                            field = 2
+                        } else if token.named(buf, "rPh") {
+                            phonetic = true
+                        } else if token.named(buf, "row") {
+                            let r = parse_index(attr_of(token, buf, "r"), 0)
+                            row = if r > 0 { r - 1 } else { next_row }
+                            next_col = 0
+                        }
+                    },
+                    .EmptyTag => {
+                        if token.named(buf, "c") {
+                            let (_, c) = cell_ref(attr_of(token, buf, "r"), row, next_col)
+                            next_col = c + 1
+                        } else if token.named(buf, "row") {
+                            let r = parse_index(attr_of(token, buf, "r"), 0)
+                            next_row = if r > 0 { r } else { next_row + 1 }
+                        }
+                    },
+                    .Text => {
+                        if field == 1 { value.push(xml.decode(token.content(buf))) }
+                        else if field == 2 { formula.push(xml.decode(token.content(buf))) }
+                    },
+                    .Cdata => if field == 1 { value.push(bytes_text(token.content(buf))) },
+                    .EndTag => {
+                        if token.named(buf, "v") || token.named(buf, "t") || token.named(buf, "f") {
+                            field = 0
+                        } else if token.named(buf, "rPh") {
+                            phonetic = false
+                        } else if token.named(buf, "c") {
+                            let numeric = false
+                            let text = if value.len() == 0 {
+                                if formula.len() > 0 { one_line("=${formula}") } else { "" }
+                            } else if kind == "s" {
+                                let at = parse_index(value, strings.len())
+                                if at < strings.len() { strings[at].clone() } else { "" }
+                            } else if kind == "b" {
+                                if flag_on(value) { "TRUE" } else { "FALSE" }
+                            } else if kind == "" || kind == "n" {
+                                numeric = true
+                                if style < styles.len() { format_number(styles[style], value, date1904) } else { format_number(general, value, date1904) }
+                            } else {
+                                one_line(value)
+                            }
+                            if text.len() > 0 && row < MAX_SHEET_ROWS && col < MAX_SHEET_COLS {
+                                if budget == 0 {
+                                    sheet.truncated = true
+                                } else {
+                                    budget -= 1
+                                    cells.push(Cell { col, text: one_line(text), numeric })
+                                }
+                            }
+                        } else if token.named(buf, "row") {
+                            if cells.len() > 0 {
+                                sheet.rows.push(SheetRow { index: row, cells: move cells })
+                                cells = Vec.new()
+                            }
+                            next_row = row + 1
+                            if sheet.truncated { break }
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => (),
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    finish_sheet(mut sheet)
+    sheet
+}
+
+pub fn read_workbook(data: [u8]) -> Vec<Sheet> fails { Fail } {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => fail message("Could not read this workbook") }
+    let names: Vec<str> = Vec.new()
+    let parts: Vec<str> = Vec.new()
+    let hidden_names: Vec<str> = Vec.new()
+    let hidden_parts: Vec<str> = Vec.new()
+    let date1904 = false
+    let index = part_bytes(archive, "xl/workbook.xml")
+    if index.len() > 0 {
+        let rels = relationships(archive, "xl", "workbook.xml")?
+        let sc = scan_part(index.view_of())?
+        loop {
+            let step = try { sc.next()? } catch { _ => fail message("Could not read this workbook") }
+            match step {
+                .Token { token } => {
+                    if token.kind is .StartTag || token.kind is .EmptyTag {
+                        let buf = sc.buffer()
+                        if token.named(buf, "workbookPr") {
+                            date1904 = flag_on(attr_of(token, buf, "date1904"))
+                        } else if token.named(buf, "sheet") {
+                            let target = rels.lookup(rel_id(token, buf)) ?? ""
+                            if target.len() > 0 && !target.contains("chartsheets/") {
+                                let state = attr_of(token, buf, "state")
+                                let name = one_line(attr_of(token, buf, "name"))
+                                if state == "hidden" || state == "veryHidden" {
+                                    hidden_names.push(name)
+                                    hidden_parts.push(target)
+                                } else {
+                                    names.push(name)
+                                    parts.push(target)
+                                }
+                            }
+                        }
+                    }
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+    if parts.len() == 0 {
+        names = move hidden_names
+        parts = move hidden_parts
+    }
+    if parts.len() == 0 {
+        parts = numbered_parts(archive, "xl/worksheets/sheet")
+        for i in 0..parts.len() { names.push("Sheet${i + 1}") }
+    }
+    if parts.len() == 0 { fail message("No worksheets found in this workbook") }
+    let strings = book_strings(archive)?
+    let styles = book_styles(archive)?
+    let budget = MAX_BOOK_CELLS
+    let sheets: Vec<Sheet> = Vec.new()
+    for i in 0..parts.len() {
+        let body = try { zip.Archive.bytes(archive, parts[i], zip.Options.default())? } catch {
+            _ => fail message("Could not read worksheet ${names[i]}")
+        }
+        sheets.push(read_sheet(names[i].clone(), body.view_of(), strings.view_of(), styles.view_of(), date1904, mut budget)?)
+    }
+    sheets
+}
+
+fn looks_numeric(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let b = text.byte(0)
+    if !((b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.') { return false }
+    try { let _ = std.num.parse_f64(text)?; true } catch { _ => false }
+}
+
+pub fn read_csv_sheet(name: str, data: [u8], tsv: bool) -> Sheet fails { Fail } {
+    let opts = if tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cursor = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let sheet = Sheet { name: one_line(name), rows: [], widths: [] }
+    let index = 0u64
+    let budget = MAX_BOOK_CELLS
+    loop {
+        let next = try { cursor.next_record(data, opts, mut rec)? } catch { _ => fail message("Could not read this table") }
+        if next.is_none() { break }
+        let cells: Vec<Cell> = Vec.new()
+        for i in 0..std.num.min(rec.len(), MAX_SHEET_COLS) {
+            let text = one_line(bytes_text(rec.field(i)))
+            if text.len() == 0 { continue }
+            if budget == 0 {
+                sheet.truncated = true
+                break
+            }
+            budget -= 1
+            let numeric = looks_numeric(text)
+            cells.push(Cell { col: i, text, numeric })
+        }
+        rec.clear()
+        if cells.len() > 0 { sheet.rows.push(SheetRow { index, cells }) }
+        index += 1
+        if sheet.truncated { break }
+    }
+    finish_sheet(mut sheet)
+    sheet
+}
+
+pub fn load_sheets(path: str) -> Vec<Sheet> needs { std.sys.Fs } fails { Fail } {
+    let suffix = suffix_of(path)
+    let data = read_bytes(path)?
+    if is_csv_suffix(suffix) {
+        let sheets: Vec<Sheet> = Vec.new()
+        sheets.push(read_csv_sheet(file_name(path), data.view_of(), suffix == ".tsv")?)
+        return sheets
+    }
+    read_workbook(data.view_of())?
+}

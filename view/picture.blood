@@ -1,0 +1,214 @@
+namespace view
+
+pub fn load_image(path: str) -> image.Image needs { std.sys.Fs } fails { Fail } {
+    let data = try { std.sys.Fs.read(path)? } catch { err => fail Fail.Io { err } }
+    try { image.decode(data.view_of(), image.Caps.default())? } catch {
+        _ => fail Fail.Message { text: "This image could not be opened" }
+    }
+}
+
+fn pixel(img: image.Image, x: u32, y: u32) -> (u8, u8, u8) {
+    if x >= img.w || y >= img.h { return (0, 0, 0) }
+    let i = ((y.to_u64() * img.w.to_u64()) + x.to_u64()) * 4
+    let pixels = img.pixels.view_of()
+    if i + 3 >= pixels.len() { return (0, 0, 0) }
+    let a = pixels[i + 3]
+    let r = ((pixels[i].to_u64() * a.to_u64()) / 255).to_u8()
+    let g = ((pixels[i + 1].to_u64() * a.to_u64()) / 255).to_u8()
+    let b = ((pixels[i + 2].to_u64() * a.to_u64()) / 255).to_u8()
+    (r, g, b)
+}
+
+pub fn fit_cells(img: image.Image, cols: u64, rows: u64, cell_w: u64, cell_h: u64, margin_rows: u64) -> (u64, u64) {
+    let avail_cols = if cols < 1 { 1 } else { cols }
+    let avail_rows = if rows > margin_rows { rows - margin_rows } else { 1 }
+    let img_w = if img.w == 0 { 1u64 } else { img.w.to_u64() }
+    let img_h = if img.h == 0 { 1u64 } else { img.h.to_u64() }
+    let rows_if_wide = {
+        let num = avail_cols * cell_w * img_h
+        let den = img_w * cell_h
+        let q = num / den
+        if q < 1 { 1 } else { q }
+    }
+    let rows_if_wide = if rows_if_wide < 1 { 1 } else { rows_if_wide }
+    if rows_if_wide <= avail_rows { return (avail_cols, rows_if_wide) }
+    let cols_if_tall = {
+        let num = avail_rows * cell_h * img_w
+        let den = img_h * cell_w
+        let q = num / den
+        if q < 1 { 1 } else { q }
+    }
+    let cols_if_tall = if cols_if_tall < 1 { 1 } else { cols_if_tall }
+    (if cols_if_tall < avail_cols { cols_if_tall } else { avail_cols }, avail_rows)
+}
+
+pub fn resample_image(img: image.Image, w: u32, h: u32) -> image.Image fails { Fail } {
+    try { image.resample(img, w, h, .Lanczos)? } catch {
+        _ => fail Fail.Message { text: "This image could not be resized" }
+    }
+}
+
+pub fn cell_pixels(cols: u64, rows: u64, xpixel: u64, ypixel: u64) -> (u64, u64) {
+    let cw = if cols > 0 && xpixel >= cols { xpixel / cols } else { 16 }
+    let ch = if rows > 0 && ypixel >= rows { ypixel / rows } else { 32 }
+    (if cw < 1 { 1 } else { cw }, if ch < 1 { 1 } else { ch })
+}
+
+pub fn kitty_pixels(img: image.Image, fit_cols: u64, fit_rows: u64, cell_w: u64, cell_h: u64) -> (u32, u32) {
+    let box_w = if fit_cols < 1 || cell_w < 1 { 1u64 } else { fit_cols * cell_w }
+    let box_h = if fit_rows < 1 || cell_h < 1 { 1u64 } else { fit_rows * cell_h }
+    let img_w = if img.w == 0 { 1u64 } else { img.w.to_u64() }
+    let img_h = if img.h == 0 { 1u64 } else { img.h.to_u64() }
+    if img_w <= box_w && img_h <= box_h { return (img.w, img.h) }
+    let height_if_wide = {
+        let q = box_w * img_h / img_w
+        if q < 1 { 1u64 } else { q }
+    }
+    if height_if_wide <= box_h {
+        (box_w.to_u32(), height_if_wide.to_u32())
+    } else {
+        let width_if_tall = {
+            let q = box_h * img_w / img_h
+            if q < 1 { 1u64 } else { q }
+        }
+        (width_if_tall.to_u32(), box_h.to_u32())
+    }
+}
+
+pub fn half_block_row(img: image.Image, y: u32) -> Vec<(u8, u8, u8, u8, u8, u8)> {
+    let cells: Vec<(u8, u8, u8, u8, u8, u8)> = Vec.new()
+    for x in 0..img.w {
+        let (tr, tg, tb) = pixel(img, x, y)
+        let (br, bg, bb) = pixel(img, x, y + 1)
+        cells.push((tr, tg, tb, br, bg, bb))
+    }
+    cells
+}
+
+fn push_kitty(mut out: str, png: [u8], columns: u64) {
+    let encoded = ""
+    std.enc.push_base64(mut encoded, png, png.len(), .Standard)
+    let offset = 0u64
+    let first = true
+    while offset < encoded.len() {
+        let end = if offset + 4096 < encoded.len() { offset + 4096 } else { encoded.len() }
+        let more = if end < encoded.len() { 1u64 } else { 0u64 }
+        if first {
+            out.push("\u{1b}_Ga=T,f=100,q=2,c=${columns},m=${more};${encoded[offset..end]}\u{1b}\\")
+            first = false
+        } else {
+            out.push("\u{1b}_Gm=${more};${encoded[offset..end]}\u{1b}\\")
+        }
+        offset = end
+    }
+}
+
+pub fn kitty_escape(img: image.Image, width: u32, height: u32, columns: u64) -> str fails { Fail } {
+    let want_w = if width < 1 { 1u32 } else { width }
+    let want_h = if height < 1 { 1u32 } else { height }
+    let png = if want_w == img.w && want_h == img.h {
+        try { image.png_encode(img)? } catch { _ => fail Fail.Message { text: "This image could not be encoded" } }
+    } else {
+        let sized = resample_image(img, want_w, want_h)?
+        try { image.png_encode(sized)? } catch { _ => fail Fail.Message { text: "This image could not be encoded" } }
+    }
+    let out = ""
+    push_kitty(mut out, png.view_of(), if columns < 1 { 1 } else { columns })
+    out
+}
+
+pub fn half_block_escape(img: image.Image, columns: u64, pixel_rows: u64, pad: u64) -> str fails { Fail } {
+    let h = if pixel_rows < 2 { 2u32 } else { pixel_rows.to_u32() }
+    let even = if h % 2 == 1 { h + 1 } else { h }
+    let sized = resample_image(img, if columns < 1 { 1 } else { columns.to_u32() }, even)?
+    let out = ""
+    let y = 0u32
+    while y + 1 < sized.h {
+        for _ in 0..pad { out.push(" ") }
+        for cell in half_block_row(sized, y) {
+            let (tr, tg, tb, br, bg, bb) = cell
+            out.push("\u{1b}[38;2;${tr};${tg};${tb}m\u{1b}[48;2;${br};${bg};${bb}m▀")
+        }
+        out.push("\u{1b}[0m\n")
+        y += 2
+    }
+    out
+}
+
+pub fn native_images() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("TERMINAL_NATIVE") {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+}
+
+pub fn punch_dark(move img: image.Image) -> image.Image {
+    let pixels = img.pixels
+    let i = 0u64
+    while i + 3 < pixels.len() {
+        if pixels[i] < 18 && pixels[i + 1] < 18 && pixels[i + 2] < 18 {
+            pixels[i + 3] = 0
+        }
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels }
+}
+
+fn push_kitty_prompt(mut out: str, png: [u8], columns: u64, rows: u64) {
+    let encoded = ""
+    std.enc.push_base64(mut encoded, png, png.len(), .Standard)
+    let offset = 0u64
+    let first = true
+    while offset < encoded.len() {
+        let end = if offset + 4096 < encoded.len() { offset + 4096 } else { encoded.len() }
+        let more = if end < encoded.len() { 1u64 } else { 0u64 }
+        if first {
+            out.push("\u{1b}_Ga=T,f=100,q=2,C=1,c=${columns},r=${rows},i=31,m=${more};${encoded[offset..end]}\u{1b}\\")
+            first = false
+        } else {
+            out.push("\u{1b}_Gm=${more};${encoded[offset..end]}\u{1b}\\")
+        }
+        offset = end
+    }
+}
+
+/// Places an image at the cursor without moving it. Only one of `columns` or `rows`
+/// should be set so the terminal keeps the aspect ratio.
+pub fn kitty_fixed_escape(img: image.Image, columns: u64, rows: u64) -> str fails { Fail } {
+    let png = try { image.png_encode(img)? } catch { _ => fail Fail.Message { text: "This image could not be encoded" } }
+    let span = if rows > 0 { "r=${rows}" } else { "c=${if columns < 1 { 1 } else { columns }}" }
+    let encoded = ""
+    std.enc.push_base64(mut encoded, png.view_of(), png.len(), .Standard)
+    let out = ""
+    let offset = 0u64
+    while offset < encoded.len() {
+        let end = if offset + 4096 < encoded.len() { offset + 4096 } else { encoded.len() }
+        let more = if end < encoded.len() { 1u64 } else { 0u64 }
+        let head = if offset == 0 { "a=T,f=100,q=2,C=1,${span},i=32," } else { "" }
+        out.push("\u{1b}_G${head}m=${more};${encoded[offset..end]}\u{1b}\\")
+        offset = end
+    }
+    out
+}
+
+pub fn kitty_prompt_escape(img: image.Image, columns: u64, rows: u64) -> str fails { Fail } {
+    let cols = if columns < 1 { 1 } else { columns }
+    let rws = if rows < 1 { 1 } else { rows }
+    let sized = resample_image(img, (cols * 32).to_u32(), (rws * 32).to_u32())?
+    let png = try { image.png_encode(sized)? } catch { _ => fail Fail.Message { text: "This image could not be encoded" } }
+    let out = ""
+    push_kitty_prompt(mut out, png.view_of(), cols, rws)
+    out
+}
+
+pub fn prompt_block_escape(img: image.Image, columns: u64) -> str fails { Fail } {
+    let cols = if columns < 1 { 1 } else { columns }
+    let sized = resample_image(img, cols.to_u32(), 2)?
+    let out = ""
+    for cell in half_block_row(sized, 0) {
+        let (tr, tg, tb, br, bg, bb) = cell
+        out.push("\u{1b}[38;2;${tr};${tg};${tb}m\u{1b}[48;2;${br};${bg};${bb}m▀")
+    }
+    out.push("\u{1b}[0m")
+    out
+}

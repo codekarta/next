@@ -1,0 +1,26 @@
+namespace terminal
+
+fn short_name(tool: str) -> str {
+    match tool {
+        "bawk2" => "awk",
+        "blood-loc" => "loc",
+        "blood-sd" => "sd",
+        "blood-tools" => "tools",
+        "bsqlite" => "sqlite3",
+        _ => tool[1..tool.len()].clone(),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tools = ["blood-loc", "blood-sd", "blood-tools", "bawk2", "bbat", "bbench", "bcsv", "bdev", "bdiff", "bdu",
+        "bfd", "bfzf", "bgrep", "bhash", "bjq", "bmd", "bpm", "bproto",
+        "bsed", "bsort", "bsqlite", "btoml", "bwc"]
+    for tool in tools {
+        std.sys.Stdio.write_out("${short_name(tool)} $tool\n")?
+    }
+}
+
+test "command names" {
+    assert short_name("bgrep") == "grep"
+    assert short_name("bawk2") == "awk"
+}

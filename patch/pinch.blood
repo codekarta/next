@@ -1,0 +1,301 @@
+namespace patch.pinch
+
+const MARKER: str = "Trackpad pinch changes the terminal font size."
+
+const MAC_MARKER: str = "NSEventTypeMagnify"
+
+const OLD_FLAGS: str = "                    } else if (t == NSEventTypeFlagsChanged) {
+                        uint32_t mods = translate_mods(e.modifierFlags);
+                        inbox_push(dst, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = 0, .t_ns = ts });
+                    } else {
+"
+
+const NEW_FLAGS: str = "                    } else if (t == NSEventTypeMagnify || t == NSEventTypeSmartMagnify) {
+                        // Trackpad pinch changes the terminal font size.
+                        int32_t phase = 2;
+                        if (t == NSEventTypeSmartMagnify) {
+                            phase = 5;
+                        } else if (e.phase & NSEventPhaseCancelled) {
+                            phase = 4;
+                        } else if (e.phase & NSEventPhaseEnded) {
+                            phase = 3;
+                        } else if (e.phase & NSEventPhaseBegan) {
+                            phase = 1;
+                        }
+                        double mag = (t == NSEventTypeSmartMagnify) ? 0.0 : e.magnification;
+                        if (mag > 4.0) mag = 4.0;
+                        if (mag < -0.95) mag = -0.95;
+                        inbox_push(dst, (HostEvent){
+                            .kind = 20u,
+                            .mods = translate_mods(e.modifierFlags),
+                            .a = (int32_t)lround(mag * 10000.0),
+                            .b = phase,
+                            .t_ns = ts,
+                        });
+                    } else if (t == NSEventTypeFlagsChanged) {
+                        uint32_t mods = translate_mods(e.modifierFlags);
+                        inbox_push(dst, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = 0, .t_ns = ts });
+                    } else {
+"
+
+const OLD_WAKE: str = "priv const dm_EV_PTY_WAKE: u32 = 0x4002u32
+"
+
+const NEW_WAKE: str = "priv const dm_EV_PTY_WAKE: u32 = 0x4002u32
+// Trackpad pinch changes the terminal font size.
+priv const bt_EV_PINCH: u32 = 20u32
+priv const bt_PINCH_BEGAN: i32 = 1i32
+priv const bt_PINCH_CHANGED: i32 = 2i32
+priv const bt_PINCH_ENDED: i32 = 3i32
+priv const bt_PINCH_CANCELLED: i32 = 4i32
+priv const bt_PINCH_SMART: i32 = 5i32
+"
+
+const OLD_APP: str = "    ev_buf: buf<ui.engine.HostEvent>,
+    rx_buf: std.bytes.Bytes,
+}
+"
+
+const NEW_APP: str = "    ev_buf: buf<ui.engine.HostEvent>,
+    rx_buf: std.bytes.Bytes,
+    pinch_active: bool = false,
+    pinch_base: f32 = 13.0,
+    pinch_scale: f32 = 1.0,
+}
+"
+
+const OLD_SET_FONT: str = "priv fn bt_set_font_size(
+    mut app: BtApp,
+    win_id: u64,
+    next_size: f32,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log } {
+"
+
+const NEW_SET_FONT: str = "priv fn bt_pinch_next_scale(scale: f32, mag: f32) -> f32 {
+    if !std.f32.is_finite(scale) || scale <= 0.0 {
+        return 1.0
+    }
+    if !std.f32.is_finite(mag) {
+        return scale
+    }
+    let next: f32 = scale * (1.0 + mag)
+    if !std.f32.is_finite(next) || next <= 0.0 {
+        return scale
+    }
+    next
+}
+
+priv fn bt_pinch_font_size(base: f32, scale: f32) -> f32 {
+    let raw: f32 = if std.f32.is_finite(base) && base > 0.0 { base } else { dm_FONT_SIZE_PT }
+    let factor: f32 = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    let stepped: f32 = std.f32.round(raw * factor * 4.0) / 4.0
+    bt_round_2(ch_clamp_f32(stepped, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32()))
+}
+
+priv fn bt_apply_font_size_live(
+    mut app: BtApp,
+    next_size: f32,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let clamped: f32 = bt_round_2(ch_clamp_f32(next_size, CFG_MIN_FONT_SIZE.to_f32(), CFG_MAX_FONT_SIZE.to_f32()))
+    if clamped == app.cfg.font_size {
+        return
+    }
+    app.cfg.font_size = clamped
+    bt_apply_config_all(mut app, mux, now_ns, true)
+}
+
+priv fn bt_handle_pinch(
+    mut app: BtApp,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log } {
+    if ev.b == bt_PINCH_SMART {
+        app.pinch_active = false
+        app.pinch_scale = 1.0
+        bt_set_font_size(mut app, win_id, dm_FONT_SIZE_PT, mux, now_ns)
+        return
+    }
+    if ev.b == bt_PINCH_BEGAN || !app.pinch_active {
+        app.pinch_active = true
+        app.pinch_base = app.cfg.font_size
+        app.pinch_scale = 1.0
+    }
+    if ev.b == bt_PINCH_CHANGED || ev.b == bt_PINCH_BEGAN {
+        let mag: f32 = ev.a.to_f32() / 10000.0
+        app.pinch_scale = bt_pinch_next_scale(app.pinch_scale, mag)
+        bt_apply_font_size_live(mut app, bt_pinch_font_size(app.pinch_base, app.pinch_scale), mux, now_ns)
+    }
+    if ev.b == bt_PINCH_ENDED || ev.b == bt_PINCH_CANCELLED {
+        if app.pinch_active {
+            bt_persist_field(mut app, win_id, \"font_size\", bt_fmt_f32_toml(app.cfg.font_size), false, now_ns)
+        }
+        app.pinch_active = false
+        app.pinch_scale = 1.0
+    }
+}
+
+priv fn bt_set_font_size(
+    mut app: BtApp,
+    win_id: u64,
+    next_size: f32,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log } {
+"
+
+const OLD_BLUR_END: str = "        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            if app.wins[wi2].model.is_quick && app.wins[wi2].visible && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
+            }
+        }
+        return true
+    }
+    if app.wins[wi].dragging {
+"
+
+const NEW_BLUR_END: str = "        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            if app.wins[wi2].model.is_quick && app.wins[wi2].visible && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
+            }
+        }
+        return true
+    }
+    if ev.kind == bt_EV_PINCH {
+        bt_handle_pinch(mut app, win_id, ev, mux, now_ns)
+        return true
+    }
+    if app.wins[wi].dragging {
+"
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn patch_mac(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("missing ${path}")
+        return 1
+    }
+    let text = try { read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("missing ${path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${path}: not valid text")
+            return 1
+        },
+    }
+    if text.contains(MAC_MARKER) && text.contains(MARKER) { return 0 }
+    if !text.contains(OLD_FLAGS) {
+        std.sys.Stdio.eprintln("${path}: missing Mac flags-changed handler")
+        return 1
+    }
+    try { std.sys.write_text(path, text.replace(OLD_FLAGS, NEW_FLAGS))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn patch_main(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("missing ${path}")
+        return 1
+    }
+    let text = try { read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("missing ${path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${path}: not valid text")
+            return 1
+        },
+    }
+    if text.contains(MARKER) { return 0 }
+    if !text.contains(OLD_WAKE) {
+        std.sys.Stdio.eprintln("${path}: missing PTY wake constant")
+        return 1
+    }
+    if !text.contains(OLD_APP) {
+        std.sys.Stdio.eprintln("${path}: missing BtApp event buffers")
+        return 1
+    }
+    if !text.contains(OLD_SET_FONT) {
+        std.sys.Stdio.eprintln("${path}: missing font-size setter")
+        return 1
+    }
+    if !text.contains(OLD_BLUR_END) {
+        std.sys.Stdio.eprintln("${path}: missing blur handler")
+        return 1
+    }
+    let next = text.replace(OLD_WAKE, NEW_WAKE).replace(OLD_APP, NEW_APP).replace(OLD_SET_FONT, NEW_SET_FONT).replace(OLD_BLUR_END, NEW_BLUR_END)
+    try { std.sys.write_text(path, next)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let path = match std.sys.Env.arg(0) {
+        .Some(value) => value,
+        .None => ".blood/source",
+    }
+    if path.ends_with("shell_mac.m") {
+        return patch_mac(path)
+    }
+    if path.ends_with("main.blood") {
+        return patch_main(path)
+    }
+    let mac = std.path.join(path, "pkg/ui/mac/shell_mac.m")
+    let main_path = std.path.join(path, "apps/bterm/main.blood")
+    let mac_code = patch_mac(mac)
+    if mac_code != 0 { return mac_code }
+    patch_main(main_path)
+}
+
+test "pinch patch marker is stable" {
+    assert MARKER.contains("pinch")
+}
+
+test "pinch scale grows and shrinks from magnification deltas" {
+    assert bt_pinch_next_scale(1.0, 0.10) == 1.10
+    assert bt_pinch_next_scale(1.10, -0.05) > 1.04 && bt_pinch_next_scale(1.10, -0.05) < 1.05
+    assert bt_pinch_next_scale(1.0, std.f32.NAN) == 1.0
+}
+
+test "pinch font size follows scale and stays in range" {
+    assert bt_pinch_font_size(13.0, 1.0) == 13.0
+    assert bt_pinch_font_size(13.0, 1.2) == 15.5
+    assert bt_pinch_font_size(13.0, 0.1) == 6.0
+    assert bt_pinch_font_size(13.0, 10.0) == 72.0
+}
+
+// Local copies of the injected helpers so this patch package can test the mapping
+// without compiling Next.
+fn bt_pinch_next_scale(scale: f32, mag: f32) -> f32 {
+    if !std.f32.is_finite(scale) || scale <= 0.0 {
+        return 1.0
+    }
+    if !std.f32.is_finite(mag) {
+        return scale
+    }
+    let next: f32 = scale * (1.0 + mag)
+    if !std.f32.is_finite(next) || next <= 0.0 {
+        return scale
+    }
+    next
+}
+
+fn bt_pinch_font_size(base: f32, scale: f32) -> f32 {
+    let raw: f32 = if std.f32.is_finite(base) && base > 0.0 { base } else { 13.0 }
+    let factor: f32 = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    let stepped: f32 = std.f32.round(raw * factor * 4.0) / 4.0
+    let clamped: f32 = if stepped < 6.0 { 6.0 } else if stepped > 72.0 { 72.0 } else { stepped }
+    let scaled: u64 = (clamped.to_f64() * 100.0 + 0.5).to_u64()
+    (scaled.to_f64() / 100.0).to_f32()
+}

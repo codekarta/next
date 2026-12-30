@@ -1,0 +1,722 @@
+namespace view
+
+/// A compiled-ready search: `pattern` is already in Blood regex syntax.
+@derive(std.Eq)
+pub struct Query {
+    pub pattern: str = "",
+    pub fold: bool = false,
+    pub word: bool = false,
+    pub literal: bool = false,
+    pub scoped: bool = false,
+    pub scope: Region = Region {},
+}
+
+@derive(std.Eq, Copy)
+pub struct Hit {
+    pub a: Pos = Pos {},
+    pub b: Pos = Pos {},
+}
+
+pub struct Finder {
+    pub query: Query = Query {},
+    pub hits: Vec<Hit> = [],
+    pub hits_rev: u64 = 0,
+    pub stale: bool = true,
+    pub shown: bool = false,
+    pub error: str = "",
+    pub last_vim: str = "",
+    // panel
+    pub text: str = "",
+    pub repl: str = "",
+    pub at: u64 = 0,
+    pub field: u64 = 0,
+    pub with_repl: bool = false,
+    pub case: bool = false,
+    pub regex: bool = false,
+    pub word: bool = false,
+    pub scoped: bool = false,
+    pub scope: Region = Region {},
+    pub has_scope: bool = false,
+    pub origin: Pos = Pos {},
+    pub fresh: bool = false,
+}
+
+const MAX_HITS: u64 = 100000
+
+fn re_escape(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let e = nx(s, i)
+        let b = s.byte(i)
+        if b < 128 && "\\.+*?()|[]{}^$#&-~".contains(s[i..e]) { out.push("\\") }
+        out.push(s[i..e])
+        i = e
+    }
+    out
+}
+
+fn has_upper(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92 { i += 2; continue }
+        if b >= 65 && b <= 90 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Translates a Vim pattern into Blood regex syntax.
+fn vim_query(ed: Editor, pat: str) -> Query {
+    let out = ""
+    let magic = 1u64 // 0 very nomagic, 1 magic, 2 very magic
+    let fold = ed.opts.ignorecase && !(ed.opts.smartcase && has_upper(pat))
+    let i = 0u64
+    let in_class = false
+    while i < pat.len() {
+        let e = nx(pat, i)
+        let c = cp_at(pat, i)
+        let one = pat[i..e]
+        if c == 92 && e < pat.len() {
+            let f = nx(pat, e)
+            let d = cp_at(pat, e)
+            let two = pat[e..f]
+            i = f
+            if in_class {
+                if d == 93 || d == 92 || d == 94 || d == 45 || d == 116 || d == 110 { out.push("\\${two}") } else { out.push("\\\\${two}") }
+                continue
+            }
+            if d == 118 { magic = 2 } else if d == 86 { magic = 0 } else if d == 109 { magic = 1 } else if d == 99 { fold = true } else if d == 67 { fold = false } else if d == 60 || d == 62 { out.push("\\b") } else if d == 110 || d == 116 || d == 115 || d == 83 || d == 100 || d == 68 || d == 119 || d == 87 { out.push("\\${two}") } else if d == 97 { out.push("[A-Za-z]") } else if d == 108 { out.push("[a-z]") } else if d == 117 { out.push("[A-Z]") } else if d == 120 { out.push("[0-9A-Fa-f]") } else if d == 105 || d == 107 { out.push("\\w") } else if d == 95 && i < pat.len() {
+                let g = nx(pat, i)
+                let k = cp_at(pat, i)
+                if k == 115 { out.push("\\s") } else if k == 46 { out.push("(?s:.)") } else { out.push("\\${pat[i..g]}") }
+                i = g
+            } else if magic < 2 && (d == 40 || d == 41 || d == 124 || d == 43) {
+                out.push(two)
+            } else if magic < 2 && (d == 61 || d == 63) {
+                out.push("?")
+            } else if magic < 2 && d == 123 {
+                let close = pat.find_from("}", i) ?? pat.len()
+                if close < pat.len() {
+                    let body = sub(pat, i, close)
+                    if body.ends_with("\\") { body = head(body, body.len() - 1) }
+                    push_brace(mut out, body)
+                    i = close + 1
+                } else { out.push("\\{") }
+            } else if magic == 0 && (d == 46 || d == 42 || d == 91 || d == 94 || d == 36) {
+                out.push(two)
+                if d == 91 { in_class = true }
+            } else {
+                out.push(re_escape(two))
+            }
+            continue
+        }
+        i = e
+        if in_class {
+            if c == 93 { in_class = false }
+            if c == 91 || c == 38 || c == 126 { out.push("\\") }
+            out.push(one)
+            continue
+        }
+        if magic == 0 {
+            out.push(re_escape(one))
+        } else if c == 91 {
+            in_class = true
+            out.push("[")
+            if i < pat.len() && pat.byte(i) == 94 { out.push("^"); i += 1 }
+        } else if c == 46 || c == 42 || c == 94 || c == 36 {
+            out.push(one)
+        } else if magic == 2 {
+            if c == 60 || c == 62 { out.push("\\b") } else if c == 61 { out.push("?") } else if c == 123 {
+                let close = pat.find_from("}", i) ?? pat.len()
+                if close < pat.len() {
+                    push_brace(mut out, sub(pat, i, close))
+                    i = close + 1
+                } else { out.push("\\{") }
+            } else if c == 40 || c == 41 || c == 124 || c == 43 || c == 63 { out.push(one) } else { out.push(re_escape(one)) }
+        } else {
+            out.push(re_escape(one))
+        }
+    }
+    Query { pattern: out, fold }
+}
+
+fn push_brace(mut out: str, body: str) {
+    if body.starts_with("-") {
+        let rest = tail(body, 1)
+        if rest.len() == 0 { out.push("*?") } else { out.push("{${rest}}?") }
+    } else if body.len() == 0 {
+        out.push("*")
+    } else if body.starts_with(",") {
+        out.push("{0${body}}")
+    } else {
+        out.push("{${body}}")
+    }
+}
+
+fn compile_query(q: Query, mut err: str) -> Option<regex.Matcher> {
+    let flags = if q.fold { "(?mi)" } else { "(?m)" }
+    let m = try { regex.Matcher.compile("${flags}${q.pattern}", regex.CompileOptions { budget: .Runtime, word: q.word })? } catch {
+        regex.Refused { why, .. } => {
+            err = if why.len() > 0 { why.clone() } else { "Invalid pattern" }
+            return .None
+        },
+    }
+    .Some(m)
+}
+
+fn line_starts(ed: Editor) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(nlines(ed))
+    let at = 0u64
+    for l in ed.lines {
+        out.push(at)
+        at += l.len() + 1
+    }
+    out
+}
+
+fn offset_pos(starts: Vec<u64>, off: u64, hint: u64) -> Pos {
+    let r = hint
+    while r + 1 < starts.len() && starts[r + 1] <= off { r += 1 }
+    pos(r, off - starts[r])
+}
+
+fn in_scope(ed: Editor, q: Query, h: Hit) -> bool {
+    if !q.scoped { return true }
+    let g = q.scope
+    if h.a.r < g.a.r || h.b.r > g.b.r { return false }
+    match g.kind {
+        .Lines => true,
+        .Chars => !before(h.a, g.a) && !before(g.b, h.b),
+        .Block => {
+            if h.a.r != h.b.r { return false }
+            let (lo, hi) = row_span(ed, g, h.a.r)
+            h.a.c >= lo && h.b.c <= hi
+        },
+    }
+}
+
+fn refresh_hits(mut ed: Editor) {
+    if !ed.find.stale && ed.find.hits_rev == ed.rev { return }
+    ed.find.stale = false
+    ed.find.hits_rev = ed.rev
+    ed.find.hits = []
+    ed.find.error = ""
+    if ed.find.query.pattern.len() == 0 { return }
+    let err = ""
+    let .Some(m) = compile_query(ed.find.query, mut err) else {
+        ed.find.error = err
+        return
+    }
+    let hay = std.text.join(ed.lines, "\n")
+    let starts = line_starts(ed)
+    let spans = regex.find_all(m, hay)
+    let hits = Vec.new<Hit>()
+    let hint = 0u64
+    for k in 0..spans.len() {
+        let s = spans.get(k)
+        if hits.len() >= MAX_HITS { break }
+        let a = offset_pos(starts, s.lo, hint)
+        let b = offset_pos(starts, s.hi, a.r)
+        hint = b.r
+        let h = Hit { a, b }
+        if in_scope(ed, ed.find.query, h) { hits.push(h) }
+    }
+    ed.find.hits = hits
+}
+
+fn set_query(mut ed: Editor, move q: Query) {
+    if q != ed.find.query {
+        ed.find.query = q
+        ed.find.stale = true
+    }
+    refresh_hits(mut ed)
+}
+
+/// Index of the first hit at or after `p`.
+fn hit_from(ed: Editor, p: Pos) -> u64 {
+    let lo = 0u64
+    let hi = ed.find.hits.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if before(ed.find.hits[mid].a, p) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Index of the hit containing or starting at the cursor, or the hit count.
+fn hit_here(ed: Editor) -> u64 {
+    let p = cur(ed)
+    let i = hit_from(ed, p)
+    let n = ed.find.hits.len()
+    if i < n && ed.find.hits[i].a == p { return i }
+    if i > 0 && before(p, ed.find.hits[i - 1].b) { return i - 1 }
+    n
+}
+
+fn next_hit(ed: Editor, from: Pos, back: bool, inclusive: bool) -> u64 {
+    let n = ed.find.hits.len()
+    if n == 0 { return 0 }
+    let i = hit_from(ed, from)
+    let on = i < n && ed.find.hits[i].a == from
+    if back {
+        if on && inclusive { return i }
+        return if i == 0 { n - 1 } else { i - 1 }
+    }
+    if on && !inclusive { i += 1 }
+    if i >= n { 0 } else { i }
+}
+
+fn hit_label(ed: Editor) -> str {
+    let n = ed.find.hits.len()
+    if n == 0 { return "No results" }
+    let i = hit_here(ed)
+    let total = if n >= MAX_HITS { "${n}+" } else { "${n}" }
+    if i >= n { "${total} found" } else { "${i + 1} of ${total}" }
+}
+
+/// Finds the target of a search from `from`, `count` steps away.
+fn search_target(mut ed: Editor, from: Pos, back: bool, count: u64) -> Option<Pos> {
+    refresh_hits(mut ed)
+    if ed.find.query.pattern.len() == 0 {
+        oops(mut ed, "No previous search pattern")
+        return .None
+    }
+    if ed.find.error.len() > 0 {
+        let e = ed.find.error.clone()
+        oops(mut ed, e)
+        return .None
+    }
+    let n = ed.find.hits.len()
+    if n == 0 {
+        let p = ed.find.last_vim.clone()
+        oops(mut ed, "Pattern not found: ${p}")
+        return .None
+    }
+    ed.find.shown = true
+    let i = next_hit(ed, from, back, false)
+    let extra = (umax(count, 1) - 1) % n
+    i = if back { (i + n - extra) % n } else { (i + extra) % n }
+    let target = ed.find.hits[i].a
+    let wrapped = if back { !before(target, from) } else { !before(from, target) }
+    let label = hit_label_at(i, n)
+    if wrapped {
+        say(mut ed, if back { "${label}  search wrapped to bottom" } else { "${label}  search wrapped to top" })
+    } else {
+        say(mut ed, label)
+    }
+    .Some(target)
+}
+
+fn hit_label_at(i: u64, n: u64) -> str { "${i + 1}/${n}" }
+
+fn begin_vim_search(mut ed: Editor, pat: str, back: bool) {
+    if pat.len() > 0 {
+        let q = vim_query(ed, pat)
+        set_query(mut ed, move q)
+        ed.find.last_vim = pat.clone()
+    }
+    ed.search_back = back
+}
+
+// ---------- replacement ----------
+
+fn cap_text(caps: regex.Captures, hay: str, i: u64) -> str {
+    if i >= caps.len() { return "" }
+    if caps.get(i) is .Some(s) { return sub(hay, s.lo, s.hi) }
+    ""
+}
+
+/// Expands `$1`, `${name}`, `$0`, `$$`, `\n`, `\t`.
+fn expand_dollar(m: regex.Matcher, caps: regex.Captures, hay: str, tpl: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < tpl.len() {
+        let e = nx(tpl, i)
+        let c = cp_at(tpl, i)
+        let d = cp_at(tpl, e)
+        if c == 92 && e < tpl.len() {
+            if d == 110 { out.push("\n"); i = e + 1; continue }
+            if d == 116 { out.push("\t"); i = e + 1; continue }
+            if d == 92 || d == 36 { std.text.push_scalar(mut out, d); i = e + 1; continue }
+        }
+        if c == 36 {
+            if d == 36 { out.push("$"); i = e + 1; continue }
+            if d == 38 { out.push(cap_text(caps, hay, 0)); i = e + 1; continue }
+            if is_digit(d) {
+                let k = e
+                let v = 0u64
+                while is_digit(cp_at(tpl, k)) && k - e < 3 {
+                    let nv = v * 10 + (cp_at(tpl, k) - 48).to_u64()
+                    if k > e && nv >= caps.len() { break }
+                    v = nv
+                    k += 1
+                }
+                out.push(cap_text(caps, hay, v))
+                i = k
+                continue
+            }
+            if d == 123 {
+                let close = tpl.find_from("}", e) ?? tpl.len()
+                if close < tpl.len() {
+                    let name = sub(tpl, e + 1, close)
+                    let idx = std.num.parse_u64(name) ?? (m.capture_index(name) ?? caps.len())
+                    out.push(cap_text(caps, hay, idx))
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        out.push(tpl[i..e])
+        i = e
+    }
+    out
+}
+
+fn case_apply(s: str, mode: u32, mut once: u32) -> str {
+    let body = if mode == 85 { std.text.upper(s) } else if mode == 76 { std.text.lower(s) } else { s.clone() }
+    if once != 0 && body.len() > 0 {
+        let e = nx(body, 0)
+        let first = if once == 117 { std.text.upper(body[0..e]) } else { std.text.lower(body[0..e]) }
+        once = 0
+        return "${first}${tail(body, e)}"
+    }
+    body
+}
+
+/// Expands Vim replacement syntax: `&`, `\1`, `\n`, `\r`, `\t`, `\u`, `\U`, `\l`, `\L`, `\e`.
+fn expand_vim(caps: regex.Captures, hay: str, tpl: str) -> str {
+    let out = ""
+    let mode = 0u32
+    let once = 0u32
+    let i = 0u64
+    while i < tpl.len() {
+        let e = nx(tpl, i)
+        let c = cp_at(tpl, i)
+        let piece = tpl[i..e].clone()
+        i = e
+        if c == 38 {
+            piece = cap_text(caps, hay, 0)
+        } else if c == 92 && i < tpl.len() {
+            let f = nx(tpl, i)
+            let d = cp_at(tpl, i)
+            piece = tpl[i..f].clone()
+            i = f
+            if is_digit(d) { piece = cap_text(caps, hay, (d - 48).to_u64()) } else if d == 110 || d == 114 { piece = "\n" } else if d == 116 { piece = "\t" } else if d == 117 || d == 108 { once = d; continue } else if d == 85 || d == 76 { mode = d; continue } else if d == 101 || d == 69 { mode = 0; once = 0; continue }
+        }
+        out.push(case_apply(piece, mode, mut once))
+    }
+    out
+}
+
+/// Added to the column of `only`, this selects every match from that point on.
+const FROM_MARK: u64 = 1000000000000
+
+struct Subst {
+    count: u64 = 0,
+    last: u64 = 0,
+    error: str = "",
+}
+
+/// Replaces matches of `q` that start in rows lo..=hi, as one edit.
+fn substitute(mut ed: Editor, q: Query, tpl: str, lo: u64, hi: u64, global: bool, vim: bool, only: Option<Pos>) -> Subst {
+    let res = Subst {}
+    let err = ""
+    let .Some(m) = compile_query(q, mut err) else {
+        res.error = err
+        return res
+    }
+    let hay = std.text.join(ed.lines, "\n")
+    let starts = line_starts(ed)
+    let all = m.captures_all(hay)
+    let out = ""
+    let first = hay.len()
+    let done = 0u64
+    let hint = 0u64
+    let seen = nlines(ed) + 1
+    for caps in all {
+        let .Some(s) = caps.get(0) else { continue }
+        let a = offset_pos(starts, s.lo, hint)
+        let b = offset_pos(starts, s.hi, a.r)
+        hint = a.r
+        if a.r < lo { continue }
+        if a.r > hi { break }
+        if !in_scope(ed, q, Hit { a, b }) { continue }
+        if only is .Some(p) {
+            if p.c >= FROM_MARK {
+                if before(a, pos(p.r, p.c - FROM_MARK)) { continue }
+            } else if a != p { continue }
+        }
+        if !global && seen == a.r { continue }
+        seen = a.r
+        if res.count == 0 { first = s.lo } else { out.push(hay[done..s.lo]) }
+        let piece = if vim { expand_vim(caps, hay, tpl) } else if q.literal { tpl.clone() } else { expand_dollar(m, caps, hay, tpl) }
+        out.push(piece)
+        done = s.hi
+        res.count += 1
+    }
+    if res.count > 0 {
+        let a = offset_pos(starts, first, 0)
+        let b = offset_pos(starts, done, a.r)
+        let end = edit(mut ed, a, b, out)
+        res.last = end.r
+    }
+    res
+}
+
+// ---------- find panel ----------
+
+fn panel_query(ed: Editor) -> Query {
+    let f = ed.find
+    Query {
+        pattern: if f.regex { f.text.clone() } else { re_escape(f.text) },
+        fold: !f.case,
+        word: f.word,
+        literal: !f.regex,
+        scoped: f.scoped && f.has_scope,
+        scope: f.scope,
+    }
+}
+
+fn open_find(mut ed: Editor, with_repl: bool) {
+    leave_insert(mut ed)
+    ed.find.has_scope = false
+    ed.find.scoped = false
+    ed.find.fresh = false
+    if visual(ed) {
+        let g = sel_region(ed)
+        ed.find.scope = g
+        ed.find.has_scope = true
+        if g.kind is .Chars && g.a.r == g.b.r {
+            let t = region_text(ed, g)
+            ed.find.text = if ed.find.regex { re_escape(t) } else { t }
+            ed.find.has_scope = false
+        } else {
+            ed.find.scoped = true
+        }
+        exit_visual(mut ed)
+        goto(mut ed, region_start(ed, g))
+    }
+    ed.find.origin = cur(ed)
+    ed.find.with_repl = with_repl
+    ed.find.field = 0
+    ed.find.at = ed.find.text.len()
+    ed.find.fresh = ed.find.text.len() > 0
+    ed.panel = .Find
+    ed.pend = Pending {}
+    update_find(mut ed, false)
+}
+
+fn update_find(mut ed: Editor, jump: bool) {
+    let q = panel_query(ed)
+    set_query(mut ed, move q)
+    ed.find.shown = true
+    ed.search_back = false
+    if ed.find.text.len() > 0 { ed.find.last_vim = ed.find.text.clone() }
+    if jump && ed.find.hits.len() > 0 {
+        let i = next_hit(ed, ed.find.origin, false, true)
+        let p = ed.find.hits[i].a
+        goto(mut ed, p)
+    }
+    keep_visible(mut ed)
+}
+
+fn close_find(mut ed: Editor) {
+    ed.panel = .None
+    ed.find.shown = false
+}
+
+fn find_step(mut ed: Editor, back: bool) {
+    refresh_hits(mut ed)
+    if ed.find.hits.len() == 0 { return }
+    let i = next_hit(ed, cur(ed), back, false)
+    let p = ed.find.hits[i].a
+    goto(mut ed, p)
+    ed.find.origin = p
+    keep_visible(mut ed)
+}
+
+fn find_toggle(mut ed: Editor, which: u64) {
+    if which == 0 { ed.find.case = !ed.find.case }
+    if which == 1 { ed.find.word = !ed.find.word }
+    if which == 2 { ed.find.regex = !ed.find.regex }
+    if which == 3 {
+        if !ed.find.has_scope {
+            say(mut ed, "Select several lines first to search in a selection")
+            return
+        }
+        ed.find.scoped = !ed.find.scoped
+    }
+    if which == 4 {
+        ed.find.with_repl = !ed.find.with_repl
+        focus_field(mut ed, if ed.find.with_repl { 1 } else { 0 })
+        return
+    }
+    update_find(mut ed, true)
+}
+
+fn focus_field(mut ed: Editor, f: u64) {
+    ed.find.field = f
+    ed.find.fresh = false
+    ed.find.at = if f == 0 { ed.find.text.len() } else { ed.find.repl.len() }
+}
+
+fn replace_one(mut ed: Editor) {
+    refresh_hits(mut ed)
+    if ed.find.hits.len() == 0 { return }
+    let i = hit_here(ed)
+    if i >= ed.find.hits.len() {
+        find_step(mut ed, false)
+        return
+    }
+    let h = ed.find.hits[i]
+    let q = ed.find.query.clone()
+    let tpl = ed.find.repl.clone()
+    let rows_before = nlines(ed)
+    let len_before = llen(ed, h.b.r)
+    begin_group(mut ed)
+    let res = substitute(mut ed, q, tpl, h.a.r, h.a.r, true, false, .Some(h.a))
+    commit(mut ed)
+    if res.count == 0 { return }
+    let end_r = res.last
+    let tail_len = len_before - h.b.c
+    let end = pos(end_r, sat(llen(ed, end_r), tail_len))
+    adjust_scope(mut ed, rows_before, h, end)
+    refresh_hits(mut ed)
+    if ed.find.hits.len() > 0 {
+        let k = next_hit(ed, end, false, h.a != h.b)
+        let p = ed.find.hits[k].a
+        goto(mut ed, p)
+    } else {
+        goto(mut ed, end)
+    }
+    keep_visible(mut ed)
+}
+
+fn adjust_scope(mut ed: Editor, rows_before: u64, h: Hit, end: Pos) {
+    if !ed.find.scoped { return }
+    let now = nlines(ed)
+    ed.find.scope.b.r = sat(ed.find.scope.b.r + now, rows_before)
+    if ed.find.scope.kind is .Chars && ed.find.scope.b.r == end.r {
+        ed.find.scope.b.c = sat(ed.find.scope.b.c + end.c, h.b.c)
+    }
+    ed.find.query.scope = ed.find.scope
+    ed.find.stale = true
+}
+
+fn replace_all(mut ed: Editor) {
+    refresh_hits(mut ed)
+    if ed.find.error.len() > 0 || ed.find.hits.len() == 0 { return }
+    let q = ed.find.query.clone()
+    let tpl = ed.find.repl.clone()
+    begin_group(mut ed)
+    let res = substitute(mut ed, q, tpl, 0, last_row(ed), true, false, .None)
+    commit(mut ed)
+    ed.find.scoped = false
+    ed.find.has_scope = false
+    clamp_cursor(mut ed)
+    update_find(mut ed, false)
+    say(mut ed, "Replaced ${res.count} ${plural(res.count, "match", "matches")}")
+}
+
+fn plural(n: u64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+/// Edits a one-line field. Returns whether the text changed.
+fn field_key(mut text: str, mut at: u64, k: u32) -> bool {
+    at = umin(at, text.len())
+    if k == terminal.KEY_LEFT { at = pv(text, at); return false }
+    if k == terminal.KEY_RIGHT { at = nx(text, at); return false }
+    if k == terminal.KEY_HOME || k == ctrl(97) || k == ctrl(98) { at = 0; return false }
+    if k == terminal.KEY_END || k == ctrl(101) { at = text.len(); return false }
+    if k == terminal.KEY_BACKSPACE || k == ctrl(104) {
+        if at == 0 { return false }
+        let p = pv(text, at)
+        text = "${head(text, p)}${tail(text, at)}"
+        at = p
+        return true
+    }
+    if k == terminal.KEY_DELETE {
+        if at >= text.len() { return false }
+        text = "${head(text, at)}${tail(text, nx(text, at))}"
+        return true
+    }
+    if k == ctrl(117) {
+        text = tail(text, at)
+        at = 0
+        return true
+    }
+    if k == ctrl(119) {
+        let p = at
+        while p > 0 && !is_word(cp_at(text, pv(text, p))) { p = pv(text, p) }
+        while p > 0 && is_word(cp_at(text, pv(text, p))) { p = pv(text, p) }
+        text = "${head(text, p)}${tail(text, at)}"
+        at = p
+        return true
+    }
+    if is_text(k) {
+        field_insert(mut text, mut at, chs(k))
+        return true
+    }
+    false
+}
+
+fn field_insert(mut text: str, mut at: u64, s: str) {
+    let flat = s.replace("\n", " ")
+    at = umin(at, text.len())
+    text = "${head(text, at)}${flat}${tail(text, at)}"
+    at += flat.len()
+}
+
+fn find_paste(mut ed: Editor, s: str) {
+    let body = if s.ends_with("\n") { head(s, s.len() - 1) } else { s.clone() }
+    if ed.find.field == 1 {
+        field_insert(mut ed.find.repl, mut ed.find.at, body)
+        return
+    }
+    if ed.find.fresh { ed.find.text = ""; ed.find.at = 0; ed.find.fresh = false }
+    field_insert(mut ed.find.text, mut ed.find.at, body)
+    update_find(mut ed, true)
+}
+
+fn find_key(mut ed: Editor, k: u32) {
+    if k == terminal.KEY_ESCAPE || k == ctrl(99) { close_find(mut ed); return }
+    if k == terminal.KEY_ENTER {
+        if ed.find.field == 1 { replace_one(mut ed) } else { find_step(mut ed, false) }
+        return
+    }
+    if k == K_SENTER || k == terminal.KEY_UP || k == ctrl(112) { find_step(mut ed, true); return }
+    if k == terminal.KEY_DOWN || k == ctrl(110) { find_step(mut ed, false); return }
+    if k == K_AENTER || (k == ctrl(115) && ed.find.with_repl) { replace_all(mut ed); return }
+    if k == terminal.KEY_TAB || k == K_STAB {
+        if !ed.find.with_repl { ed.find.with_repl = true }
+        focus_field(mut ed, 1 - ed.find.field)
+        return
+    }
+    if k == alt(99) { find_toggle(mut ed, 0); return }
+    if k == alt(119) { find_toggle(mut ed, 1); return }
+    if k == alt(114) { find_toggle(mut ed, 2); return }
+    if k == alt(108) { find_toggle(mut ed, 3); return }
+    if k == ctrl(116) { find_toggle(mut ed, 2); return }
+    if k == ctrl(103) { find_toggle(mut ed, 0); return }
+    if k == ctrl(111) { find_toggle(mut ed, 1); return }
+    if k == ctrl(108) { find_toggle(mut ed, 3); return }
+    if k == ctrl(114) {
+        let t = clip_external(ed.clip)
+        find_paste(mut ed, t)
+        return
+    }
+    if ed.find.field == 1 {
+        let _ = field_key(mut ed.find.repl, mut ed.find.at, k)
+        return
+    }
+    if ed.find.fresh {
+        ed.find.fresh = false
+        if is_text(k) || k == terminal.KEY_BACKSPACE || k == terminal.KEY_DELETE {
+            ed.find.text = ""
+            ed.find.at = 0
+            if !is_text(k) { update_find(mut ed, false); return }
+        }
+    }
+    if field_key(mut ed.find.text, mut ed.find.at, k) { update_find(mut ed, true) }
+}

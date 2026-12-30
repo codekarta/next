@@ -1,0 +1,440 @@
+namespace view
+
+fn press(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+fn ed_with(text: str, seq: str) -> Editor {
+    let ed = Editor.open("t.txt", text)
+    apply_layout(mut ed, 100, 24)
+    typed(mut ed, seq)
+    ed
+}
+
+fn body_of(ed: Editor) -> str { std.text.join(ed.lines, "\n") }
+fn sel_text(ed: Editor) -> str { region_text(ed, sel_region(ed)) }
+
+/// Sends a mouse event at text column `c` and screen row `r` of the body.
+fn mouse(mut ed: Editor, kind: u8, c: u64, r: u64, mods: u8, sec: u64) {
+    let lay = layout(ed)
+    let _ = editor_mouse(mut ed, kind, 0, lay.left + c, lay.top + r, mods, sec * 1000000000)
+}
+
+fn click(mut ed: Editor, c: u64, r: u64, sec: u64) {
+    mouse(mut ed, terminal.MOUSE_PRESS, c, r, 0, sec)
+    mouse(mut ed, terminal.MOUSE_RELEASE, c, r, 0, sec)
+}
+
+fn drag(mut ed: Editor, c0: u64, r0: u64, c1: u64, r1: u64, mods: u8, sec: u64) {
+    mouse(mut ed, terminal.MOUSE_PRESS, c0, r0, mods, sec)
+    mouse(mut ed, terminal.MOUSE_DRAG, c1, r1, mods, sec)
+    mouse(mut ed, terminal.MOUSE_RELEASE, c1, r1, mods, sec)
+}
+
+fn screen(mut ed: Editor) -> str {
+    let app = tui.TestApp.new<Msg>(ed.ui.cols.to_u16(), ed.ui.rows.to_u16())
+    let _ = app.draw { mut v => draw_editor(mut ed, mut v) }
+    app.text()
+}
+
+fn find_act(l: Line, a: u64) -> u64 {
+    let x = 0u64
+    for s in l.segs {
+        if s.act == a { return x }
+        x += width_of(s.text)
+    }
+    99999
+}
+
+fn click_on(mut ed: Editor, a: u64) {
+    let lay = layout(ed)
+    let f = float_for(ed, lay, Pal {})
+    for i in 0..f.rows.len() {
+        let x = find_act(f.rows[i], a)
+        if x < 99999 {
+            let _ = editor_mouse(mut ed, terminal.MOUSE_PRESS, 0, f.x + 1 + x, f.y + 1 + i, 0, 0)
+            return
+        }
+    }
+    let x = find_act(header_line(ed, lay, Pal {}), a)
+    assert x < 99999
+    let _ = editor_mouse(mut ed, terminal.MOUSE_PRESS, 0, x, 0, 0, 0)
+}
+
+test "edits keep line endings, the final newline, and undo groups" {
+    let ed = Editor.open("a.txt", "one\r\ntwo")
+    assert ed.crlf
+    assert editor_file_text(ed) == "one\r\ntwo"
+    typed(mut ed, "A!?<Esc>")
+    assert editor_file_text(ed) == "one!?\r\ntwo"
+    assert ed.dirty
+    typed(mut ed, "u")
+    assert !ed.dirty
+    assert editor_file_text(ed) == "one\r\ntwo"
+    assert editor_file_text(Editor.open("a", "x\n")) == "x\n"
+    assert editor_file_text(Editor.open("a", "")) == ""
+    let many = ed_with("abc", "")
+    for _ in 0..60 { typed(mut many, "ix<Esc>") }
+    assert many.undo.len() == 60
+    typed(mut many, "60u")
+    assert body_of(many) == "abc"
+    typed(mut many, "2<C-r>")
+    assert body_of(many) == "xxabc"
+}
+
+test "Unicode input and tab display" {
+    let ed = ed_with("", "i")
+    let _ = editor_handle(mut ed, press(0xE9))
+    let _ = editor_handle(mut ed, press(0x4E2D))
+    typed(mut ed, "<Esc>")
+    assert body_of(ed) == "é中"
+    assert vx("é中x", 5, 4) == 3
+    typed(mut ed, "x")
+    assert body_of(ed) == "é"
+    assert vx("\tx", 1, 4) == 4
+    assert bx("\tx", 2, 4) == 0
+    assert bx("\tx", 4, 4) == 1
+    let t = ed_with("a\tb", "")
+    assert screen(mut t).contains("a   b")
+}
+
+test "the view follows the cursor" {
+    let body = ""
+    for i in 0..100 { body.push("line ${i} ${std.text.repeat("x", 200)}\n") }
+    let ed = ed_with(body, "G")
+    assert ed.row == 99 && ed.scroll + ed.view_rows == 100
+    typed(mut ed, "$$")
+    assert ed.hscroll > 0
+    typed(mut ed, "gg0")
+    assert ed.scroll == 0 && ed.hscroll == 0
+    mouse(mut ed, terminal.MOUSE_PRESS, 0, 0, 0, 1)
+    mouse(mut ed, terminal.MOUSE_DRAG, 2, 30, 0, 1)
+    mouse(mut ed, terminal.MOUSE_RELEASE, 2, 30, 0, 1)
+    assert ed.scroll > 0
+}
+
+test "mouse selection" {
+    let ed = ed_with("hello world\nsecond line\nthird", "")
+    drag(mut ed, 1, 0, 4, 0, 0, 1)
+    assert ed.mode is .Visual
+    assert sel_text(ed) == "ello"
+    mouse(mut ed, terminal.MOUSE_PRESS, 2, 1, terminal.MOD_SHIFT, 3)
+    mouse(mut ed, terminal.MOUSE_RELEASE, 2, 1, 0, 3)
+    assert sel_text(ed) == "ello world\nsec"
+    typed(mut ed, "<BS>")
+    assert body_of(ed) == "hond line\nthird"
+    typed(mut ed, "u")
+    click(mut ed, 7, 0, 5)
+    click(mut ed, 7, 0, 5)
+    assert sel_text(ed) == "world"
+    click(mut ed, 7, 0, 5)
+    assert ed.mode is .VLine
+    click(mut ed, 0, 2, 7)
+    assert ed.mode is .Normal
+    drag(mut ed, 1, 0, 2, 2, terminal.MOD_ALT, 9)
+    assert ed.mode is .VBlock
+    assert sel_text(ed) == "el\nec\nhi"
+    click(mut ed, 0, 2, 11)
+    drag(mut ed, 0, 2, 1, 2, 0, 13)
+    typed(mut ed, "d")
+    assert ed.lines[2] == "ird"
+}
+
+test "typing replaces a selection started in Insert mode" {
+    assert vim_cases([
+        ["abcdef", "i<S-Right><S-Right>X<Esc>", "Xcdef", ""],
+        ["abcdef", "A<S-Left>g<Esc>", "abcdeg", ""],
+        ["abcdef", "i<S-Right>1<Esc>", "1bcdef", ""],
+        ["abcdef", "i<S-Right><BS>z<Esc>", "zbcdef", ""],
+        ["abcdef", "<S-Right><S-Right>d", "cdef", ""],
+    ]) == ""
+    let ed = ed_with("abc def", "i")
+    drag(mut ed, 0, 0, 2, 0, 0, 1)
+    typed(mut ed, "a")
+    assert body_of(ed) == "a def" && ed.mode is .Insert
+}
+
+test "clipboard and desktop shortcuts" {
+    let ed = ed_with("one two\nthree", "x")
+    assert !ed.clip_dirty
+    typed(mut ed, "yw")
+    assert ed.clip_dirty && ed.clip.text == "ne "
+    typed(mut ed, "<C-v>jly")
+    clip_adopt(mut ed, "ne\nth")
+    assert ed.clip.kind is .Block
+    clip_adopt(mut ed, "out\r\nside")
+    assert ed.clip.text == "out\nside" && ed.clip.kind is .Chars
+    typed(mut ed, "<D-a><D-c>")
+    assert clip_external(ed.clip) == "ne two\nthree\n"
+    assert ed.status == "Copied 2 lines"
+    typed(mut ed, "<D-x>")
+    assert body_of(ed) == ""
+    typed(mut ed, "<D-v>")
+    assert body_of(ed) == "ne two\nthree"
+    assert keys(mut ed, "<D-s>") is .Save
+    assert keys(mut ed, "<D-w>") is .Quit
+    typed(mut ed, "<D-z>")
+    assert body_of(ed) == ""
+    let _ = feed(mut ed, modk(90))
+    assert body_of(ed) == "ne two\nthree"
+    typed(mut ed, "<D-f>")
+    assert ed.panel is .Find
+    assert encode_key(118, terminal.MOD_SUPER) == modk(118)
+    assert encode_key(86, terminal.MOD_CTRL | terminal.MOD_SHIFT) == modk(118)
+    assert encode_key(118, terminal.MOD_CTRL) == ctrl(118)
+    assert encode_key(13, terminal.MOD_SHIFT) == K_SENTER
+    assert encode_key(9, terminal.MOD_SHIFT) == K_STAB
+    assert wire_key("abc", "abc;v") == modk(118)
+    assert wire_key("abc", "xyz;v") == 0
+    assert wire_key("abc", "hello") == 0
+    assert wire_key("", ";v") == 0
+    let l = ed_with("abc", "ve y")
+    assert l.clip.text == "abc"
+    typed(mut l, "<Esc>0 P")
+    assert body_of(l) == "abcabc"
+    assert keys(mut l, " w") is .Save
+    assert keys(mut l, " q") is .Quit
+}
+
+test "terminal paste is text and one undo step" {
+    let ed = ed_with("ab", "A")
+    paste_event(mut ed, ":q!\ndd")
+    assert body_of(ed) == "ab:q!\ndd"
+    typed(mut ed, "<Esc>u")
+    assert body_of(ed) == "ab"
+    paste_event(mut ed, "dd\nx")
+    assert body_of(ed) == "add\nxb" && ed.mode is .Normal
+    typed(mut ed, "u")
+    assert body_of(ed) == "ab"
+}
+
+test "blocks paste at the same column" {
+    assert vim_cases([
+        ["ab\ncd\nx\ny", "<C-v>jlyjjP", "ab\ncd\nabx\ncdy", ""],
+        ["ab\ncd\nx\n\n", "<C-v>jlyjj$$p", "ab\ncd\nxab\n cd", ""],
+    ]) == ""
+}
+
+test "find panel" {
+    let ed = ed_with("Cat cat concat\ncat", " fcat")
+    assert ed.panel is .Find && ed.find.hits.len() == 4
+    assert hit_label(ed) == "1 of 4"
+    typed(mut ed, "<CR>")
+    assert hit_label(ed) == "2 of 4"
+    typed(mut ed, "<S-CR>")
+    assert hit_label(ed) == "1 of 4"
+    typed(mut ed, "<C-g>")
+    assert ed.find.hits.len() == 3
+    typed(mut ed, "<C-o>")
+    assert ed.find.hits.len() == 2
+    typed(mut ed, "<Esc>n")
+    assert cur(ed) == pos(1, 0)
+    typed(mut ed, "N")
+    assert cur(ed) == pos(0, 4)
+    let lit = ed_with("a.b axb (c) [d] e-f #g ~h &i", " fa.b")
+    assert lit.find.hits.len() == 1
+    for q in ["(c)", "[d]", "e-f", "#g", "~h", "&i"] {
+        let one = ed_with("a.b axb (c) [d] e-f #g ~h &i", " f${q}")
+        assert one.find.hits.len() == 1
+    }
+}
+
+test "replace with regex groups" {
+    let r = ed_with("a=1 b=22\nc=3", " r([a-z])=(\\d+)<C-t><Tab>$$2=$$1")
+    assert r.find.regex && r.find.field == 1
+    typed(mut r, "<CR>")
+    assert body_of(r) == "1=a b=22\nc=3"
+    typed(mut r, "<C-CR>")
+    assert body_of(r) == "1=a 22=b\n3=c"
+    assert r.status == "Replaced 2 matches"
+    typed(mut r, "<Esc>u")
+    assert body_of(r) == "1=a b=22\nc=3"
+
+    let n = ed_with("k=v", " r<C-t>(?P<key>\\w)=(\\w)<Tab>[$$0]$${key}\\t\\n$$2<C-s>")
+    assert body_of(n) == "[k=v]k\t\nv"
+
+    let m = ed_with("a\nb", " r<C-t>^<Tab>-<C-s>")
+    assert body_of(m) == "-a\n-b"
+
+    let bad = ed_with("a(b", " ra(")
+    assert bad.find.hits.len() == 1
+    typed(mut bad, "<C-t>")
+    assert bad.find.error.len() > 0
+    replace_all(mut bad)
+    assert body_of(bad) == "a(b"
+
+    let s = ed_with("x\nx\nx", "jVj r")
+    assert s.find.scoped
+    typed(mut s, "x<Tab>y<C-s>")
+    assert body_of(s) == "x\ny\ny"
+}
+
+test "layout and rendering" {
+    let ed = Editor.open("main.blood", "fn main() {\n    // note\n    let x = \"s\"\n}")
+    ed.ui.folder = folder_of("main.blood", "/home/me/proj", "/home/me")
+    apply_layout(mut ed, 100, 24)
+    typed(mut ed, "j")
+    let app = tui.TestApp.new<Msg>(100, 24)
+    let _ = app.draw { mut v => draw_editor(mut ed, mut v) }
+    assert app.row(0).contains("main.blood") && app.row(0).contains("~/proj") && app.row(0).contains("Find")
+    assert app.row(1).contains("1 ┊ fn main()")
+    assert app.row(2).contains("2 ┊     // note")
+    assert app.row(23).contains("NORMAL") && app.row(23).contains("Blood") && app.row(23).contains("2:1") && app.row(23).contains("utf-8")
+    typed(mut ed, " ")
+    assert screen(mut ed).contains("Commands")
+    typed(mut ed, "<Esc>2d")
+    assert screen(mut ed).contains("2d")
+    typed(mut ed, "<Esc>qa")
+    assert screen(mut ed).contains("@a")
+    typed(mut ed, "q")
+    click(mut ed, 4, 1, 1)
+    assert cur(ed) == pos(1, 4)
+    apply_layout(mut ed, 40, 10)
+    let small = screen(mut ed)
+    assert small.contains("NORMAL") && !small.contains("utf-8")
+    for (w, h) in [(12u64, 4u64), (20, 6), (40, 10), (200, 60)] {
+        let t = ed_with("abc def\n\tghi中文", "x")
+        apply_layout(mut t, w, h)
+        for seq in ["", " ", "<Esc> r", "<Esc> p", "<Esc>:s", "<Esc>:reg<CR>", "<Esc><C-v>lj", "<Esc>/a"] {
+            typed(mut t, seq)
+            let _ = screen(mut t)
+        }
+        open_confirm(mut t)
+        let _ = screen(mut t)
+    }
+    let mono = tui.TestApp.new_mono<Msg>(80, 24)
+    let _ = mono.draw { mut v => draw_editor(mut ed, mut v) }
+    assert mono.contains("NORMAL")
+}
+
+test "panels respond to keys and clicks" {
+    let ed = ed_with("foo bar foo", "")
+    let fx = find_act(header_line(ed, layout(ed), Pal {}), A_FIND)
+    click_on(mut ed, A_FIND)
+    assert ed.panel is .Find
+    let f = float_for(ed, layout(ed), Pal {})
+    assert f.y == 1 && f.x <= fx && f.x + f.w > fx
+    typed(mut ed, "foo")
+    assert screen(mut ed).contains("1 of 2")
+    click_on(mut ed, A_NEXT)
+    assert hit_here(ed) == 1
+    click_on(mut ed, A_TOGGLE + 4)
+    typed(mut ed, "baz")
+    click_on(mut ed, A_ALL)
+    assert body_of(ed) == "baz bar baz"
+    click_on(mut ed, A_SHUT)
+    assert ed.panel is .None
+
+    typed(mut ed, " pselect all")
+    assert screen(mut ed).contains("Select all")
+    typed(mut ed, "<CR>")
+    assert visual(ed)
+
+    let _ = editor_mouse(mut ed, terminal.MOUSE_PRESS, 2, 20, 5, 0, 0)
+    assert ed.panel is .Menu
+    assert screen(mut ed).contains("Block Select")
+    click_on(mut ed, A_ITEM + 1)
+    assert ed.clip.text == "baz bar baz"
+
+    typed(mut ed, "<Esc>:set rel<Tab>")
+    assert screen(mut ed).contains("relativenumber")
+    typed(mut ed, "<Esc>")
+    open_confirm(mut ed)
+    assert screen(mut ed).contains("Discard")
+    typed(mut ed, "<Esc>")
+    assert ed.panel is .None
+    open_confirm(mut ed)
+    assert keys(mut ed, "s") is .Save && ed.quit_after_save
+}
+
+test "saving, closing, and reloading" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-edit")?
+        let path = "${std.r#test.TempDir.path(tmp)}/a.txt"
+        let ok = try {
+        std.sys.write_text(path, "hello\n")?
+        let s = State.edit(path.clone(), "hello\n")
+        let _ = on_event(mut s, press(120), [])
+        let _ = on_event(mut s, press(27), [])
+        assert s.after is .Stay
+        let _ = editor_act(mut s, .Quit)
+        assert s.editor.panel is .Confirm
+        let _ = on_event(mut s, press(99), [])
+        assert s.editor.panel is .None && s.after is .Stay
+        let _ = editor_act(mut s, .Save)
+        assert std.sys.Fs.read_text(path)? == "ello\n"
+        let _ = on_event(mut s, press(120), [])
+        let _ = editor_act(mut s, .Reload)
+        assert body_of(s.editor) == "ello"
+        let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 5 } }
+        let _ = editor_event(mut s, ev, std.bytes.of_str("abc;z"), 0, "xyz")
+        assert body_of(s.editor) == "abc;zello"
+        let _ = editor_event(mut s, ev, std.bytes.of_str("abc;z"), 0, "abc")
+        assert body_of(s.editor) == "ello"
+        let _ = on_event(mut s, press(120), [])
+        let _ = on_event(mut s, press(90), [])
+        assert on_event(mut s, press(90), []) is .Quit
+        assert std.sys.Fs.read_text(path)? == "llo\n"
+            true
+        } catch {
+            _ => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "a missing file opens empty and is created on save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-new")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = "${root}/abc"
+        let ok = try {
+            let text = open_editor(path)?
+            let s = editor_state(path, move text)
+            assert s.editor.new_file && !s.editor.dirty
+            assert screen(mut s.editor).contains("[new]")
+            assert editor_act(mut s, .Quit) is .Quit
+            assert !std.sys.Fs.exists(path)?
+
+            let t = editor_state(path, "")
+            typed(mut t.editor, "ihello<Esc>")
+            let _ = editor_act(mut t, .Save)
+            assert std.sys.Fs.read_text(path)? == "hello\n"
+            assert !t.editor.new_file && t.editor.status == "Created abc"
+            assert !editor_state(path, "hello\n").editor.new_file
+
+            let lost = editor_state("${root}/nope/abc", "")
+            assert lost.editor.status_err
+            let _ = editor_act(mut lost, .Save)
+            assert lost.editor.status.contains("does not exist") && lost.editor.new_file
+            true
+        } catch {
+            _ => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "the command line sits on the bottom row" {
+    let ed = ed_with("abc\nabd", ":s")
+    assert !float_for(ed, layout(ed), Pal {}).on
+    let app = tui.TestApp.new<Msg>(100, 24)
+    let _ = app.draw { mut v => draw_editor(mut ed, mut v) }
+    assert app.row(23).starts_with(":s")
+    typed(mut ed, "<Tab>")
+    let _ = app.draw { mut v => draw_editor(mut ed, mut v) }
+    assert app.row(22).contains("substitute") && app.row(22).contains("sort")
+    let x = find_act(wild_line(ed, layout(ed), Pal {}), A_ITEM + 1)
+    let _ = editor_mouse(mut ed, terminal.MOUSE_PRESS, 0, x, 22, 0, 0)
+    assert ed.cmd == "sort"
+    typed(mut ed, "<Esc>/ab")
+    let _ = app.draw { mut v => draw_editor(mut ed, mut v) }
+    assert app.row(23).starts_with("/ab") && app.row(23).contains("2 of 2")
+    typed(mut ed, std.text.repeat("z", 150))
+    let _ = app.draw { mut v => draw_editor(mut ed, mut v) }
+    assert app.row(23).contains("No results")
+    typed(mut ed, "<Esc>")
+    assert screen(mut ed).contains("NORMAL")
+}

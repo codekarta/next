@@ -1,0 +1,158 @@
+namespace view
+
+/// How a drawn-page view is labelled.
+pub struct PageLabels {
+    pub name: str,
+    pub kind: str = "PDF",
+    pub unit: str = "page",
+    pub other: str = "text",
+}
+
+fn page_labels(path: str) -> PageLabels {
+    let name = one_line(file_name(path))
+    let format = office_format(suffix_of(path))
+    if format == ".docx" { return PageLabels { name, kind: "Word" } }
+    if format == ".pptx" { return PageLabels { name, kind: "Slides", unit: "slide" } }
+    if format == ".xlsx" { return PageLabels { name, kind: "Sheet", other: "grid" } }
+    PageLabels { name }
+}
+
+pub fn page_header(labels: PageLabels, page: u64, pages: u64, cols: u64) -> str {
+    let count = "${page + 1}/${pages}"
+    let keys = "    n/p ${labels.unit}   t ${labels.other}   q close"
+    let fixed = labels.kind.len() + 4 + count.len() + keys.len()
+    if cols >= fixed + 8 {
+        return "${labels.kind}  ${clip_cells(labels.name, cols - fixed)}  ${count}${keys}"
+    }
+    clip_cells("${count}  ${labels.name}", cols)
+}
+
+fn paint_pages(mut host: terminal.Host, labels: PageLabels, picture: image.Image, page: u64, pages: u64) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let native = native_images()
+    let area = pdf_area(host.size(), native)
+    let _ = host.write(std.bytes.of_str(pdf_frame(area, native, page_header(labels, page, pages, area.cols), picture)))
+}
+
+/// Shows a converted document, converting it first when `pdf` is still empty.
+/// `page` keeps the position across visits.
+fn run_office_pages(path: str, converter: str, dir: str, mut pdf: str, mut page: u64) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Fs, std.sys.Process, PdfDraw } {
+    let host = terminal.Host.open()
+    defer terminal.Host.close(move host)
+    if !host.is_tty() { return 1 }
+    let labels = page_labels(path)
+    if pdf.len() == 0 {
+        let area = pdf_area(host.size(), false)
+        let wait = cut_cells("Opening ${labels.name}…", area.cols)
+        let _ = host.write(std.bytes.of_str("\u{1b}[?25l\u{1b}[2J\u{1b}[H${wait}"))
+        pdf = try { convert_office(converter, path, dir)? } catch { _ => return 1 }
+    }
+    let pages = try { pdf_page_count(pdf)? } catch { _ => return 1 }
+    if page >= pages { page = 0 }
+    let native = native_images()
+    let size = host.size()
+    let area = pdf_area(size, native)
+    let picture = try { pdf_render_page(pdf, page, area.px_w, area.px_h)? } catch { _ => return 1 }
+    paint_pages(mut host, labels, picture, page, pages)
+    let buf = Vec.filled<u8>(1024, 0)
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let deadline = keys.wait_deadline(0)
+        host.sync_input_deadline(deadline)
+        let n = host.read(deadline, mut buf)
+        if n < 0 { return 1 }
+        rx.push_bytes(buf.view_of()[0..n.to_u64()])
+        let next = page
+        let resized = false
+        let resumed = false
+        let exit = pdf_input(mut keys, mut rx, host.last_read_was_report(), host.now(), pages, mut next, mut resized, mut resumed)
+        if exit >= 0 { return exit }
+        let now_size = if resized { host.size() } else { size }
+        if next == page && now_size == size && !resumed { continue }
+        let next_area = pdf_area(now_size, native)
+        match try pdf_render_page(pdf, next, next_area.px_w, next_area.px_h) {
+            .Ok(drawn) => {
+                picture = move drawn
+                page = next
+            },
+            .Err(_) => if now_size == size && !resumed { continue },
+        }
+        size = now_size
+        paint_pages(mut host, labels, picture, page, pages)
+    }
+}
+
+fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match try std.r#test.TempDir.with_prefix("view-office") {
+        .Ok(tmp) => std.r#test.TempDir.keep(move tmp),
+        .Err(_) => "",
+    }
+}
+
+fn drop_scratch(dir: str) needs { std.sys.Fs } {
+    if dir.len() > 0 { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+fn show_office_text(path: str, can_draw: bool) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs } {
+    let previewed = try { extract_document(path)? } catch { err => {
+        show_error(fail_text(err))
+        return 1
+    } }
+    match previewed {
+        .Some((title, text)) => {
+            let s = State.page(path.clone(), move title, preview_lines(text))
+            s.pdf_text = can_draw
+            let code = run_ui(mut s)
+            if code == 2 && !can_draw { 0 } else { code }
+        },
+        .None => {
+            show_error("Could not read this document")
+            1
+        },
+    }
+}
+
+fn office_tool() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, PdfDraw } {
+    if pdf_draw_ready() { office_converter() } else { "" }
+}
+
+fn open_office(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw } {
+    let tool = office_tool()
+    let dir = if tool.len() > 0 { scratch_dir() } else { "" }
+    defer drop_scratch(dir)
+    if dir.len() == 0 { return show_office_text(path, false) }
+    let pdf = ""
+    let page = 0u64
+    loop {
+        let drawn = run_office_pages(path, tool, dir, mut pdf, mut page)
+        if drawn == 0 { return 0 }
+        if drawn != 2 { return show_office_text(path, false) }
+        if show_office_text(path, true) != 2 { return 0 }
+    }
+}
+
+fn open_sheets(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw } {
+    let workbook = office_format(suffix_of(path)) == ".xlsx"
+    let tool = if workbook { office_tool() } else { "" }
+    let dir = if tool.len() > 0 { scratch_dir() } else { "" }
+    defer drop_scratch(dir)
+    let pdf = ""
+    let page = 0u64
+    let sheets = try { load_sheets(path)? } catch { err => {
+        // A workbook the grid cannot read, such as one holding only charts, may still draw.
+        if dir.len() > 0 && run_office_pages(path, tool, dir, mut pdf, mut page) != 1 { return 0 }
+        show_error(fail_text(err))
+        return 1
+    } }
+    let g = Grid { title: one_line(file_name(path)), sheets, can_draw: dir.len() > 0 }
+    loop {
+        let code = run_grid(mut g)
+        if code != 2 { return code }
+        let drawn = run_office_pages(path, tool, dir, mut pdf, mut page)
+        if drawn == 0 { return 0 }
+        if drawn != 2 {
+            g.can_draw = false
+            g.note = "Could not draw this workbook as pages"
+        }
+    }
+}

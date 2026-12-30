@@ -1,0 +1,272 @@
+namespace files
+
+fn fake_host(id: str, host: str) -> Session {
+    Session { id: id.clone(), dest: host.clone(), host: host.clone() }
+}
+
+fn local_sftp_server() -> str needs { std.sys.Fs } {
+    let spots: Vec<str> = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/libexec/openssh/sftp-server", "/usr/lib/ssh/sftp-server"]
+    for p in spots {
+        if path_taken(p) { return p.clone() }
+    }
+    ""
+}
+
+fn test_host(id: str, host: str, server: str) -> Session {
+    Session { id: id.clone(), dest: host.clone(), host: host.clone(), direct: server.clone() }
+}
+
+test "only interactive ssh logins get the wrapper" {
+    let a = parse_ssh_args(["-p", "2222", "-A", "-J", "jump", "me@host"])
+    assert a.ok && a.dest == "me@host"
+    assert a.opts.len() == 2 && a.opts[0] == "-p" && a.opts[1] == "2222"
+    assert a.args.len() == 6
+    assert parse_ssh_args(["host", "-l", "me"]).ok
+    assert parse_ssh_args(["-vp22", "--", "host"]).ok
+    assert !parse_ssh_args([]).ok
+    assert !parse_ssh_args(["host", "uptime"]).ok
+    assert !parse_ssh_args(["-N", "host"]).ok
+    assert !parse_ssh_args(["-fN", "host"]).ok
+    assert !parse_ssh_args(["-T", "host"]).ok
+    assert !parse_ssh_args(["-W", "a:22", "host"]).ok
+    assert !parse_ssh_args(["-O", "exit", "host"]).ok
+    assert !parse_ssh_args(["-G", "host"]).ok
+    assert !parse_ssh_args(["-V"]).ok
+    assert !parse_ssh_args(["host", "-p"]).ok
+    let base = "hostname example.com\nuser me\nport 22\n"
+    assert ssh_config_value(base, "user") == "me"
+    assert ssh_config_interactive(base)
+    assert !ssh_config_interactive("${base}remotecommand tmux a\n")
+    assert !ssh_config_interactive("${base}requesttty false\n")
+    assert !ssh_config_interactive("")
+}
+
+test "other interactive ssh logins still name the tab" {
+    let a = parse_ssh_target(["-t", "me@host", "tmux", "a"])
+    assert a.ok && a.dest == "me@host" && a.has_command && a.args.len() == 2
+    assert !parse_ssh_target(["-N", "host"]).ok
+    assert !parse_ssh_target(["-V"]).ok
+    let base = "hostname example.com\nuser me\nport 22\n"
+    assert ssh_config_has_tty("${base}requesttty auto\n", false)
+    assert ssh_config_has_tty("${base}requesttty true\n", true)
+    assert ssh_config_has_tty("${base}requesttty true\nremotecommand tmux a\n", false)
+    assert !ssh_config_has_tty("${base}requesttty auto\n", true)
+    assert !ssh_config_has_tty("${base}requesttty auto\nremotecommand uptime\n", false)
+    assert !ssh_config_has_tty("${base}requesttty false\n", false)
+    assert !ssh_config_has_tty("", false)
+}
+
+test "second channels only reuse the shared connection" {
+    let cmd = session_command(Session { id: "aabbccdd", dest: "me@h", socket: "/s/x.s", opts: ["-p", "22"] }, true, "sftp")
+    let all = std.text.join(cmd.args, " ")
+    assert all.contains("ControlPath=/s/x.s") && all.contains("ControlMaster=no") && all.contains("BatchMode=yes")
+    assert all.ends_with("-s -- me@h sftp")
+}
+
+test "sftp packets round trip and reject short input" {
+    let b = std.bytes.Bytes.new()
+    let at = begin_packet(mut b, 7, 42)
+    put_text(mut b, "a b'c")
+    put_attrs(mut b, .Some(0o100640), .Some(1234))
+    end_packet(mut b, at)
+    let raw = b.into_vec()
+    assert std.bytes.load_u32_be(raw, 0).to_u64() == raw.len() - 4
+    let p = Packet { kind: raw[4], body: raw.slice(5, raw.len()), at: 0, bad: false }
+    assert p.reply(42)
+    assert p.text() == "a b'c"
+    let a = p.attrs()
+    assert a.kind() is .File && a.perm() == 0o640 && a.mtime == 1234
+    assert p.u32() == 0 && p.bad
+    assert safe_name("..x") && !safe_name("..") && !safe_name("a/b") && !safe_name("")
+}
+
+test "crossing machines always copies" {
+    let here = Session {}
+    let one = fake_host("aaaaaaaa", "one")
+    let again = fake_host("bbbbbbbb", "one")
+    let two = fake_host("cccccccc", "two")
+    assert allowed_op(here, here, .Move) is .Move
+    assert allowed_op(one, again, .Move) is .Move
+    assert allowed_op(here, one, .Move) is .Copy
+    assert allowed_op(one, here, .Move) is .Copy
+    assert allowed_op(one, two, .Move) is .Copy
+    assert cached_problem("/w/a", "/w", false) == ""
+    assert cached_problem("/w/a", "/w", true) != ""
+    assert cached_problem("/w/a", "/w/a/b", true) != ""
+    assert cached_problem("rel", "/w", false) != ""
+}
+
+test "find output skips ignored and unsafe paths" {
+    let data = "G\x00build/\x00x.log\x00\x00d755 64 100.5 ./src\x00f644 12 100.0 ./src/my file.c\x00d755 0 1 ./build\x00f644 1 1 ./build/o\x00f644 1 1 ./x.log\x00f644 1 1 ./../evil\x00100755 3 9 ./.hid\x00"
+    let found = parse_found(std.bytes.of_str(data), "/r", false) ?? []
+    assert found.len() == 2
+    assert found[0].is_dir && found[1].path == "/r/src/my file.c" && found[1].size == 12
+    let all = parse_found(std.bytes.of_str(data), "/r", true) ?? []
+    assert all.len() == 3 && all[2].exec
+    assert parse_found(std.bytes.of_str("nope"), "/r", false) is .None
+}
+
+test "remote views take drags and leave without exiting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-wire")?
+        let root = std.r#test.TempDir.path(tmp)
+        let one = fake_host("aaaaaaaa", "one")
+        let two = fake_host("bbbbbbbb", "two")
+        let _ = try save_session(root, one)
+        let _ = try save_session(root, two)
+        assert !load_session(root, "../x").is_remote()
+
+        let s = State.blank("/w", "/w")
+        s.token = "t"
+        s.net = Net { at: one.clone(), root: root.clone(), paired: true }
+        s.folder = [sample("dir", true), sample("f", false)]
+        apply_view(mut s)
+        let app = tui.TestApp.new<Msg>(100, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("Remote") && app.contains("one:~") && app.contains("Local")
+
+        let f = hex_encode("/w/f")
+        let _ = wire(mut s, "t;over;20;move;${f}")
+        assert s.drag.op is .Copy && s.drag.dest == "/w"
+        let _ = wire(mut s, "t;over;20;move;${f};bbbbbbbb")
+        assert s.drag.op is .Copy
+        let _ = wire(mut s, "t;over;6;move;${f};aaaaaaaa")
+        assert s.drag.op is .Move && s.drag.dest == "/w/dir"
+        let _ = wire(mut s, "t;drop;20;move;${f};dddddddd")
+        assert s.net.work is .Idle
+        let _ = wire(mut s, "t;drop;20;move;${f};bbbbbbbb")
+        assert s.net.work is .Carry { op, .. } && op is .Copy
+        s.net.work = .Idle
+        take_report(mut s, .Carried { from: two.clone(), src: "/w/f", dir: "/w", op: .Copy, result: .Clash })
+        settle_clash(mut s, true)
+        assert s.net.work is .Carry { keep_both, from, .. } && keep_both && from.id == "bbbbbbbb"
+        s.net.work = .Idle
+
+        send(mut s, press('g'))
+        assert s.outbox == "" && s.notice_bad
+        let _ = wire(mut s, "t;show;${hex_encode("/srv")};1")
+        assert s.dir == "/srv" && s.net.want_list
+        send(mut s, press('g'))
+        assert s.outbox.contains("op=back;path=${hex_encode("/srv")}")
+        s.outbox = ""
+        assert !(on_event(mut s, press('q'), []) is .Quit)
+        assert s.outbox.contains("op=back")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+fn exercise_sftp(root: str, server: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let one = test_host("aaaaaaaa", "one", server)
+    let two = test_host("bbbbbbbb", "two", server)
+    let here = Session {}
+    let up = std.path.join(root, "up")
+    let down = std.path.join(root, "down")
+    let tree = std.path.join(down, "tree")
+    std.sys.Fs.make_dir_all(up)?
+    std.sys.Fs.make_dir_all(std.path.join(tree, "in"))?
+    let big = "0123456789abcdef".repeat(200_000)
+    let src = std.path.join(tree, "in/it's big.txt")
+    std.sys.write_text(src, big)?
+    std.sys.Fs.symlink("in/it's big.txt", std.path.join(tree, "link"))?
+    set_local_attrs(src, Attrs { mode: 0o100640, mtime: 1_600_000_000 })
+    let m = Meter.new()
+
+    // Upload, even when asked to move.
+    assert remote_transfer(here, one, tree, up, .Move, false, root, m) is .Done { .. }
+    assert path_taken(src) && m.done.load(.Relaxed) == big.len()
+    let copy = std.path.join(up, "tree/in/it's big.txt")
+    let st = std.sys.Fs.stat(copy)?
+    assert (st.mode & 0o777) == 0o640 && secs_of(st.modified.ns) == 1_600_000_000
+    assert std.sys.Fs.read_link(std.path.join(up, "tree/link"))? == "in/it's big.txt"
+    assert remote_transfer(here, one, tree, up, .Copy, false, root, m) is .Clash
+    assert remote_transfer(here, one, tree, up, .Copy, true, root, m) == Moved.Done { dest: std.path.join(up, "tree 2") }
+
+    // Download.
+    assert remote_transfer(one, here, std.path.join(up, "tree 2"), down, .Move, false, root, m) is .Done { .. }
+    let back = std.path.join(down, "tree 2/in/it's big.txt")
+    assert std.sys.Fs.read_text(back)? == big
+    let st2 = std.sys.Fs.stat(back)?
+    assert (st2.mode & 0o777) == 0o640 && secs_of(st2.modified.ns) == 1_600_000_000
+    assert path_taken(std.path.join(up, "tree 2"))
+
+    // Same host and between hosts.
+    assert remote_transfer(one, one, std.path.join(up, "tree 2"), std.path.join(up, "tree"), .Copy, false, root, m) is .Done { .. }
+    assert remote_transfer(one, one, std.path.join(up, "tree 2"), std.path.join(up, "tree/in"), .Move, false, root, m) is .Done { .. }
+    assert !path_taken(std.path.join(up, "tree 2"))
+    assert remote_transfer(one, two, copy, up, .Move, false, root, m) is .Done { .. }
+    assert path_taken(copy) && path_taken(std.path.join(up, "it's big.txt"))
+
+    // Cancelled copies leave nothing behind.
+    let off = Meter.new()
+    off.cancel()
+    let empty = std.path.join(root, "empty")
+    std.sys.Fs.make_dir_all(empty)?
+    assert remote_transfer(one, here, tree, empty, .Copy, false, root, off) is .Failed { .. }
+    assert remote_transfer(here, one, tree, empty, .Copy, false, root, off) is .Failed { .. }
+    assert std.sys.Fs.list(empty)?.len() == 0
+
+    let note = std.path.join(up, "note.txt")
+    std.sys.write_text(note, "hello\n")?
+    let c = Sftp.open(one)?
+    defer Sftp.close(move c)
+    assert remote_load_dir(mut c, up)?.len() == 3
+    assert remote_probe(mut c, note)?.ask is .Open
+    assert remote_rename(mut c, note, "tree") is .Failed { .. }
+    assert remote_rename(mut c, note, "memo.txt") is .Done { .. }
+    assert remote_walk(mut c, up, false, m)?.len() > 5
+    let found = remote_load_tree(one, up, false, m)?
+    assert remote_search_hits(found, "memo").len() >= 1
+    let out = remote_run(one, "printf '%s\\n' ${sh_quote("a'b\\c!d é")}", 1000, m)?
+    assert std.text.from_utf8_lossy(out) == "a'b\\c!d é\n"
+
+    let memo = std.path.join(up, "memo.txt")
+    let f = fetch_file(one, memo, empty, m)?
+    assert save_edit(one, f, false) is .Unchanged
+    std.sys.write_text(f.local, "edited\n")?
+    assert save_edit(one, f, false) is .Uploaded
+    assert std.sys.Fs.read_text(memo)? == "edited\n"
+    std.sys.write_text(f.local, "mine\n")?
+    assert save_edit(one, f, false) is .Changed
+    assert save_edit(one, f, true) is .Uploaded
+    assert std.sys.Fs.read_text(memo)? == "mine\n"
+    assert save_edit(test_host("cccccccc", "x", "/usr/bin/false"), f, true) is .Failed
+}
+
+test "sftp lists, transfers, and saves against a real server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let server = local_sftp_server()
+        if server.len() > 0 {
+            let tmp = std.r#test.TempDir.with_prefix("files-sftp")?
+            let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp)) ?? ""
+            let ok = try { exercise_sftp(root, server)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+            std.r#test.TempDir.close(move tmp)?
+            assert ok
+        }
+    }
+}
+
+fn run_helpers(shell: str, root: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let script = try { std.sys.Fs.read_text("ssh_shell.sh")? } catch { _ => return "" }
+    let dest = std.path.join(root, "go here")
+    let _ = try std.sys.Fs.make_dir_all(dest)
+    let input = "files\nnext-ssh:abcd1234:${hex_encode(dest)}\necho AT=$$PWD\nexit\n"
+    let wrapped = sh_wrap(script.replace("@TOKEN@", "abcd1234"))
+    let feed = "printf '%s' ${sh_quote(input)} | env HOME=${sh_quote(root)} SHELL=${shell} TERM=dumb /bin/sh -c ${sh_quote(wrapped)} 2>/dev/null; true"
+    let out = try { remote_run(test_host("aaaaaaaa", "x", "x"), feed, 100_000, Meter.new())? } catch { _ => [] }
+    std.text.from_utf8_lossy(out)
+}
+
+test "remote helpers report the folder and change it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let shells: Vec<str> = ["/bin/bash", "/bin/zsh", "/usr/bin/zsh"]
+        for shell in shells {
+            if !path_taken(shell) { continue }
+            let tmp = std.r#test.TempDir.with_prefix("files-helpers")?
+            let root = std.r#test.TempDir.path(tmp)
+            let out = run_helpers(shell, root)
+            std.r#test.TempDir.close(move tmp)?
+            assert out.contains("op=open;token=abcd1234;path=")
+            assert out.contains("AT=${root}/go here")
+        }
+    }
+}

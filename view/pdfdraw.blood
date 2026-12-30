@@ -1,0 +1,43 @@
+namespace view
+
+pub extern service PdfDraw {
+    fn ready() -> i32 = "pdf_draw_ready"
+    fn page_count(path: [u8]) -> i32 = "pdf_draw_page_count"
+    fn render(path: [u8], page: i32, max_w: i32, max_h: i32, mut rgba: [u8], mut out_w: i32, mut out_h: i32) -> i32 = "pdf_draw_render"
+}
+
+pub fn pdf_draw_ready() -> bool needs { PdfDraw } {
+    PdfDraw.ready() == 1
+}
+
+pub fn pdf_page_count(path: str) -> u64 needs { PdfDraw } fails { Fail } {
+    let n = PdfDraw.page_count(std.bytes.of_str(path))
+    if n < 1 { fail Fail.Message { text: "Could not draw this PDF" } }
+    n.to_u64()
+}
+
+/// Caps the longer side of the render box and scales both sides together.
+pub fn pdf_render_box(w: u64, h: u64) -> (u64, u64) {
+    let cap = 2400u64
+    let bw = if w < 1 { 1 } else { w }
+    let bh = if h < 1 { 1 } else { h }
+    let long = if bw > bh { bw } else { bh }
+    if long <= cap { return (bw, bh) }
+    (std.num.max(bw * cap / long, 1), std.num.max(bh * cap / long, 1))
+}
+
+pub fn pdf_render_page(path: str, page: u64, max_w: u64, max_h: u64) -> image.Image needs { PdfDraw } fails { Fail } {
+    let (bw, bh) = pdf_render_box(max_w, max_h)
+    let w_cap = bw.to_i32()
+    let h_cap = bh.to_i32()
+    let pixels = Vec.filled<u8>((w_cap.to_u64() * h_cap.to_u64() * 4), 0)
+    let out_w = 0i32
+    let out_h = 0i32
+    let page_i = if page > 2147483647 { fail Fail.Message { text: "Could not draw this PDF" } } else { page.to_i32() }
+    let rc = PdfDraw.render(std.bytes.of_str(path), page_i, w_cap, h_cap, mut pixels, mut out_w, mut out_h)
+    if rc != 0 || out_w < 1 || out_h < 1 { fail Fail.Message { text: "Could not draw this PDF" } }
+    let need = out_w.to_u64() * out_h.to_u64() * 4
+    if need > pixels.len() { fail Fail.Message { text: "Could not draw this PDF" } }
+    let cropped = pixels.slice(0, need)
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: cropped }
+}

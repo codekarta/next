@@ -1,0 +1,1174 @@
+namespace view
+
+// Parses Markdown into a flat list of blocks for the viewer. `md` supplies
+// CommonMark and GFM; front matter, footnotes, math, alerts, highlights, and
+// common HTML are handled here.
+
+const F_BOLD: u32 = 1
+const F_ITALIC: u32 = 2
+const F_STRIKE: u32 = 4
+const F_CODE: u32 = 8
+const F_UNDER: u32 = 16
+const F_MARK: u32 = 32
+const F_KBD: u32 = 64
+const F_MATH: u32 = 128
+const F_NOTE: u32 = 256
+const F_IMG: u32 = 512
+const F_BREAK: u32 = 1024
+const F_SUP: u32 = 2048
+const F_SUB: u32 = 4096
+const F_DIM: u32 = 8192
+
+const K_PARA: u64 = 0
+const K_HEAD: u64 = 1
+const K_RULE: u64 = 2
+const K_CODE: u64 = 3
+const K_TABLE: u64 = 4
+const K_QUOTE: u64 = 5
+const K_UNQUOTE: u64 = 6
+const K_ITEM: u64 = 7
+const K_UNLIST: u64 = 8
+const K_MATH: u64 = 9
+const K_FRONT: u64 = 10
+const K_NOTES: u64 = 11
+
+struct MdSpan {
+    text: str = "",
+    f: u32 = 0,
+    /// Index into `MdDoc.links` plus one.
+    link: u64 = 0,
+    img: str = "",
+}
+
+struct MdBlock {
+    kind: u64 = 0,
+    line: u64 = 0,
+    end: u64 = 0,
+    n: u64 = 0,
+    spans: Vec<MdSpan> = [],
+    text: str = "",
+    info: str = "",
+    tight: bool = false,
+    /// 0 bullet, 1 ordered.
+    ordered: bool = false,
+    first: bool = false,
+    /// 0 none, 1 open, 2 done.
+    task: u64 = 0,
+    /// Width of the widest marker in this list.
+    wide: u64 = 0,
+    align: Vec<u64> = [],
+    cells: Vec<Vec<MdSpan>> = [],
+}
+
+struct MdDoc {
+    blocks: Vec<MdBlock> = [],
+    links: Vec<str> = [],
+}
+
+struct MdExtra {
+    kind: u64 = 0,
+    raw: str = "",
+    body: str = "",
+    note: u64 = 0,
+}
+
+struct MdNote {
+    id: str = "",
+    body: str = "",
+    line: u64 = 0,
+    num: u64 = 0,
+}
+
+struct MdBuild {
+    doc: MdDoc = MdDoc {},
+    extras: Vec<MdExtra> = [],
+    notes: Vec<MdNote> = [],
+    numbered: u64 = 0,
+    starts: Vec<u64> = [],
+    shift: u64 = 0,
+    fixed: bool = false,
+    /// Open lists: index of the first item and its tightness.
+    lists: Vec<u64> = [],
+    tights: Vec<bool> = [],
+    /// Open containers: true for a quote.
+    stack: Vec<bool> = [],
+    alert_next: bool = false,
+    center: u64 = 0,
+    // inline state
+    out: Vec<MdSpan> = [],
+    counts: Vec<u64> = [],
+    link: u64 = 0,
+    img_depth: u64 = 0,
+    img: str = "",
+    alt: str = "",
+}
+
+const MARK_OPEN: u32 = 0xE100
+const MARK_CLOSE: u32 = 0xE101
+
+fn md_open() -> str { chs(MARK_OPEN) }
+fn md_close() -> str { chs(MARK_CLOSE) }
+
+fn md_marker(i: u64) -> str { "${md_open()}${i}${md_close()}" }
+
+fn bat(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+fn has_at(s: str, i: u64, what: str) -> bool {
+    if i + what.len() > s.len() { return false }
+    for k in 0..what.len() {
+        if s.byte(i + k) != what.byte(k) { return false }
+    }
+    true
+}
+
+fn find_at(s: str, what: str, i: u64) -> u64 {
+    if i > s.len() { return s.len() }
+    s.find_from(what, i) ?? s.len()
+}
+
+// ---------- preprocessing ----------
+
+/// Length of a code fence run at the start of `l`, or 0.
+fn fence_run(l: str) -> u64 {
+    let i = 0u64
+    while i < l.len() && (l.byte(i) == 32 || l.byte(i) == 62 || l.byte(i) == 9) { i += 1 }
+    let c = bat(l, i)
+    if c != 96 && c != 126 { return 0 }
+    let e = i
+    while bat(l, e) == c { e += 1 }
+    if e - i < 3 { return 0 }
+    if c == 96 && tail(l, e).contains("`") { return 0 }
+    e - i
+}
+
+fn fence_char(l: str) -> u8 {
+    let i = 0u64
+    while i < l.len() && (l.byte(i) == 32 || l.byte(i) == 62 || l.byte(i) == 9) { i += 1 }
+    bat(l, i)
+}
+
+fn fence_closes(l: str, c: u8, n: u64) -> bool {
+    let run = fence_run(l)
+    if run < n || fence_char(l) != c { return false }
+    let i = 0u64
+    while i < l.len() && (l.byte(i) == 32 || l.byte(i) == 62 || l.byte(i) == 9) { i += 1 }
+    blank_line(tail(l, i + run))
+}
+
+fn note_id_end(l: str, i: u64) -> u64 {
+    let k = i
+    while k < l.len() && k - i < 100 {
+        let b = l.byte(k)
+        if b == 93 { return if k > i { k } else { 0 } }
+        if b == 32 || b == 91 || b == 9 { return 0 }
+        k += 1
+    }
+    0
+}
+
+fn note_index(b: MdBuild, id: str) -> u64 {
+    let key = std.text.lower(id)
+    for i in 0..b.notes.len() {
+        if b.notes[i].id == key { return i }
+    }
+    b.notes.len()
+}
+
+fn add_extra(mut b: MdBuild, kind: u64, raw: str, body: str, note: u64) -> str {
+    b.extras.push(MdExtra { kind, raw: raw.clone(), body: body.clone(), note })
+    md_marker(b.extras.len() - 1)
+}
+
+/// Replaces inline math and footnote references outside code spans.
+fn mark_inline(mut b: MdBuild, l: str) -> str {
+    if !l.contains("$") && !(b.notes.len() > 0 && l.contains("[^")) { return l.clone() }
+    let out = ""
+    let i = 0u64
+    let n = l.len()
+    while i < n {
+        let c = l.byte(i)
+        if c == 92 && i + 1 < n {
+            let e = nx(l, i + 1)
+            out.push(l[i..e])
+            i = e
+        } else if c == 96 {
+            let e = i
+            while bat(l, e) == 96 { e += 1 }
+            let run = e - i
+            let k = e
+            let stop = e
+            while k < n {
+                if l.byte(k) == 96 {
+                    let m = k
+                    while bat(l, m) == 96 { m += 1 }
+                    if m - k == run { stop = m; break }
+                    k = m
+                } else { k += 1 }
+            }
+            out.push(l[i..stop])
+            i = stop
+        } else if c == 91 && bat(l, i + 1) == 94 && b.notes.len() > 0 {
+            let e = note_id_end(l, i + 2)
+            let idx = if e > 0 { note_index(b, sub(l, i + 2, e)) } else { b.notes.len() }
+            if idx < b.notes.len() {
+                out.push(add_extra(mut b, 1, sub(l, i, e + 1), "", idx))
+                i = e + 1
+            } else {
+                out.push("[")
+                i += 1
+            }
+        } else if c == 36 && bat(l, i + 1) == 36 {
+            let e = find_at(l, "$$", i + 2)
+            if e < n && e > i + 2 {
+                out.push(add_extra(mut b, 2, sub(l, i, e + 2), sub(l, i + 2, e), 0))
+                i = e + 2
+            } else {
+                out.push("$$")
+                i += 2
+            }
+        } else if c == 36 && i + 1 < n && bat(l, i + 1) != 32 && bat(l, i + 1) != 123 && !(i > 0 && is_word(bat(l, i - 1).to_u32())) {
+            let e = i + 1
+            let ok = false
+            while e < n {
+                let d = l.byte(e)
+                if d == 92 { e += 2; continue }
+                if d == 96 { break }
+                if d == 36 {
+                    let after = bat(l, e + 1).to_u32()
+                    ok = l.byte(e - 1) != 32 && !is_digit(after) && !is_alpha(after)
+                    break
+                }
+                e += 1
+            }
+            if ok {
+                out.push(add_extra(mut b, 0, sub(l, i, e + 1), sub(l, i + 1, e), 0))
+                i = e + 1
+            } else {
+                out.push("$")
+                i += 1
+            }
+        } else {
+            let e = nx(l, i)
+            out.push(l[i..e])
+            i = e
+        }
+    }
+    out
+}
+
+/// Line index of the closing front matter fence, or 0.
+fn front_end(lines: Vec<str>) -> u64 {
+    if lines.len() < 3 { return 0 }
+    let open = lines[0].trim_end()
+    if open != "---" && open != "+++" { return 0 }
+    if blank_line(lines[1]) { return 0 }
+    let keyed = false
+    for i in 1..umin(lines.len(), 400) {
+        let l = lines[i].trim_end()
+        if l == open || (open == "---" && l == "...") { return if keyed { i } else { 0 } }
+        if open == "---" && (l.contains(": ") || l.ends_with(":")) { keyed = true }
+        if open == "+++" && l.contains("=") { keyed = true }
+    }
+    0
+}
+
+fn prepare(mut b: MdBuild, src: str) -> str {
+    let clean = if src.contains(md_open()) || src.contains(md_close()) { src.replace(md_open(), "?").replace(md_close(), "?") } else { src.clone() }
+    let lines = clean.split("\n")
+    let fe = front_end(lines)
+    if fe > 0 {
+        let info = if lines[0].starts_with("+") { "toml" } else { "yaml" }
+        b.doc.blocks.push(MdBlock { kind: K_FRONT, line: 0, end: fe, text: join_range(lines, 1, fe), info })
+        for i in 0..=fe { lines[i] = "" }
+    }
+    // Find which lines sit inside fences.
+    let fenced = Vec.filled<bool>(lines.len(), false)
+    let fc = 0u8
+    let fn_ = 0u64
+    for i in 0..lines.len() {
+        if fn_ > 0 {
+            fenced[i] = true
+            if fence_closes(lines[i], fc, fn_) { fn_ = 0 }
+        } else {
+            let run = fence_run(lines[i])
+            if run > 0 {
+                fc = fence_char(lines[i])
+                fn_ = run
+                fenced[i] = true
+            }
+        }
+    }
+    if clean.contains("[^") {
+        let i = 0u64
+        while i < lines.len() {
+            let l = lines[i].clone()
+            let ind = indent_end(l)
+            if !fenced[i] && ind < 4 && has_at(l, ind, "[^") {
+                let e = note_id_end(l, ind + 2)
+                if e > 0 && bat(l, e + 1) == 58 {
+                    let body = tail(l, e + 2).trim()
+                    let start = i
+                    lines[i] = ""
+                    i += 1
+                    while i < lines.len() {
+                        let m = lines[i].clone()
+                        if blank_line(m) {
+                            if i + 1 < lines.len() && indent_end(lines[i + 1]) >= 2 && !blank_line(lines[i + 1]) {
+                                body.push("\n")
+                                i += 1
+                                continue
+                            }
+                            break
+                        }
+                        if m.starts_with("[^") || fenced[i] { break }
+                        let cut = umin(indent_end(m), 4)
+                        body.push("\n${tail(m, cut)}")
+                        lines[i] = ""
+                        i += 1
+                    }
+                    b.notes.push(MdNote { id: std.text.lower(sub(l, ind + 2, e)), body, line: start })
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    let i = 0u64
+    while i < lines.len() {
+        if fenced[i] { i += 1; continue }
+        let l = lines[i].clone()
+        let t = l.trim()
+        if t.starts_with("$$") && indent_end(l) < 4 {
+            let rest = tail(t, 2)
+            let ind = head(l, indent_end(l))
+            if rest.ends_with("$$") && !head(rest, rest.len() - 2).contains("$$") && rest.len() > 2 {
+                let mk = add_extra(mut b, 2, t, head(rest, rest.len() - 2), 0)
+                lines[i] = "${ind}${mk}"
+                i += 1
+                continue
+            }
+            if !rest.contains("$$") {
+                let j = i + 1
+                let body = rest.clone()
+                let found = false
+                while j < lines.len() && j - i < 300 && !fenced[j] {
+                    let m = lines[j].trim()
+                    if m.len() == 0 { break }
+                    if m.ends_with("$$") {
+                        body.push("\n${head(m, m.len() - 2)}")
+                        found = true
+                        break
+                    }
+                    body.push("\n${m}")
+                    j += 1
+                }
+                if found {
+                    let mk = add_extra(mut b, 2, join_range(lines, i, j + 1), body, 0)
+                    lines[i] = "${ind}${mk}"
+                    for k in (i + 1)..=j { lines[k] = "" }
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        lines[i] = mark_inline(mut b, l)
+        i += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+fn restore_extras(b: MdBuild, s: str) -> str {
+    if b.extras.len() == 0 || !s.contains(md_open()) { return s.clone() }
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let a = find_at(s, md_open(), i)
+        out.push(sub(s, i, a))
+        if a >= s.len() { break }
+        let e = find_at(s, md_close(), a)
+        let k = parse_index(sub(s, a + 3, e), b.extras.len())
+        if k < b.extras.len() { out.push(b.extras[k].raw) }
+        i = umin(e + 3, s.len())
+    }
+    out
+}
+
+// ---------- inline ----------
+
+fn flag_slot(f: u32) -> u64 {
+    let k = 0u64
+    while k < 14 && (f >> k.to_u32()) != 1 { k += 1 }
+    k
+}
+
+fn cur_flags(b: MdBuild) -> u32 {
+    let f = 0u32
+    for k in 0..b.counts.len() {
+        if b.counts[k] > 0 { f = f | (1u32 << k.to_u32()) }
+    }
+    f
+}
+
+fn flag_on_(mut b: MdBuild, f: u32) {
+    let k = flag_slot(f)
+    if k < 14 { b.counts[k] += 1 }
+}
+
+fn flag_off(mut b: MdBuild, f: u32) {
+    let k = flag_slot(f)
+    if k < 14 { b.counts[k] = sat(b.counts[k], 1) }
+}
+
+fn emit(mut b: MdBuild, text: str, f: u32) {
+    if text.len() == 0 { return }
+    if b.img_depth > 0 { b.alt.push(text); return }
+    let n = b.out.len()
+    if n > 0 && b.out[n - 1].f == f && b.out[n - 1].link == b.link && (f & (F_IMG | F_BREAK | F_NOTE)) == 0 {
+        b.out[n - 1].text.push(text)
+        return
+    }
+    b.out.push(MdSpan { text: text.clone(), f, link: b.link })
+}
+
+fn emit_break(mut b: MdBuild) {
+    if b.img_depth > 0 { b.alt.push(" "); return }
+    b.out.push(MdSpan { text: "\n", f: F_BREAK })
+}
+
+fn add_link(mut b: MdBuild, dest: str) -> u64 {
+    b.doc.links.push(dest.clone())
+    b.doc.links.len()
+}
+
+fn emit_image(mut b: MdBuild, src: str, alt: str) {
+    let label = if alt.trim().len() == 0 { "image" } else { alt.trim() }
+    b.out.push(MdSpan { text: label, f: F_IMG, link: b.link, img: src.clone() })
+}
+
+fn emoji_for(name: str) -> str {
+    match name {
+        "smile" => "😄", "smiley" => "😃", "grin" => "😁", "joy" => "😂", "wink" => "😉", "heart" => "❤️",
+        "rocket" => "🚀", "tada" => "🎉", "fire" => "🔥", "sparkles" => "✨", "star" => "⭐", "zap" => "⚡",
+        "warning" => "⚠️", "x" => "❌", "white_check_mark" => "✅", "heavy_check_mark" => "✔️", "check" => "✔️",
+        "+1" | "thumbsup" => "👍", "-1" | "thumbsdown" => "👎", "wave" => "👋", "eyes" => "👀", "bulb" => "💡",
+        "bug" => "🐛", "memo" | "pencil" => "📝", "book" => "📖", "books" => "📚", "lock" => "🔒", "key" => "🔑",
+        "wrench" => "🔧", "hammer" => "🔨", "gear" => "⚙️", "package" => "📦", "construction" => "🚧",
+        "link" => "🔗", "computer" => "💻", "art" => "🎨", "boom" => "💥", "100" => "💯", "clap" => "👏",
+        "pray" => "🙏", "thinking" => "🤔", "sunglasses" => "😎", "point_right" => "👉", "arrow_right" => "➡️",
+        "info" | "information_source" => "ℹ️", "question" => "❓", "exclamation" => "❗", "coffee" => "☕",
+        "mag" => "🔍", "chart_with_upwards_trend" => "📈", "globe_with_meridians" => "🌐", "hourglass" => "⌛",
+        "no_entry" => "⛔", "recycle" => "♻️", "trophy" => "🏆", "muscle" => "💪", "ok_hand" => "👌",
+        _ => "",
+    }
+}
+
+fn emojify(s: str) -> str {
+    if !s.contains(":") { return s.clone() }
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 58 && (i == 0 || !is_word(s.byte(i - 1).to_u32())) {
+            let e = i + 1
+            while e < s.len() && e - i < 40 && (is_lower(s.byte(e).to_u32()) || is_digit(s.byte(e).to_u32()) || s.byte(e) == 95 || s.byte(e) == 43 || s.byte(e) == 45) { e += 1 }
+            if e > i + 1 && bat(s, e) == 58 {
+                let em = emoji_for(sub(s, i + 1, e))
+                if em.len() > 0 { out.push(em); i = e + 1; continue }
+            }
+        }
+        let e = nx(s, i)
+        out.push(s[i..e])
+        i = e
+    }
+    out
+}
+
+/// Plain text with `==highlight==` and emoji shortcodes.
+fn emit_plain(mut b: MdBuild, s: str) {
+    let f = cur_flags(b)
+    let t = emojify(s)
+    if !t.contains("==") { emit(mut b, t, f); return }
+    let i = 0u64
+    while i < t.len() {
+        let a = find_at(t, "==", i)
+        if a >= t.len() { emit(mut b, tail(t, i), f); break }
+        let e = find_at(t, "==", a + 2)
+        if e < t.len() && e > a + 2 && bat(t, a + 2) != 32 && bat(t, a + 2) != 61 && bat(t, e - 1) != 32 {
+            emit(mut b, sub(t, i, a), f)
+            emit(mut b, sub(t, a + 2, e), f | F_MARK)
+            i = e + 2
+        } else {
+            emit(mut b, sub(t, i, a + 2), f)
+            i = a + 2
+        }
+    }
+}
+
+fn emit_text(mut b: MdBuild, s: str) {
+    if b.extras.len() == 0 || !s.contains(md_open()) { emit_plain(mut b, s); return }
+    let i = 0u64
+    while i < s.len() {
+        let a = find_at(s, md_open(), i)
+        emit_plain(mut b, sub(s, i, a))
+        if a >= s.len() { break }
+        let e = find_at(s, md_close(), a)
+        let k = parse_index(sub(s, a + 3, e), b.extras.len())
+        i = umin(e + 3, s.len())
+        if k >= b.extras.len() { continue }
+        let x = b.extras[k].clone()
+        let f = cur_flags(b)
+        if x.kind == 1 {
+            if b.notes[x.note].num == 0 {
+                b.numbered += 1
+                b.notes[x.note].num = b.numbered
+            }
+            let num = b.notes[x.note].num
+            let keep = b.link
+            b.link = add_link(mut b, "#^${num}")
+            emit(mut b, "[${num}]", f | F_NOTE)
+            b.link = keep
+        } else {
+            emit(mut b, math_text(x.body).replace("\n", " "), f | F_MATH)
+        }
+    }
+}
+
+// ---------- HTML ----------
+
+struct HTag {
+    name: str = "",
+    close: bool = false,
+    attrs: str = "",
+    end: u64 = 0,
+}
+
+fn read_tag(s: str, i: u64) -> HTag {
+    let t = HTag { end: i + 1 }
+    let k = i + 1
+    if bat(s, k) == 47 { t.close = true; k += 1 }
+    let a = k
+    while k < s.len() && (is_alpha(s.byte(k).to_u32()) || is_digit(s.byte(k).to_u32()) || s.byte(k) == 45) { k += 1 }
+    if k == a || !is_alpha(s.byte(a).to_u32()) { return t }
+    let name = std.text.ascii_lower_str(sub(s, a, k))
+    let from = k
+    let q = 0u8
+    while k < s.len() {
+        let c = s.byte(k)
+        if q != 0 { if c == q { q = 0 } } else if c == 34 || c == 39 { q = c } else if c == 62 { break }
+        k += 1
+    }
+    if k >= s.len() { return t }
+    t.name = name
+    t.attrs = sub(s, from, k)
+    t.end = k + 1
+    t
+}
+
+fn tag_attr(t: HTag, name: str) -> str {
+    let low = std.text.ascii_lower_str(t.attrs)
+    let i = 0u64
+    while i < low.len() {
+        let a = find_at(low, name, i)
+        if a >= low.len() { return "" }
+        i = a + name.len()
+        if a > 0 && !is_blank(low.byte(a - 1).to_u32()) && low.byte(a - 1) != 10 { continue }
+        let k = i
+        while bat(low, k) == 32 { k += 1 }
+        if bat(low, k) != 61 { continue }
+        k += 1
+        while bat(low, k) == 32 { k += 1 }
+        let q = bat(low, k)
+        if q == 34 || q == 39 {
+            let e = k + 1
+            while e < low.len() && low.byte(e) != q { e += 1 }
+            return decode_ents(sub(t.attrs, k + 1, e))
+        }
+        let e = k
+        while e < low.len() && low.byte(e) != 32 && low.byte(e) != 10 { e += 1 }
+        return decode_ents(sub(t.attrs, k, e))
+    }
+    ""
+}
+
+fn decode_ents(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 38 {
+            let e = i + 1
+            while e < s.len() && e - i < 12 && (is_word(s.byte(e).to_u32()) || s.byte(e) == 35) { e += 1 }
+            if bat(s, e) == 59 && e > i + 1 {
+                let name = sub(s, i + 1, e)
+                let rep = match name {
+                    "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => " ",
+                    "copy" => "©", "reg" => "®", "trade" => "™", "mdash" => "—", "ndash" => "–", "hellip" => "…",
+                    "rarr" => "→", "larr" => "←", "uarr" => "↑", "darr" => "↓", "bull" => "•", "middot" => "·",
+                    "times" => "×", "laquo" => "«", "raquo" => "»", "emsp" | "ensp" => " ", "check" => "✓",
+                    _ => "",
+                }
+                if name.starts_with("#") {
+                    let v = 0u64
+                    let hex = bat(name, 1) == 120 || bat(name, 1) == 88
+                    let k = if hex { 2u64 } else { 1u64 }
+                    while k < name.len() && v <= 0x10ffff {
+                        let c = lower_c(name.byte(k).to_u32())
+                        let d = if is_digit(c) { (c - 48).to_u64() } else if hex && c >= 97 && c <= 102 { (c - 87).to_u64() } else { 99u64 }
+                        if d == 99 { v = 0; break }
+                        v = v * (if hex { 16u64 } else { 10u64 }) + d
+                        k += 1
+                    }
+                    if v >= 32 && v <= 0x10ffff && !(v >= 0xd800 && v < 0xe000) { rep = chs(v.to_u32()) }
+                }
+                if rep.len() > 0 { out.push(rep); i = e + 1; continue }
+            }
+        }
+        let e = nx(s, i)
+        out.push(s[i..e])
+        i = e
+    }
+    out
+}
+
+fn tag_flag(name: str) -> u32 {
+    match name {
+        "b" | "strong" => F_BOLD,
+        "i" | "em" | "cite" | "var" | "dfn" => F_ITALIC,
+        "s" | "del" | "strike" => F_STRIKE,
+        "u" | "ins" => F_UNDER,
+        "code" | "tt" | "samp" => F_CODE,
+        "kbd" => F_KBD,
+        "mark" => F_MARK,
+        "sup" => F_SUP,
+        "sub" => F_SUB,
+        "small" => F_DIM,
+        _ => 0,
+    }
+}
+
+fn safe_dest(d: str) -> bool {
+    let low = std.text.ascii_lower_str(d.trim())
+    let colon = find_at(low, ":", 0)
+    let slash = find_at(low, "/", 0)
+    if colon >= low.len() || slash < colon { return true }
+    let scheme = head(low, colon)
+    scheme == "http" || scheme == "https" || scheme == "mailto"
+}
+
+/// Applies an inline HTML tag. Returns false for tags it does not know.
+fn inline_tag(mut b: MdBuild, t: HTag) -> bool {
+    let f = tag_flag(t.name)
+    if f != 0 {
+        if t.close { flag_off(mut b, f) } else { flag_on_(mut b, f) }
+        return true
+    }
+    match t.name {
+        "br" => emit_break(mut b),
+        "a" => {
+            if t.close { b.link = 0 } else {
+                let href = tag_attr(t, "href")
+                if href.len() > 0 && safe_dest(href) { b.link = add_link(mut b, href) }
+            }
+        },
+        "img" => {
+            let src = tag_attr(t, "src")
+            if safe_dest(src) { emit_image(mut b, src, tag_attr(t, "alt")) }
+        },
+        "span" | "font" | "abbr" | "picture" | "source" | "wbr" | "q" | "time" | "label" | "big" | "nobr" => (),
+        _ => return false,
+    }
+    true
+}
+
+fn tag_bit(t: md.Tag) -> u32 {
+    match t {
+        .Em => F_ITALIC,
+        .Strong => F_BOLD,
+        .Del => F_STRIKE,
+    }
+}
+
+fn on_inline(mut b: MdBuild, ev: md.Inline) {
+    match ev {
+        .Text { text } => emit_text(mut b, bytes_text(text)),
+        .Code { text } => {
+            let t = restore_extras(b, bytes_text(text))
+            let f = cur_flags(b) | F_CODE
+            emit(mut b, t, f)
+        },
+        .Html { text } => {
+            let raw = restore_extras(b, bytes_text(text))
+            if raw.starts_with("<!") || raw.starts_with("<?") { return }
+            let t = read_tag(raw, 0)
+            if t.name.len() == 0 || !inline_tag(mut b, t) {
+                let f = cur_flags(b) | F_DIM
+                emit(mut b, raw.replace("\n", " "), f)
+            }
+        },
+        .Autolink { kind, text, safe } => {
+            let t = bytes_text(text)
+            let f = cur_flags(b)
+            if !safe { emit(mut b, t, f); return }
+            let dest = match kind {
+                .Email => "mailto:${t}",
+                .Www => "http://${t}",
+                _ => t.clone(),
+            }
+            let keep = b.link
+            b.link = add_link(mut b, dest)
+            emit(mut b, t, f)
+            b.link = keep
+        },
+        .Open { tag } => flag_on_(mut b, tag_bit(tag)),
+        .Close { tag } => flag_off(mut b, tag_bit(tag)),
+        .Link { dest, safe, .. } => {
+            if safe { b.link = add_link(mut b, bytes_text(dest)) }
+        },
+        .EndLink => b.link = 0,
+        .Image { dest, safe, .. } => {
+            if b.img_depth == 0 {
+                b.img = if safe { bytes_text(dest) } else { "" }
+                b.alt = ""
+            }
+            b.img_depth += 1
+        },
+        .EndImage => {
+            b.img_depth = sat(b.img_depth, 1)
+            if b.img_depth == 0 {
+                let src = b.img.clone()
+                let alt = b.alt.clone()
+                if src.len() == 0 {
+                    let f = cur_flags(b)
+                    emit(mut b, alt, f)
+                } else { emit_image(mut b, src, alt) }
+            }
+        },
+        .Break { kind } => {
+            if kind is .Hard { emit_break(mut b) } else {
+                let f = cur_flags(b)
+                emit(mut b, " ", f)
+            }
+        },
+    }
+}
+
+fn begin_inline(mut b: MdBuild) {
+    b.out = []
+    b.counts = Vec.filled<u64>(14, 0)
+    b.link = 0
+    b.img_depth = 0
+}
+
+fn take_spans(mut b: MdBuild) -> Vec<MdSpan> {
+    let spans = std.mem.replace(mut b.out, [])
+    for i in 0..spans.len() {
+        let f = spans[i].f
+        if (f & F_SUP) != 0 || (f & F_SUB) != 0 {
+            let up = (f & F_SUP) != 0
+            let conv = tex_script(spans[i].text, up)
+            if !conv.starts_with("^") && !conv.starts_with("_") { spans[i].text = conv }
+        }
+    }
+    spans
+}
+
+fn inline_spans(mut b: MdBuild, mut inl: md.Inlines, text: [u8]) -> Vec<MdSpan> {
+    begin_inline(mut b)
+    inl.parse(text) { ev => on_inline(mut b, ev) }
+    take_spans(mut b)
+}
+
+fn cell_spans(mut b: MdBuild, mut inl: md.Inlines, text: [u8]) -> Vec<MdSpan> {
+    begin_inline(mut b)
+    inl.parse_cell(text) { ev => on_inline(mut b, ev) }
+    take_spans(mut b)
+}
+
+fn spans_text(spans: Vec<MdSpan>) -> str {
+    let out = ""
+    for s in spans { out.push(s.text) }
+    out
+}
+
+// ---------- blocks ----------
+
+fn line_of(b: MdBuild, off: u64) -> u64 {
+    if b.fixed { return b.shift }
+    let lo = 0u64
+    let hi = b.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if b.starts[mid] <= off { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn set_starts(mut b: MdBuild, s: str) {
+    b.starts = [0]
+    for i in 0..s.len() {
+        if s.byte(i) == 10 { b.starts.push(i + 1) }
+    }
+}
+
+fn alert_kind(name: str) -> u64 {
+    match name {
+        "note" | "info" | "todo" => 1,
+        "tip" | "hint" | "success" | "check" | "done" => 2,
+        "important" | "abstract" | "summary" | "example" => 3,
+        "warning" | "attention" | "question" | "help" | "faq" => 4,
+        "caution" | "danger" | "error" | "bug" | "failure" | "fail" => 5,
+        _ => 0,
+    }
+}
+
+fn close_list(mut b: MdBuild) {
+    let at = try { b.lists.pop()? } catch { _ => return }
+    let _ = try b.tights.pop()
+    let _ = try b.stack.pop()
+    // Every item of a list shares one marker width.
+    let depth = 0u64
+    let wide = 0u64
+    for i in at..b.doc.blocks.len() {
+        let k = b.doc.blocks[i].kind
+        if k == K_ITEM {
+            if b.doc.blocks[i].first && i > at { depth += 1 } else if depth == 0 { wide = umax(wide, "${b.doc.blocks[i].n}".len()) }
+        } else if k == K_UNLIST { depth = sat(depth, 1) }
+    }
+    depth = 0
+    for i in at..b.doc.blocks.len() {
+        let k = b.doc.blocks[i].kind
+        if k == K_ITEM {
+            if b.doc.blocks[i].first && i > at { depth += 1 } else if depth == 0 { b.doc.blocks[i].wide = wide }
+        } else if k == K_UNLIST { depth = sat(depth, 1) }
+    }
+    b.doc.blocks.push(MdBlock { kind: K_UNLIST })
+}
+
+fn push_para(mut b: MdBuild, move spans: Vec<MdSpan>, line: u64, end: u64, tight: bool) {
+    if spans_text(spans).trim().len() == 0 { return }
+    b.doc.blocks.push(MdBlock { kind: K_PARA, line, end, spans, tight, n: if b.center > 0 { 1 } else { 0 } })
+}
+
+fn flush_html(mut b: MdBuild, line: u64, end: u64) {
+    let spans = take_spans(mut b)
+    push_para(mut b, move spans, line, end, false)
+}
+
+fn html_block(mut b: MdBuild, raw: str, line: u64, end: u64) {
+    begin_inline(mut b)
+    let i = 0u64
+    let head_level = 0u64
+    let centered = Vec.new<bool>()
+    let outer = b.center
+    while i < raw.len() {
+        if raw.byte(i) == 60 {
+            if has_at(raw, i, "<!--") {
+                let e = find_at(raw, "-->", i + 4)
+                i = umin(e + 3, raw.len())
+                continue
+            }
+            let t = read_tag(raw, i)
+            if t.name.len() == 0 {
+                let f = cur_flags(b)
+                emit(mut b, "<", f)
+                i += 1
+                continue
+            }
+            i = t.end
+            if inline_tag(mut b, t) { continue }
+            let name = t.name.clone()
+            if name == "script" || name == "style" {
+                if !t.close {
+                    let low = std.text.ascii_lower_str(raw)
+                    i = find_at(low, "</${name}", i)
+                }
+                continue
+            }
+            if name == "pre" && !t.close {
+                flush_html(mut b, line, end)
+                let e = find_at(raw, "</pre", i)
+                let inner = sub(raw, i, e)
+                let body = ""
+                let k = 0u64
+                while k < inner.len() {
+                    if inner.byte(k) == 60 {
+                        let it = read_tag(inner, k)
+                        if it.name.len() > 0 { k = it.end; continue }
+                    }
+                    let m = nx(inner, k)
+                    body.push(inner[k..m])
+                    k = m
+                }
+                b.doc.blocks.push(MdBlock { kind: K_CODE, line, end, text: decode_ents(body) })
+                i = e
+                continue
+            }
+            if name == "hr" {
+                flush_html(mut b, line, end)
+                b.doc.blocks.push(MdBlock { kind: K_RULE, line, end })
+                continue
+            }
+            if name.len() == 2 && name.byte(0) == 104 && name.byte(1) >= 49 && name.byte(1) <= 54 {
+                if !t.close {
+                    flush_html(mut b, line, end)
+                    head_level = (name.byte(1) - 48).to_u64()
+                } else if head_level > 0 {
+                    let spans = take_spans(mut b)
+                    b.doc.blocks.push(MdBlock { kind: K_HEAD, line, end, n: head_level, spans })
+                    head_level = 0
+                }
+                continue
+            }
+            match name {
+                "div" | "p" | "center" | "section" | "article" | "header" | "footer" | "figure" | "figcaption" | "details" | "blockquote" | "ul" | "ol" | "table" | "main" | "nav" | "aside" => {
+                    flush_html(mut b, line, end)
+                    if !t.close {
+                        let c = name == "center" || std.text.ascii_lower_str(tag_attr(t, "align")) == "center"
+                        centered.push(c)
+                        if c { b.center += 1 }
+                    } else {
+                        let c = try { centered.pop()? } catch { _ => name == "center" || b.center > 0 }
+                        if c { b.center = sat(b.center, 1) }
+                    }
+                },
+                "summary" => {
+                    flush_html(mut b, line, end)
+                    if !t.close {
+                        flag_on_(mut b, F_BOLD)
+                        emit(mut b, "▾ ", F_BOLD)
+                    } else { flag_off(mut b, F_BOLD) }
+                },
+                "li" => {
+                    flush_html(mut b, line, end)
+                    if !t.close { emit(mut b, "• ", 0) }
+                },
+                "tr" => flush_html(mut b, line, end),
+                "td" | "th" => {
+                    if t.close { emit(mut b, "  ", 0) }
+                    if name == "th" { if t.close { flag_off(mut b, F_BOLD) } else { flag_on_(mut b, F_BOLD) } }
+                },
+                "video" | "iframe" | "audio" => {
+                    let src = tag_attr(t, "src")
+                    if !t.close && src.len() > 0 && safe_dest(src) {
+                        b.link = add_link(mut b, src)
+                        emit(mut b, "▶ ${src}", 0)
+                        b.link = 0
+                    }
+                },
+                _ => (),
+            }
+            continue
+        }
+        let e = find_at(raw, "<", i)
+        let chunk = decode_ents(sub(raw, i, e))
+        let flat = ""
+        let prev_space = b.out.len() == 0 || b.out[b.out.len() - 1].text.ends_with(" ") || b.out[b.out.len() - 1].f == F_BREAK
+        let k = 0u64
+        while k < chunk.len() {
+            let c = chunk.byte(k)
+            if c == 32 || c == 10 || c == 9 || c == 13 {
+                if !prev_space { flat.push(" ") }
+                prev_space = true
+                k += 1
+            } else {
+                let m = nx(chunk, k)
+                flat.push(chunk[k..m])
+                prev_space = false
+                k = m
+            }
+        }
+        let f = cur_flags(b)
+        emit(mut b, flat, f)
+        i = e
+    }
+    if head_level > 0 {
+        let spans = take_spans(mut b)
+        b.doc.blocks.push(MdBlock { kind: K_HEAD, line, end, n: head_level, spans })
+    }
+    flush_html(mut b, line, end)
+    if b.center > outer + 4 { b.center = outer }
+}
+
+fn code_lang(info: str) -> str {
+    let t = info.trim().replace("{", "").replace("}", "")
+    let e = 0u64
+    while e < t.len() && t.byte(e) != 32 && t.byte(e) != 44 && t.byte(e) != 9 { e += 1 }
+    let w = std.text.ascii_lower_str(head(t, e))
+    if w.starts_with(".") { tail(w, 1) } else { w }
+}
+
+fn on_para(mut b: MdBuild, mut inl: md.Inlines, raw: str, line: u64, end: u64, tight: bool) {
+    let body = raw.clone()
+    let start = line
+    if b.alert_next {
+        b.alert_next = false
+        if body.starts_with("[!") {
+            let e = find_at(body, "]", 2)
+            if e < body.len() {
+                let name = std.text.ascii_lower_str(sub(body, 2, e))
+                let kind = alert_kind(name)
+                if kind > 0 {
+                    let nl = find_at(body, "\n", e)
+                    let title = sub(body, e + 1, nl).trim()
+                    if title.starts_with("+") || title.starts_with("-") { title = tail(title, 1).trim() }
+                    if title.len() == 0 { title = "${std.text.upper(head(name, 1))}${tail(name, 1)}" }
+                    let q = b.doc.blocks.len() - 1
+                    b.doc.blocks[q].n = kind
+                    b.doc.blocks[q].text = restore_extras(b, title)
+                    body = tail(body, nl + 1)
+                    if !b.fixed { start = umin(line + 1, end) }
+                    if body.trim().len() == 0 { return }
+                }
+            }
+        }
+    }
+    let t = body.trim()
+    if t.starts_with(md_open()) && t.ends_with(md_close()) {
+        let k = parse_index(sub(t, 3, t.len() - 3), b.extras.len())
+        if k < b.extras.len() && b.extras[k].kind == 2 {
+            let x = b.extras[k].clone()
+            let extra = if b.fixed { 0u64 } else { (x.raw.split("\n")).len() - 1 }
+            b.doc.blocks.push(MdBlock { kind: K_MATH, line: start, end: end + extra, text: math_text(x.body), info: x.body })
+            return
+        }
+    }
+    let spans = inline_spans(mut b, mut inl, std.bytes.of_str(body))
+    push_para(mut b, move spans, start, end, tight)
+}
+
+fn on_batch(mut b: MdBuild, batch: md.Batch, mut inl: md.Inlines) {
+    for i in 0..batch.events.len() {
+        let src = batch.sources[i]
+        let line = line_of(b, src.start)
+        let end = line_of(b, if src.end > src.start { src.end - 1 } else { src.start })
+        let ev = batch.events[i]
+        if !(ev is .Para { .. }) && !(ev is .Quote { .. }) { b.alert_next = false }
+        match ev {
+            .Quote { count } => {
+                for _ in 0..count {
+                    b.stack.push(true)
+                    b.doc.blocks.push(MdBlock { kind: K_QUOTE, line, end })
+                }
+                b.alert_next = true
+            },
+            .EndQuote { count } => {
+                for _ in 0..count {
+                    let _ = try b.stack.pop()
+                    b.doc.blocks.push(MdBlock { kind: K_UNQUOTE })
+                }
+            },
+            .Item { kind, position, task } => {
+                let blk = MdBlock { kind: K_ITEM, line, end }
+                if kind is .Ordered { start } {
+                    blk.ordered = true
+                    blk.n = start
+                }
+                if position is .First { fit } {
+                    blk.first = true
+                    b.lists.push(b.doc.blocks.len())
+                    b.tights.push(fit is .Tight)
+                    b.stack.push(false)
+                }
+                blk.tight = b.tights.len() > 0 && b.tights[b.tights.len() - 1]
+                blk.task = match task {
+                    .None => 0,
+                    .Unchecked => 1,
+                    .Checked => 2,
+                }
+                b.doc.blocks.push(blk)
+            },
+            .EndItem => (),
+            .EndList { count, .. } => for _ in 0..count { close_list(mut b) },
+            .Heading { level, text } => {
+                let spans = inline_spans(mut b, mut inl, text.slice(batch.text))
+                b.doc.blocks.push(MdBlock { kind: K_HEAD, line, end, n: level, spans })
+            },
+            .Para { text, .. } => {
+                let tight = md.is_tight_para(batch.events, i)
+                on_para(mut b, mut inl, bytes_text(text.slice(batch.text)), line, end, tight)
+            },
+            .Rule => b.doc.blocks.push(MdBlock { kind: K_RULE, line, end }),
+            .Code { info, text } => {
+                let body = restore_extras(b, bytes_text(text.slice(batch.text)))
+                let lang = code_lang(bytes_text(info.slice(batch.text)))
+                if lang == "math" || lang == "katex" {
+                    b.doc.blocks.push(MdBlock { kind: K_MATH, line, end, text: math_text(body), info: body })
+                } else {
+                    b.doc.blocks.push(MdBlock { kind: K_CODE, line, end, text: body, info: lang })
+                }
+            },
+            .Raw { text } => {
+                let raw = restore_extras(b, bytes_text(text.slice(batch.text)))
+                html_block(mut b, raw, line, end)
+            },
+            .Table { text, layout } => {
+                let tt = text.slice(batch.text)
+                let blk = MdBlock { kind: K_TABLE, line, end }
+                let ncol = layout.end - layout.start
+                blk.n = ncol
+                for c in layout.start..layout.end {
+                    let col = batch.columns[c]
+                    blk.align.push(match col.align {
+                        .Right => 1,
+                        .Center => 2,
+                        _ => 0,
+                    })
+                    blk.cells.push(cell_spans(mut b, mut inl, col.cell.slice(tt)))
+                }
+                let at = layout.body
+                let cells = Vec.new<md.Span>()
+                while at < tt.len() && ncol > 0 {
+                    let e = at
+                    while e < tt.len() && tt[e] != 10 { e += 1 }
+                    if e > at {
+                        md.split_table_row(tt[at..e], mut cells)
+                        for c in 0..ncol {
+                            if c < cells.len() { blk.cells.push(cell_spans(mut b, mut inl, cells[c].slice(tt[at..e]))) } else { blk.cells.push([]) }
+                        }
+                    }
+                    at = e + 1
+                }
+                if ncol > 0 { b.doc.blocks.push(blk) }
+            },
+        }
+    }
+}
+
+fn md_parse(src: str) -> MdDoc {
+    let b = MdBuild {}
+    let text = prepare(mut b, src)
+    set_starts(mut b, text)
+    md.parse_events(text, .Gfm) { batch, mut inl => on_batch(mut b, batch, mut inl) }
+    if b.notes.len() > 0 {
+        for i in 0..b.notes.len() {
+            if b.notes[i].num == 0 {
+                b.numbered += 1
+                b.notes[i].num = b.numbered
+            }
+        }
+        b.center = 0
+        b.doc.blocks.push(MdBlock { kind: K_NOTES, line: b.notes[0].line, end: b.notes[0].line })
+        let first = true
+        let num = 1u64
+        while num <= b.numbered {
+            let idx = b.notes.len()
+            for i in 0..b.notes.len() { if b.notes[i].num == num { idx = i; break } }
+            if idx == b.notes.len() { break }
+            let note = b.notes[idx].clone()
+            b.lists.push(b.doc.blocks.len())
+            b.tights.push(true)
+            b.stack.push(false)
+            b.doc.blocks.push(MdBlock { kind: K_ITEM, line: note.line, end: note.line, n: num, ordered: true, first, tight: true, info: "#^${num}" })
+            first = false
+            let body = ""
+            for l in note.body.split("\n") { body.push("${mark_inline(mut b, l)}\n") }
+            b.fixed = true
+            b.shift = note.line
+            let before_n = b.doc.blocks.len()
+            md.parse_events(body, .Gfm) { batch, mut inl => on_batch(mut b, batch, mut inl) }
+            for i in before_n..b.doc.blocks.len() { b.doc.blocks[i].tight = true }
+            num += 1
+        }
+        close_list(mut b)
+    }
+    b.doc
+}

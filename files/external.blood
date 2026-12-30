@@ -1,0 +1,108 @@
+namespace files
+
+pub extern service Job {
+    fn start(args: [u8]) -> i32 = "files_job_start"
+    fn running() -> i32 = "files_job_running"
+    fn stop() -> i32 = "files_job_stop"
+    fn open(path: [u8]) -> i32 = "files_job_open"
+}
+
+/// Types that can run code when the desktop opens them.
+fn risky_suffix(suffix: str) -> bool {
+    let list = " .exe .bat .cmd .com .msi .msp .ps1 .psm1 .scr .pif .cpl .vbs .vbe .js .jse .wsf .wsh .hta .lnk .url .reg .msc .jar .jnlp .application .appref-ms .msix .appx .sh .bash .zsh .csh .ksh .fish .command .tool .terminal .app .pkg .mpkg .dmg .scpt .scptd .applescript .workflow .action .webloc .inetloc .fileloc .desktop .run .bin .appimage .deb .rpm .py .pyw .pl .rb "
+    suffix.len() > 0 && list.contains(" ${suffix} ")
+}
+
+/// Whether opening `path` in its desktop app should ask first.
+pub fn external_risky(path: str) -> bool needs { std.sys.Fs } {
+    let suffix = suffix_of(path)
+    if risky_suffix(suffix) { return true }
+    let real = try { std.sys.Fs.resolve(path)? } catch { _ => path.clone() }
+    if risky_suffix(suffix_of(real)) { return true }
+    let stat = try { std.sys.Fs.stat(path)? } catch { _ => return true }
+    if stat.kind is .Dir { return false }
+    if !(stat.kind is .File) { return true }
+    if mode_executable(stat.mode) && !is_preview_suffix(suffix) { return true }
+    if stat.len < 2 { return false }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return true }
+    let head = try { std.sys.Fs.read_exact_at(fd, 0, std.num.min(stat.len, 4))? } catch { _ => [] }
+    let _ = try std.sys.Fs.close(move fd)
+    is_exec_magic(head.view_of()) || starts_with_bytes(head.view_of(), [0x23u8, 0x21u8])
+}
+
+/// The click modifier that opens files externally. Cmd reaches `files` only
+/// through a patched Next, so other Mac terminals use Option.
+pub fn external_mod(mac: bool, cmd_click: bool) -> u8 {
+    if !mac { return terminal.MOD_CTRL }
+    if cmd_click { terminal.MOD_SUPER } else { terminal.MOD_ALT }
+}
+
+pub fn external_hint(m: u8) -> str {
+    if m == terminal.MOD_SUPER { return "⌘-click/⌘↵" }
+    if m == terminal.MOD_ALT { return "⌥-click/^O" }
+    "ctrl-click/^O"
+}
+
+/// Ctrl+O everywhere, plus Cmd+Enter where Cmd-click works.
+fn is_external_key(ev: terminal.Event, m: u8) -> bool {
+    if m == 0 { return false }
+    if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) { return true }
+    m == terminal.MOD_SUPER && tui.matches_chord(tui.chord(terminal.KEY_ENTER, terminal.MOD_SUPER), ev)
+}
+
+fn queue_external(mut s: State, path: str) {
+    s.launch = path.clone()
+}
+
+pub fn open_external(mut s: State) needs { std.sys.Fs } {
+    let .Some(entry) = selected_entry(s) else { return }
+    if on_remote(s) {
+        net_external(mut s, entry)
+        return
+    }
+    if external_risky(entry.path) {
+        s.confirm_path = entry.path.clone()
+        s.confirm_name = entry.name.clone()
+        s.confirm_external = true
+        return
+    }
+    queue_external(mut s, entry.path)
+}
+
+fn accept_confirm(mut s: State) -> tui.Action {
+    if s.confirm_path.len() == 0 { return .Redraw }
+    let path = s.confirm_path.clone()
+    let external = s.confirm_external
+    clear_confirm(mut s)
+    if on_remote(s) {
+        for e in s.entries {
+            if e.path == path && e.size > BIG_FILE {
+                ask_big(mut s, path, e.size, external)
+                s.net.ask_checked = true
+                return .Redraw
+            }
+        }
+        fetch_as(mut s, path, external, true)
+        return .Redraw
+    }
+    if external {
+        queue_external(mut s, path)
+        return .Redraw
+    }
+    s.pending = .Open { path }
+    .Quit
+}
+
+fn launch_pending(mut s: State) needs { Job } {
+    if s.launch.len() == 0 { return }
+    let path = s.launch.clone()
+    s.launch = ""
+    let name = folder_name(path, "")
+    if Job.open(std.bytes.of_str(path)) == 1 {
+        s.notice = "Opened ${name} in its default app"
+        s.notice_bad = false
+    } else {
+        s.notice = "No app could open ${name}"
+        s.notice_bad = true
+    }
+}

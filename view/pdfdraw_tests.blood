@@ -1,0 +1,135 @@
+namespace view
+
+fn draw_sample_pdf() -> Vec<u8> {
+    let stream = "BT /F1 12 Tf 20 100 Td (Hello PDF) Tj ET"
+    let body = ""
+    body.push("%PDF-1.4\n")
+    let o1 = body.len()
+    body.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = body.len()
+    body.push("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let o3 = body.len()
+    body.push("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+    let o4 = body.len()
+    body.push("4 0 obj\n<< /Length ${stream.len()} >>\nstream\n${stream}\nendstream\nendobj\n")
+    let o5 = body.len()
+    body.push("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let xref = body.len()
+    body.push("xref\n0 6\n0000000000 65535 f \n")
+    body.push("${pad10(o1)} 00000 n \n")
+    body.push("${pad10(o2)} 00000 n \n")
+    body.push("${pad10(o3)} 00000 n \n")
+    body.push("${pad10(o4)} 00000 n \n")
+    body.push("${pad10(o5)} 00000 n \n")
+    body.push("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n")
+    std.bytes.of_str(body)
+}
+
+test "pdfium draws a page from a simple PDF" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PdfDraw } {
+        assert pdf_draw_ready()
+        let tmp = std.r#test.TempDir.with_prefix("view-pdf-draw")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "hello.pdf")
+        let pages = 0u64
+        let width = 0u32
+        let height = 0u32
+        let ink = false
+        try {
+            std.sys.Fs.write(path, draw_sample_pdf())?
+            pages = pdf_page_count(path)?
+            let picture = pdf_render_page(path, 0, 200, 200)?
+            width = picture.w
+            height = picture.h
+            let pixels = picture.pixels.view_of()
+            let i = 0u64
+            while i + 2 < pixels.len() {
+                if pixels[i] < 250 || pixels[i + 1] < 250 || pixels[i + 2] < 250 {
+                    ink = true
+                    break
+                }
+                i += 4
+            }
+        } catch {
+            Fail.Io { .. } => (),
+            Fail.Message { .. } => (),
+            std.sys.IoError { .. } => (),
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert pages == 1
+        assert width > 0 && height > 0
+        assert ink
+    }
+}
+
+fn feed_pdf(mut keys: terminal.InputStream, mut rx: std.bytes.Bytes, input: [u8], now: u64, mut page: u64, mut resized: bool) -> i32 {
+    let resumed = false
+    rx.push_bytes(input)
+    pdf_input(mut keys, mut rx, false, now, 5, mut page, mut resized, mut resumed)
+}
+
+test "pdf page keys turn and close" {
+    assert pdf_cmd(press('n')) == 3
+    assert pdf_cmd(press('p')) == 4
+    assert pdf_cmd(press('t')) == 2
+    assert pdf_cmd(press('q')) == 1
+    assert pdf_cmd(press(terminal.KEY_RIGHT)) == 3
+    assert pdf_cmd(press(terminal.KEY_LEFT)) == 4
+    assert pdf_cmd(press(terminal.KEY_HOME)) == 5
+    assert pdf_cmd(press(terminal.KEY_END)) == 6
+}
+
+test "pdf input ignores mouse motion and focus changes" {
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    let page = 2u64
+    let resized = false
+    let now = 1_000_000_000u64
+    assert feed_pdf(mut keys, mut rx, b"\x1b[<35;10;5M\x1b[<35;11;5M\x1b[<0;11;5M\x1b[<0;11;5m\x1b[I\x1b[O", now, mut page, mut resized) == -1
+    // A mouse report split across two reads.
+    assert feed_pdf(mut keys, mut rx, b"\x1b[<35;1", now, mut page, mut resized) == -1
+    assert feed_pdf(mut keys, mut rx, b"2;5M", now, mut page, mut resized) == -1
+    assert page == 2 && !resized
+}
+
+test "pdf input applies every key in one read" {
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    let page = 0u64
+    let resized = false
+    let now = 1_000_000_000u64
+    assert feed_pdf(mut keys, mut rx, b"\x1b[<35;10;5Mn\x1b[C\x1b[6~", now, mut page, mut resized) == -1
+    assert page == 3
+    assert feed_pdf(mut keys, mut rx, b"\x1b[D", now, mut page, mut resized) == -1
+    assert page == 2
+    assert feed_pdf(mut keys, mut rx, b"\x1b[48;40;120;800;960t", now, mut page, mut resized) == -1
+    assert resized
+    assert feed_pdf(mut keys, mut rx, b"\x1b", now, mut page, mut resized) == -1
+    assert feed_pdf(mut keys, mut rx, b"", now + 100_000_000, mut page, mut resized) == 0
+}
+
+test "pdf pages fit and center in the space below the header" {
+    let area = pdf_area(terminal.Winsize { ws_row: 41, ws_col: 100, ws_xpixel: 1600, ws_ypixel: 1312 }, true)
+    assert area.cols == 100 && area.rows == 40 && area.px_w == 1600 && area.px_h == 1280
+    let tall = pdf_fit(area, 640, 1280)
+    assert tall.by_height && tall.rows == 40 && tall.cols == 40 && tall.left == 30 && tall.top == 0
+    let wide = pdf_fit(area, 1600, 640)
+    assert !wide.by_height && wide.cols == 100 && wide.rows == 20 && wide.left == 0 && wide.top == 10
+    let (bw, bh) = pdf_render_box(4800, 2400)
+    assert bw == 2400 && bh == 1200
+}
+
+test "pdf frames place the page at an explicit position" {
+    let area = pdf_area(terminal.winsize_cells(20, 11), false)
+    let picture = image.Image { w: 10, h: 20, pixels: Vec.filled<u8>(800, 255) }
+    let native = pdf_frame(area, true, "PDF", picture)
+    assert native.contains("PDF\u{1b}[2;6H\u{1b}_G") && native.contains("C=1,r=10,")
+    let blocks = pdf_frame(area, false, "PDF", picture)
+    assert blocks.contains("\u{1b}[2;6H") && blocks.contains("\u{1b}[11;6H") && !blocks.contains("\n")
+}
+
+test "pdf header stays on one row" {
+    let long = pdf_header("a-very-long-receipt-file-name-for-testing.pdf", 0, 2, 60)
+    assert long.len() == 60 && long.ends_with("q close")
+    assert pdf_header("receipt.pdf", 1, 2, 10) == "2/2  recei"
+}

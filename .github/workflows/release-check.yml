@@ -1,0 +1,33 @@
+name: Release check
+
+on:
+  pull_request:
+    branches: [release]
+    # `edited` reruns the check when the title or the target branch changes.
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: release-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  release-type:
+    name: release-type
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Require major, minor or patch in the title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # Read the live title so a delayed run cannot pass on an old one.
+          title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .title)
+          sh .github/release.sh check "$title"

@@ -1,0 +1,52 @@
+#!/bin/zsh
+set -eu
+cd ${0:A:h}
+root=$PWD
+src=$root/.blood/source
+[[ -d $src ]] || git clone --depth 1 --branch v0.0.25 https://github.com/anomalyco/blood.git "$src"
+[[ $(git -C "$src" rev-parse HEAD) == 427981f4d5a53da52eaa1f70b75170bd23c2de46 ]] || exit 1
+mkdir -p .blood/bin
+"$root/fetch-pdfium"
+cd "$src"
+compiler=$HOME/.blood/toolchains/v0.0.25/blood
+failed=0
+for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bdu bsort bwc bsed bcsv bhash bmd btoml bsqlite bproto bbench bdev bpm bterm; do
+  [[ -x $root/.blood/bin/$app && ( $app != bterm || ( $root/.blood/bin/next -nt $root/build-tools && $root/.blood/bin/next -nt $root/click.blood.inc && $root/.blood/bin/next -nt $root/patch/zoom.blood && $root/.blood/bin/next -nt $root/patch/tab.blood && $root/.blood/bin/next -nt $root/patch/copy.blood && $root/.blood/bin/next -nt $root/patch/editor.blood && $root/.blood/bin/next -nt $root/patch/pinch.blood && $root/.blood/bin/next -nt $root/patch/drag.blood && $root/.blood/bin/next -nt $root/patch/files_drag.blood.inc && $root/.blood/bin/next -nt $root/patch/brand.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood.inc ) ) ]] && continue
+  entry=${app/-/_}
+  [[ $app == bsqlite ]] && entry=bsqlitecli
+  if [[ $app == bterm ]]; then
+    session=pkg/ui/terminal/session.blood
+    git show HEAD:$session | /usr/bin/awk -v extra="$root/click.blood.inc" '
+      /let wants_open: bool =/ { while ((getline line < extra) > 0) print line }
+      { print }
+    ' > "$session"
+    # Internal spans can be hovered but never passed to the OS link opener.
+    sed -i.bak '
+      /priv fn se_detect_link_at_cell/s/col: u64)/col: u64, hovering: bool)/
+      /if !is_safe_uri_scheme(link_span.uri)/s/!is_safe_uri_scheme(link_span.uri)/!is_safe_uri_scheme(link_span.uri) \&\& !(hovering \&\& link_span.uri.starts_with("item:"))/
+      /if se_detect_link_at_cell/s/state, row, col)/state, row, col, false)/
+      /let next_hover: Option<HoverLink>/s/se_detect_link_at_cell(state, row, col)/se_detect_link_at_cell(state, row, col, true)/
+    ' "$session"
+    # X10 tracks clicks only. Keep wheel events local for prompt scrollback.
+    sed -i.bak "/let mag: u64 = if clamped/,/let steps: u64/s/if se_mouse_forwarded(modes, mods) {/if !(modes.mouse_tracking is vt.MouseTracking.X10) \&\& se_mouse_forwarded(modes, mods) {/" pkg/ui/terminal/session.blood
+    rm -f "$session.bak"
+    (cd "$root/patch" && blood build patch.zoom.main -o "$root/.blood/bin/patch-zoom" && blood build patch.tab.main -o "$root/.blood/bin/patch-tab" && blood build patch.copy.main -o "$root/.blood/bin/patch-copy" && blood build patch.pinch.main -o "$root/.blood/bin/patch-pinch" && blood build patch.drag.main -o "$root/.blood/bin/patch-drag" && blood build patch.editor.main -o "$root/.blood/bin/patch-editor" && blood build patch.dividers.main -o "$root/.blood/bin/patch-dividers" && blood build patch.brand.main -o "$root/.blood/bin/patch-brand")
+    "$root/.blood/bin/patch-zoom" "$src/pkg/ui/mac/shell_mac.m"
+    "$root/.blood/bin/patch-pinch" "$src"
+    "$root/.blood/bin/patch-tab" "$src/apps/bterm"
+    "$root/.blood/bin/patch-copy" "$src/pkg/ui/terminal/session.blood"
+    "$root/.blood/bin/patch-drag" "$src/apps/bterm" "$root/patch/files_drag.blood.inc"
+    "$root/.blood/bin/patch-editor" "$src"
+    "$root/.blood/bin/patch-dividers" "$src" "$root/patch/dividers.blood.inc"
+    # Runs last, after the other patches have matched upstream text.
+    "$root/.blood/bin/patch-brand" "$src/apps/bterm"
+    # Release builds report their own version.
+    if [[ -n ${NEXT_VERSION:-} ]]; then
+      sed -i.bak -E "s/^(priv const VERSION(_TRIPLE)?: str = \"(next )?)[0-9.]+\"/\1$NEXT_VERSION\"/" "$src/apps/bterm/args.blood"
+      rm -f "$src/apps/bterm/args.blood.bak"
+    fi
+    app=next
+  fi
+  "$compiler" build "$entry.main" -o "$root/.blood/bin/$app" || { print -u2 "Failed to build $app"; failed=1; }
+done
+exit $failed

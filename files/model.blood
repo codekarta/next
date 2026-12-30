@@ -1,0 +1,478 @@
+namespace files
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Kind {
+    Folder,
+    File,
+    Link,
+    Other,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Filter {
+    All,
+    Folders,
+    Files,
+    Images,
+    Docs,
+    Pdf,
+    Sheet,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub name: str,
+    pub path: str,
+    pub kind: Kind,
+    pub is_dir: bool,
+    pub hidden: bool,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub exec: bool = false,
+}
+
+pub fn kind_label(kind: Kind) -> str {
+    match kind {
+        .Folder => "Folder",
+        .File => "File",
+        .Link => "Alias",
+        .Other => "Other",
+    }
+}
+
+pub fn is_hidden_name(name: str) -> bool {
+    name.starts_with(".")
+}
+
+pub fn format_size(size: u64, is_dir: bool) -> str {
+    if is_dir { return "--" }
+    if size < 1024 { return "${size} B" }
+    if size < 1024 * 1024 {
+        let whole = size / 1024
+        let frac = (size % 1024) * 10 / 1024
+        return "${whole}.${frac} KB"
+    }
+    if size < 1024 * 1024 * 1024 {
+        let whole = size / (1024 * 1024)
+        let frac = (size % (1024 * 1024)) * 10 / (1024 * 1024)
+        return "${whole}.${frac} MB"
+    }
+    let whole = size / (1024 * 1024 * 1024)
+    let frac = (size % (1024 * 1024 * 1024)) * 10 / (1024 * 1024 * 1024)
+    "${whole}.${frac} GB"
+}
+
+pub fn format_modified(ns: i64) -> str needs { std.sys.Clock } {
+    if ns == 0 { return "--" }
+    let stamp = std.time.Timestamp { ns }
+    let local = try { std.time.local(stamp)? } catch { std.sys.IoError { .. } => std.time.utc(stamp) }
+    std.time.format_civil(local, "%d %b %H:%M")
+}
+
+pub fn display_path(path: str, home: str) -> str {
+    if home.len() == 0 { return path.clone() }
+    if path == home { return "~" }
+    if path.starts_with("${home}/") {
+        return "~${path[home.len()..path.len()]}"
+    }
+    path.clone()
+}
+
+pub fn folder_name(path: str, home: str) -> str {
+    if path == "/" { return "/" }
+    if home.len() > 0 && (path == home || path == "${home}/") { return "~" }
+    let clean = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if clean == "/" || clean.len() == 0 { return "/" }
+    try { std.path.file_name(clean)? } catch { std.NotFound { .. } => clean }
+}
+
+pub fn absolute_path(path: str, cwd: str) -> str {
+    let joined = if std.path.is_abs(path) { path.clone() } else { std.path.join(cwd, path) }
+    std.path.normalize(joined)
+}
+
+pub fn parent_path(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound { .. } => path.clone() }
+}
+
+fn kind_of(kind: std.sys.FileKind, is_dir: bool) -> Kind {
+    match kind {
+        .Dir => .Folder,
+        .File => if is_dir { .Folder } else { .File },
+        .Symlink => .Link,
+        .Other => .Other,
+    }
+}
+
+pub fn load_dir(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list(dir)?
+    let out = Vec.with_capacity<Entry>(listing.len())
+    for item in listing {
+        let path = std.path.join(dir, item.name)
+        let hidden = is_hidden_name(item.name) || item.hidden
+        let stat = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { .. } => std.sys.Stat {
+                kind: item.kind,
+                len: 0,
+                modified: std.time.Timestamp { ns: 0 },
+                inode: 0,
+            },
+        }
+        let followed = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => stat }
+        let is_dir = followed.kind is .Dir
+        out.push(Entry {
+            name: item.name.clone(),
+            path,
+            kind: kind_of(item.kind, is_dir),
+            is_dir,
+            hidden,
+            size: if is_dir { 0 } else { stat.len },
+            modified_ns: stat.modified.ns,
+            exec: (stat.kind is .File) && mode_executable(stat.mode),
+        })
+    }
+    out
+}
+
+fn char_end(text: str, i: u64) -> u64 {
+    if i >= text.len() { return text.len() }
+    if !text.is_char_boundary(i) {
+        let n = i + 1
+        while n < text.len() && !text.is_char_boundary(n) { n += 1 }
+        return n
+    }
+    let decoded = std.text.decode_char(text, i)
+    i + decoded.len
+}
+
+fn ascii_lower(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_utf8_lossy([b + 32u8]))
+            i += 1
+            continue
+        }
+        let end = char_end(text, i)
+        if end <= i {
+            i += 1
+            continue
+        }
+        out.push(text[i..end])
+        i = end
+    }
+    out
+}
+
+fn suffix_of(path: str) -> str {
+    let ext = ascii_lower(try { std.path.extension(path)? } catch { std.NotFound { .. } => "" })
+    if ext.len() == 0 { return "" }
+    if ext.starts_with(".") { ext } else { ".${ext}" }
+}
+
+fn is_image_suffix(suffix: str) -> bool {
+    suffix == ".png" || suffix == ".jpg" || suffix == ".jpeg" || suffix == ".gif"
+        || suffix == ".webp" || suffix == ".bmp" || suffix == ".tif" || suffix == ".tiff"
+        || suffix == ".ico" || suffix == ".ppm" || suffix == ".qoi"
+}
+
+fn is_doc_suffix(suffix: str) -> bool {
+    suffix == ".doc" || suffix == ".docx" || suffix == ".docm" || suffix == ".rtf"
+        || suffix == ".ppt" || suffix == ".pptx" || suffix == ".pptm" || suffix == ".ppsx" || suffix == ".odt" || suffix == ".pages"
+        || suffix == ".md" || suffix == ".markdown" || suffix == ".txt"
+}
+
+fn is_sheet_suffix(suffix: str) -> bool {
+    suffix == ".xlsx" || suffix == ".xlsm" || suffix == ".xls" || suffix == ".ods"
+        || suffix == ".csv" || suffix == ".tsv"
+}
+
+fn is_json_suffix(suffix: str) -> bool {
+    suffix == ".json" || suffix == ".jsonl" || suffix == ".ndjson"
+}
+
+fn is_sqlite_suffix(suffix: str) -> bool {
+    suffix == ".db" || suffix == ".sqlite" || suffix == ".sqlite3"
+}
+
+fn is_zip_suffix(suffix: str) -> bool {
+    suffix == ".zip" || suffix == ".jar" || suffix == ".whl"
+}
+
+fn is_tar_suffix(suffix: str) -> bool {
+    suffix == ".tar" || suffix == ".tgz" || suffix == ".tbz" || suffix == ".tbz2" || suffix == ".txz"
+}
+
+fn is_exec_suffix(suffix: str) -> bool {
+    suffix == ".exe" || suffix == ".bat" || suffix == ".cmd" || suffix == ".com"
+        || suffix == ".msi" || suffix == ".ps1" || suffix == ".scr"
+}
+
+fn is_preview_suffix(suffix: str) -> bool {
+    is_image_suffix(suffix) || is_doc_suffix(suffix) || suffix == ".pdf" || is_sheet_suffix(suffix)
+        || is_json_suffix(suffix) || is_sqlite_suffix(suffix) || is_zip_suffix(suffix) || is_tar_suffix(suffix)
+}
+
+fn looks_like_text(data: [u8]) -> bool {
+    let n = if data.len() < 65_536 { data.len() } else { 65_536 }
+    for i in 0..n {
+        if data[i] == 0u8 { return false }
+    }
+    try { let _ = std.bytes.to_str(data[0..n])?; true } catch { std.Malformed { .. } => false }
+}
+
+fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+fn is_image_magic(data: [u8]) -> bool {
+    if starts_with_bytes(data, [0x89u8, 0x50u8, 0x4eu8, 0x47u8]) { return true }
+    if starts_with_bytes(data, [0xffu8, 0xd8u8, 0xffu8]) { return true }
+    if starts_with_bytes(data, [0x47u8, 0x49u8, 0x46u8, 0x38u8]) { return true }
+    if starts_with_bytes(data, [0x42u8, 0x4du8]) { return true }
+    if data.len() >= 12 && starts_with_bytes(data, [0x52u8, 0x49u8, 0x46u8, 0x46u8])
+        && data[8] == 0x57u8 && data[9] == 0x45u8 && data[10] == 0x42u8 && data[11] == 0x50u8 {
+        return true
+    }
+    false
+}
+
+fn is_exec_magic(data: [u8]) -> bool {
+    if starts_with_bytes(data, [0x7fu8, 0x45u8, 0x4cu8, 0x46u8]) { return true }
+    if starts_with_bytes(data, [0x4du8, 0x5au8]) { return true }
+    if starts_with_bytes(data, [0xfeu8, 0xedu8, 0xfau8, 0xceu8]) { return true }
+    if starts_with_bytes(data, [0xfeu8, 0xedu8, 0xfau8, 0xcfu8]) { return true }
+    if starts_with_bytes(data, [0xceu8, 0xfau8, 0xedu8, 0xfeu8]) { return true }
+    if starts_with_bytes(data, [0xcfu8, 0xfau8, 0xedu8, 0xfeu8]) { return true }
+    if starts_with_bytes(data, [0xcau8, 0xfeu8, 0xbau8, 0xbeu8]) { return true }
+    false
+}
+
+fn mode_executable(mode: u16) -> bool {
+    (mode & 0o111) != 0
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OpenAsk {
+    Open,
+    Confirm,
+    Refuse,
+}
+
+pub fn open_ask(path: str) -> OpenAsk needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .Refuse }
+    if stat.kind is .Dir { return .Open }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Refuse }
+    judge_open(path, stat.mode, data.view_of())
+}
+
+pub fn judge_open(path: str, mode: u16, bytes: [u8]) -> OpenAsk {
+    let suffix = suffix_of(path)
+    let exec = mode_executable(mode) || is_exec_suffix(suffix) || is_exec_magic(bytes)
+    if is_preview_suffix(suffix) || is_image_magic(bytes) || looks_like_text(bytes) {
+        return if exec { .Confirm } else { .Open }
+    }
+    if exec { return .Confirm }
+    .Refuse
+}
+
+fn matches_filter(entry: Entry, filter: Filter) -> bool {
+    if filter is .All { return true }
+    if filter is .Folders { return entry.is_dir }
+    if entry.is_dir { return false }
+    if filter is .Files { return true }
+    let suffix = suffix_of(entry.path)
+    match filter {
+        .Images => is_image_suffix(suffix),
+        .Docs => is_doc_suffix(suffix),
+        .Pdf => suffix == ".pdf",
+        .Sheet => is_sheet_suffix(suffix),
+        .All | .Folders | .Files => false,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum QueryKind {
+    Fuzzy,
+    Glob,
+    Regex,
+}
+
+const SEARCH_WALK_CAP: u64 = 100000
+const SEARCH_MATCH_CAP: u64 = 300
+
+fn has_upper_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 { return true }
+    }
+    false
+}
+
+pub fn query_kind(query: str) -> QueryKind {
+    if query.contains(".*") || query.contains(".+") || query.contains(".?")
+        || query.contains("|") || query.contains("(") || query.contains(")")
+        || query.contains("^") || query.contains("$") || query.contains("\\")
+        || query.contains("+") || query.contains("{") || query.contains("}") {
+        return .Regex
+    }
+    if query.contains("*") || query.contains("?") || query.contains("[") { return .Glob }
+    .Fuzzy
+}
+
+fn leaf_name(entry: Entry) -> str {
+    try { std.path.file_name(entry.path)? } catch { std.NotFound { .. } => entry.name.clone() }
+}
+
+fn match_target(entry: Entry, query: str) -> str {
+    if query.contains("/") { entry.name.clone() } else { leaf_name(entry) }
+}
+
+fn regex_pattern(query: str) -> str {
+    if has_upper_ascii(query) { query.clone() } else { "(?i)${query}" }
+}
+
+fn matches_regex(entry: Entry, query: str, mut matcher: fuzzy.Matcher) -> bool {
+    match try { regex.Matcher.compile(regex_pattern(query), regex.CompileOptions { budget: .Runtime })? } catch {
+        regex.Refused { .. } => return matcher.score_only(query, entry.name) is .Some(_),
+    } {
+        compiled => compiled.matches(match_target(entry, query)),
+    }
+}
+
+fn matches_glob(entry: Entry, query: str) -> bool {
+    let glob = if has_upper_ascii(query) { walk.Glob.parse(query) } else { walk.Glob.parse_case_insensitive(query) }
+    let kind = if entry.is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
+    glob.matches(entry.name, kind)
+}
+
+fn matches_query(entry: Entry, query: str, mut matcher: fuzzy.Matcher) -> bool {
+    if query.len() == 0 { return true }
+    match query_kind(query) {
+        .Fuzzy => matcher.score_only(query, entry.name) is .Some(_),
+        .Glob => matches_glob(entry, query),
+        .Regex => matches_regex(entry, query, mut matcher),
+    }
+}
+
+fn cmp_text(a: str, b: str) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn flip(ord: std.Ordering, desc: bool) -> std.Ordering {
+    if !desc { return ord }
+    match ord {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+fn compare_entries(a: Entry, b: Entry, col: u64, desc: bool) -> std.Ordering {
+    if a.is_dir != b.is_dir {
+        return if a.is_dir { .Less } else { .Greater }
+    }
+    let ord = match col {
+        1 => cmp_text(kind_label(a.kind), kind_label(b.kind)),
+        2 => cmp_u64(a.size, b.size),
+        3 => cmp_i64(a.modified_ns, b.modified_ns),
+        _ => cmp_text(a.name, b.name),
+    }
+    if ord is .Equal { cmp_text(a.name, b.name) } else { flip(ord, desc) }
+}
+
+pub fn visible_indices(entries: Vec<Entry>, query: str, filter: Filter, show_hidden: bool, col: u64, desc: bool) -> Vec<u64> {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let idx = Vec.new<u64>()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !show_hidden && entry.hidden { continue }
+        if !matches_filter(entry, filter) { continue }
+        if !matches_query(entry, query, mut matcher) { continue }
+        idx.push(i)
+    }
+    idx.sort_by { a, b => compare_entries(entries[a], entries[b], col, desc) }
+    idx
+}
+
+fn entry_from_stat(move name: str, move path: str, kind: std.sys.FileKind, hidden: bool) -> Entry needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => std.sys.Stat {
+            kind,
+            len: 0,
+            modified: std.time.Timestamp { ns: 0 },
+            inode: 0,
+        },
+    }
+    let followed = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => stat }
+    let is_dir = followed.kind is .Dir
+    Entry {
+        name,
+        path,
+        kind: kind_of(kind, is_dir),
+        is_dir,
+        hidden,
+        size: if is_dir { 0 } else { stat.len },
+        modified_ns: stat.modified.ns,
+        exec: (stat.kind is .File) && mode_executable(stat.mode),
+    }
+}
+
+fn path_hidden(rel: str) -> bool {
+    for part in rel.split("/") {
+        if is_hidden_name(part) { return true }
+    }
+    false
+}
+
+pub fn load_tree(dir: str, show_hidden: bool) -> Vec<Entry> needs { std.sys.Fs } {
+    let opts = walk.Options.from_strs([dir.clone()])
+    opts.hidden = show_hidden
+    let w = walk.Walk.new(move opts)
+    let out = Vec.new<Entry>()
+    loop {
+        let .Some(item) = walk.Walk.next(mut w) else { break }
+        let rel = item.rel.to_str_lossy()
+        if rel.len() == 0 { continue }
+        let hidden = path_hidden(rel)
+        if !show_hidden && hidden { continue }
+        let is_dir = item.kind is .Dir
+        out.push(Entry {
+            name: rel,
+            path: item.path.to_str_lossy(),
+            kind: kind_of(item.kind, is_dir),
+            is_dir,
+            hidden,
+            size: 0,
+            modified_ns: 0,
+        })
+        if out.len() >= SEARCH_WALK_CAP { break }
+    }
+    out
+}
+
+pub fn search_hits(tree: Vec<Entry>, query: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let out = Vec.new<Entry>()
+    if query.len() == 0 { return out }
+    for entry in tree {
+        if !matches_query(entry, query, mut matcher) { continue }
+        out.push(entry_from_stat(entry.name.clone(), entry.path.clone(), .File, entry.hidden))
+        if out.len() >= SEARCH_MATCH_CAP { break }
+    }
+    out
+}

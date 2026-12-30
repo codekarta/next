@@ -1,0 +1,122 @@
+#!/bin/zsh
+set -eu
+root=${0:A:h}
+window=0
+for arg in "$@"; do
+  case $arg in
+    --window) window=1 ;;
+    --norc) export TERMINAL_NORC=1 ;;
+    *)
+      print -u2 "Usage: start [--window] [--norc]"
+      exit 2
+      ;;
+  esac
+done
+# Remember a custom ZDOTDIR so the user's startup files are still found.
+if [[ -n ${ZDOTDIR:-} && ${ZDOTDIR:A} != "$root" ]]; then
+  export TERMINAL_ZDOTDIR=${ZDOTDIR:A}
+fi
+config=$root/next.toml
+zsh_bin=${commands[zsh]:-/bin/zsh}
+# Installed releases are read-only and ship every binary prebuilt.
+installed=0
+[[ ! -f $root/VERSION ]] || installed=1
+if (( installed )); then
+  TERMINAL_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/next-terminal
+  config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/next-terminal
+  mkdir -p "$TERMINAL_CACHE" "$config_dir"
+  export TERMINAL_CACHE
+  config=$config_dir/next.toml
+  [[ -f $config ]] || cp "$root/next.toml" "$config"
+  chmod u+w "$config"
+  # The first launch of the Mac app makes the `next` command available.
+  if [[ ${TERMINAL_APP_LAUNCH:-} == 1 ]]; then
+    unset TERMINAL_APP_LAUNCH
+    if [[ ! -e $config_dir/.linked && $root != /Volumes/* && $root != */AppTranslocation/* ]]; then
+      /bin/sh "$root/link-next" >/dev/null 2>&1 || true
+      touch "$config_dir/.linked"
+    fi
+  fi
+else
+  path=("$HOME/.blood/bin" $path)
+  if [[ ! -x $root/.blood/names || $root/main.blood -nt $root/.blood/names ]]; then
+    (cd "$root" && blood build -o .blood/names)
+  fi
+  files_bin=$root/.blood/bin/files
+  files_stale=0
+  for src in $root/files/*.blood(N) $root/files/*.c(N); do
+    if [[ $src -nt $files_bin ]]; then
+      files_stale=1
+      break
+    fi
+  done
+  if [[ ! -x $files_bin ]] || (( files_stale )); then
+    (cd "$root/files" && blood build -o "$files_bin")
+  fi
+  "$root/fetch-pdfium"
+  # Optional: without the converter, Office documents open as text.
+  "$root/fetch-office2pdf" || print -u2 "Could not fetch office2pdf. Office documents will open as text."
+  view_bin=$root/.blood/bin/view
+  view_stale=0
+  for src in $root/view/*.blood(N) $root/view/*.c(N); do
+    if [[ $src -nt $view_bin ]]; then
+      view_stale=1
+      break
+    fi
+  done
+  cats_bin=$root/.blood/bin/cats
+  icon_bin=$root/.blood/bin/git-icon
+  if [[ ! -x $view_bin || ! -x $cats_bin || $view_stale == 1 || $root/view/main.blood -nt $view_bin || $root/view/ui.blood -nt $view_bin || $root/view/editor.blood -nt $view_bin || $root/view/extract.blood -nt $view_bin || $root/view/pdftext.blood -nt $view_bin || $root/view/pdfdraw.blood -nt $view_bin || $root/view/pdf_draw.c -nt $view_bin || $root/view/picture.blood -nt $view_bin || $root/view/kind.blood -nt $view_bin || $root/view/cats.blood -nt $cats_bin || $root/view/package.blood -nt $view_bin || $root/view/vendor/pdfium/lib/libpdfium.dylib -nt $view_bin || $root/view/vendor/pdfium/lib/libpdfium.so -nt $view_bin || $root/view/vendor/pdfium/lib/pdfium.dll -nt $view_bin ]]; then
+    (cd "$root/view" && blood build view.main -o "$view_bin" && blood build view.cats.main -o "$cats_bin")
+  fi
+  if [[ ! -x $icon_bin || $root/view/icon.blood -nt $icon_bin || $root/view/picture.blood -nt $icon_bin || $root/icons/git.png -nt $icon_bin || $root/view/package.blood -nt $icon_bin ]]; then
+    (cd "$root/view" && blood build view.icon.main -o "$icon_bin")
+  fi
+  for src in "$root/.zshrc" "$root/navigation.zsh" "$root/suggest.zsh" "$root/startup.zsh" "$root/background.zsh"; do
+    if [[ ! -e $src.zwc || $src -nt $src.zwc ]]; then
+      zcompile "$src"
+    fi
+  done
+fi
+font_src=$root/fonts/JetBrainsMonoNerdFontMono-Regular.ttf
+if [[ -f $font_src ]]; then
+  case $(uname -s) in
+    Darwin) font_dir=$HOME/Library/Fonts ;;
+    *) font_dir=$HOME/.local/share/fonts ;;
+  esac
+  font_dst=$font_dir/JetBrainsMonoNerdFontMono-Regular.ttf
+  if [[ ! -f $font_dst || $font_src -nt $font_dst ]]; then
+    mkdir -p "$font_dir"
+    cp "$font_src" "$font_dst"
+    [[ $(uname -s) == Darwin ]] || fc-cache -f "$font_dir" >/dev/null 2>&1 || true
+  fi
+fi
+if (( window )); then
+  export TERMINAL_NATIVE=1
+  if [[ ! -x $root/.blood/bin/next ]]; then
+    print -u2 "Run $root/build-tools to build the Next window."
+    exit 1
+  fi
+  # Only a Next binary built with the drag patch can carry drags between splits.
+  unset TERMINAL_DRAG TERMINAL_SSH
+  if (( installed )) || [[ $root/.blood/bin/next -nt $root/patch/files_drag.blood.inc ]]; then
+    export TERMINAL_DRAG=1
+    # The same patch lets `ssh` sessions switch to files mode.
+    export TERMINAL_SSH=1 TERMINAL_ROOT=$root
+  else
+    print -u2 "Run $root/build-tools to enable drag and drop between splits."
+  fi
+  # Only a Next binary built with the editor patch forwards Cmd shortcuts to the editor.
+  unset TERMINAL_EDITOR
+  if (( installed )) || [[ $root/.blood/bin/next -nt $root/patch/editor.blood ]]; then
+    export TERMINAL_EDITOR=1
+  else
+    print -u2 "Run $root/build-tools to enable editor shortcuts in the native window."
+  fi
+  export ZDOTDIR=$root
+  # New tabs and splits open $SHELL, which must be Zsh to load Next's setup.
+  export SHELL=$zsh_bin
+  exec "$root/.blood/bin/next" --config "$config" --dir "$PWD" --cmd "exec ${(q)zsh_bin} -i"
+fi
+unset TERMINAL_SSH
+ZDOTDIR=$root exec "$zsh_bin" -i

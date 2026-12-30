@@ -1,0 +1,948 @@
+namespace view
+
+// The Markdown viewer: beside the editor in a split, or alone in the full window.
+
+const V_SPLIT: u64 = 0
+const V_FULL: u64 = 1
+const V_EDIT: u64 = 2
+
+const B_FULL: u64 = 1
+const B_SPLIT: u64 = 2
+const B_HIDE: u64 = 3
+const B_FIND: u64 = 4
+const B_TOC: u64 = 5
+const B_CLOSE: u64 = 6
+const B_SYNC: u64 = 7
+
+const SPLIT_MIN: u64 = 50
+const MD_LIMIT: u64 = 4_000_000
+
+struct MdHit {
+    row: u64 = 0,
+    a: u64 = 0,
+    b: u64 = 0,
+}
+
+struct MdView {
+    on: bool = false,
+    mode: u64 = V_SPLIT,
+    /// True when keys go to the viewer.
+    focus: bool = false,
+    doc: MdDoc = MdDoc {},
+    page: MdPage = MdPage {},
+    media: MdMedia = MdMedia {},
+    pal: Pal = Pal {},
+    nerd: bool = false,
+    parsed: bool = false,
+    rev: u64 = 0,
+    made: u64 = 0,
+    top: u64 = 0,
+    /// Screen geometry.
+    x: u64 = 0,
+    w: u64 = 0,
+    h: u64 = 0,
+    left: u64 = 0,
+    cols: u64 = 0,
+    rows: u64 = 1,
+    split: u64 = 50,
+    drag_split: bool = false,
+    drag_bar: bool = false,
+    sync: bool = true,
+    seen_scroll: u64 = 0,
+    seen_row: u64 = 0,
+    resync: bool = true,
+    moved: bool = false,
+    /// Selected link plus one.
+    link: u64 = 0,
+    back: Vec<u64> = [],
+    finding: bool = false,
+    query: str = "",
+    qat: u64 = 0,
+    hits: Vec<MdHit> = [],
+    hit: u64 = 0,
+    origin: u64 = 0,
+    toc: bool = false,
+    toc_at: u64 = 0,
+    note: str = "",
+    /// A file to open after this one closes, and whether to open it in the full viewer.
+    next: str = "",
+    next_full: bool = false,
+    anchor: str = "",
+    can_browse: bool = true,
+    big: bool = false,
+}
+
+fn md_attach(mut s: State) {
+    if !is_markdown_suffix(suffix_of(s.path)) { return }
+    s.md.on = true
+    s.md.media.dir = std.path.parent(s.path) ?? ""
+    s.editor.ui.md = true
+    s.title = "Markdown  ${file_name(s.path)}"
+}
+
+fn md_max(m: MdView) -> u64 { sat(m.page.rows.len(), m.rows) }
+
+fn md_go(mut m: MdView, row: u64) {
+    m.top = umin(row, md_max(m))
+    m.moved = true
+}
+
+fn md_scroll(mut m: MdView, down: bool, n: u64) {
+    md_go(mut m, if down { m.top + n } else { sat(m.top, n) })
+}
+
+fn md_src(m: MdView) -> u64 {
+    if m.top < m.page.rows.len() { m.page.rows[m.top].src } else { 0 }
+}
+
+fn md_visible(m: MdView) -> bool { m.on && m.mode != V_EDIT && m.w > 0 }
+
+// ---------- search ----------
+
+fn md_search(mut m: MdView) {
+    m.hits = []
+    m.hit = 0
+    if m.query.len() == 0 { return }
+    let q = std.text.ascii_lower_str(m.query)
+    for i in 0..m.page.rows.len() {
+        let t = std.text.ascii_lower_str(row_text(m.page.rows[i]))
+        let at = 0u64
+        while at < t.len() {
+            let k = find_at(t, q, at)
+            if k >= t.len() { break }
+            m.hits.push(MdHit { row: i, a: k, b: k + q.len() })
+            if m.page.rows[i].pic > 0 { break }
+            at = k + q.len()
+        }
+        if m.hits.len() > 5000 { break }
+    }
+}
+
+fn md_show(mut m: MdView, row: u64) {
+    if row < m.top || row >= m.top + m.rows { md_go(mut m, sat(row, m.rows / 3)) }
+}
+
+fn md_seek(mut m: MdView, from: u64) {
+    for i in 0..m.hits.len() {
+        if m.hits[i].row >= from { m.hit = i; break }
+    }
+    if m.hits.len() > 0 { md_show(mut m, m.hits[m.hit].row) }
+}
+
+fn md_step(mut m: MdView, down: bool) {
+    if m.hits.len() == 0 { m.note = if m.query.len() == 0 { "Press / to search" } else { "No matches for ${m.query}" }; return }
+    m.hit = step_index(m.hit, m.hits.len(), down)
+    md_show(mut m, m.hits[m.hit].row)
+}
+
+fn md_find(mut m: MdView) {
+    m.toc = false
+    m.finding = true
+    m.focus = true
+    m.query = ""
+    m.qat = 0
+    m.hits = []
+    m.origin = m.top
+}
+
+/// Restyles byte ranges of a line.
+fn mark_line(l: Line, hits: Vec<MdHit>, now: u64, link: u64, p: Pal) -> Line {
+    if hits.len() == 0 && link == 0 { return l.clone() }
+    let out = Line { w: l.w }
+    let at = 0u64
+    for s in l.segs {
+        let base = s.style
+        if link > 0 && s.act == L_LINK + link - 1 { base = stb(p.on, p.blue); base.underline = true }
+        let end = at + s.text.len()
+        let c = at
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.b <= c || h.a >= end { continue }
+            let a = umax(h.a, c)
+            let b = umin(h.b, end)
+            if a > c { out.segs.push(Seg { text: sub(s.text, c - at, a - at), style: base, act: s.act }) }
+            let hs = base
+            if i == now { hs = stb(p.on, p.hit_now) } else {
+                hs.background = p.hit
+                if !p.rich { hs.reverse = true }
+            }
+            out.segs.push(Seg { text: sub(s.text, a - at, b - at), style: hs, act: s.act })
+            c = b
+        }
+        if c < end { out.segs.push(Seg { text: sub(s.text, c - at, s.text.len()), style: base, act: s.act }) }
+        at = end
+    }
+    out
+}
+
+// ---------- modes ----------
+
+fn md_settle(mut ed: Editor) {
+    if ed.panel is .Find { close_find(mut ed) }
+    ed.panel = .None
+    close_cmd(mut ed, true)
+    leave_insert(mut ed)
+    exit_visual(mut ed)
+    ed.pend = Pending {}
+    commit(mut ed)
+    clamp_cursor(mut ed)
+}
+
+/// Moves the editor cursor to what the viewer shows.
+fn md_to_editor(mut s: State) {
+    if !s.md.moved || s.md.page.rows.len() == 0 { return }
+    let r = umin(md_src(s.md), last_row(s.editor))
+    if s.md.top == 0 { r = 0 }
+    goto(mut s.editor, pos(r, 0))
+    s.editor.scroll = r
+    keep_visible(mut s.editor)
+    s.md.seen_scroll = s.editor.scroll
+    s.md.seen_row = s.editor.row
+    s.md.moved = false
+}
+
+fn md_set_mode(mut s: State, mode: u64) {
+    let was = s.md.mode
+    if mode == V_FULL {
+        md_settle(mut s.editor)
+        if was == V_EDIT || (was == V_SPLIT && !s.md.moved) { s.md.resync = true }
+        s.md.focus = true
+    } else {
+        md_to_editor(mut s)
+        s.md.focus = false
+        s.md.finding = false
+        s.md.toc = false
+        if was == V_EDIT { s.md.resync = true }
+    }
+    s.md.mode = mode
+    s.editor.ui.md_hidden = mode == V_EDIT
+    s.md.note = ""
+}
+
+fn md_focus(mut s: State, on: bool) {
+    if on {
+        md_settle(mut s.editor)
+        s.md.focus = true
+    } else {
+        if s.md.mode == V_FULL { md_set_mode(mut s, V_SPLIT); return }
+        if s.md.sync { md_to_editor(mut s) }
+        s.md.focus = false
+        s.md.finding = false
+        s.md.toc = false
+    }
+}
+
+// ---------- links ----------
+
+fn md_anchor(m: MdView, frag: str) -> u64 {
+    let key = "#${frag}"
+    if m.page.notes.lookup(key) is .Some(r) { return r + 1 }
+    let want = std.text.lower(pct_decode(frag))
+    if want.len() == 0 || want == "top" { return 1 }
+    for h in m.page.heads { if h.slug == want { return h.row + 1 } }
+    let loose = slug_of(want)
+    for h in m.page.heads { if h.slug == loose { return h.row + 1 } }
+    0
+}
+
+fn md_follow(mut s: State, n: u64) -> tui.Action needs { std.sys.Fs, MdFont } {
+    if n == 0 || n > s.md.page.links.len() { return .None }
+    let dest = s.md.page.links[n - 1].trim()
+    s.md.link = 0
+    if dest.starts_with("#") {
+        let r = md_anchor(s.md, tail(dest, 1))
+        if r == 0 { s.md.note = "No heading matches ${dest}"; return .Redraw }
+        s.md.back.push(s.md.top)
+        md_go(mut s.md, if dest.starts_with("#^") { sat(r - 1, 2) } else { r - 1 })
+        return .Redraw
+    }
+    if is_web(dest) {
+        let url = if dest.starts_with("//") { "https:${dest}" } else { dest.clone() }
+        if !s.md.can_browse { s.md.note = "Links cannot open in a remote session: ${url}"; return .Redraw }
+        if MdFont.open(std.bytes.of_str(url)) == 1 { s.md.note = "Opened ${url}" } else { s.md.note = "Could not open ${url}" }
+        return .Redraw
+    }
+    let path = local_target(s.md.media.dir, dest)
+    if path.len() == 0 || !file_there(path) { s.md.note = "Cannot find ${dest}"; return .Redraw }
+    if s.editor.dirty { s.md.note = "Save your changes before opening ${file_name(path)}"; return .Redraw }
+    let cut = find_at(dest, "#", 0)
+    s.md.next = if cut < dest.len() { "${path}\n${tail(dest, cut + 1)}" } else { path }
+    s.md.next_full = s.md.mode == V_FULL
+    s.after = .Quit
+    .Quit
+}
+
+fn md_next_link(mut m: MdView, down: bool) {
+    let order = Vec.new<u64>()
+    // Links appear in document order, except images that were added later.
+    let last = 0u64
+    for r in m.page.rows {
+        for s in r.l.segs {
+            if s.act >= L_LINK && s.act < L_COPY && s.act != last {
+                let k = s.act - L_LINK
+                if k < m.page.link_rows.len() && m.page.link_rows[k] > 0 && (order.len() == 0 || order[order.len() - 1] != k + 1) { order.push(k + 1) }
+                last = s.act
+            }
+        }
+    }
+    if order.len() == 0 { m.note = "No links in this document"; return }
+    let at = order.len()
+    for i in 0..order.len() { if order[i] == m.link { at = i; break } }
+    if at < order.len() { at = step_index(at, order.len(), down) } else {
+        at = if down { 0 } else { order.len() - 1 }
+        for i in 0..order.len() {
+            let r = m.page.link_rows[order[i] - 1] - 1
+            if down && r >= m.top { at = i; break }
+            if !down && r < m.top + m.rows { at = i }
+        }
+    }
+    m.link = order[at]
+    md_show(mut m, m.page.link_rows[m.link - 1] - 1)
+}
+
+fn md_head_step(mut m: MdView, down: bool) {
+    let n = m.page.heads.len()
+    if n == 0 { m.note = "No headings in this document"; return }
+    if down {
+        for h in m.page.heads { if h.row > m.top { md_go(mut m, h.row); return } }
+        md_go(mut m, md_max(m))
+    } else {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if m.page.heads[i].row < m.top { md_go(mut m, m.page.heads[i].row); return }
+        }
+        md_go(mut m, 0)
+    }
+}
+
+fn md_current_head(m: MdView) -> u64 {
+    let at = 0u64
+    for i in 0..m.page.heads.len() {
+        if m.page.heads[i].row <= m.top { at = i + 1 } else { break }
+    }
+    at
+}
+
+fn md_toc(mut m: MdView) {
+    if m.page.heads.len() == 0 { m.note = "No headings in this document"; return }
+    m.finding = false
+    m.toc = true
+    m.focus = true
+    m.toc_at = sat(md_current_head(m), 1)
+}
+
+fn md_copy(mut s: State, text: str, what: str) {
+    clip_write(mut s.editor, text, .Chars)
+    s.md.note = "Copied ${what}"
+}
+
+// ---------- keys ----------
+
+fn md_button(mut s: State, b: u64) -> tui.Action needs { std.sys.Fs } {
+    if b == B_FULL { md_set_mode(mut s, V_FULL) } else if b == B_SPLIT { md_set_mode(mut s, V_SPLIT) } else if b == B_HIDE { md_set_mode(mut s, V_EDIT) } else if b == B_FIND {
+        md_settle(mut s.editor)
+        md_find(mut s.md)
+    } else if b == B_TOC {
+        md_settle(mut s.editor)
+        md_toc(mut s.md)
+    } else if b == B_SYNC {
+        s.md.sync = !s.md.sync
+        s.md.resync = s.md.sync
+        s.md.note = if s.md.sync { "Scrolling follows the editor" } else { "Scrolling is independent" }
+    } else if b == B_CLOSE { return md_quit(mut s) }
+    .Redraw
+}
+
+fn md_quit(mut s: State) -> tui.Action needs { std.sys.Fs } {
+    if s.editor.dirty && s.md.mode == V_FULL { md_set_mode(mut s, V_SPLIT) }
+    s.md.focus = false
+    editor_act(mut s, .Quit)
+}
+
+fn md_key(mut s: State, k: u32) -> tui.Action needs { std.sys.Fs, MdFont } {
+    let esc = k == terminal.KEY_ESCAPE || k == ctrl(99)
+    let enter = k == terminal.KEY_ENTER
+    if k == modk(115) { return save_editor(mut s) }
+    if k == modk(119) { return md_quit(mut s) }
+    s.md.note = ""
+    if s.md.toc {
+        let n = s.md.page.heads.len()
+        if esc || k == 111 || k == 113 { s.md.toc = false } else if k == terminal.KEY_DOWN || k == 106 || k == terminal.KEY_TAB { s.md.toc_at = step_index(s.md.toc_at, n, true) } else if k == terminal.KEY_UP || k == 107 || k == K_STAB { s.md.toc_at = step_index(s.md.toc_at, n, false) } else if enter && s.md.toc_at < n {
+            s.md.toc = false
+            s.md.back.push(s.md.top)
+            md_go(mut s.md, s.md.page.heads[s.md.toc_at].row)
+        }
+        return .Redraw
+    }
+    if s.md.finding {
+        if esc {
+            s.md.finding = false
+            s.md.query = ""
+            s.md.hits = []
+            s.md.top = umin(s.md.origin, md_max(s.md))
+        } else if enter { s.md.finding = false } else if k == modk(118) {
+            field_insert(mut s.md.query, mut s.md.qat, clip_external(s.editor.clip))
+            md_search(mut s.md)
+            md_seek(mut s.md, s.md.origin)
+        } else if k == terminal.KEY_DOWN || k == modk(103) { md_step(mut s.md, true) } else if k == terminal.KEY_UP { md_step(mut s.md, false) } else if field_key(mut s.md.query, mut s.md.qat, k) {
+            md_search(mut s.md)
+            s.md.top = umin(s.md.origin, md_max(s.md))
+            md_seek(mut s.md, s.md.origin)
+        }
+        return .Redraw
+    }
+    let page = umax(sat(s.md.rows, 2), 1)
+    let half = umax(s.md.rows / 2, 1)
+    let full = s.md.mode == V_FULL
+    if k == 106 || k == terminal.KEY_DOWN || k == ctrl(101) { md_scroll(mut s.md, true, 1) } else if k == 107 || k == terminal.KEY_UP || k == ctrl(121) { md_scroll(mut s.md, false, 1) } else if k == 32 || k == 102 || k == terminal.KEY_PAGE_DOWN { md_scroll(mut s.md, true, page) } else if k == 98 || k == terminal.KEY_PAGE_UP || k == ctrl(98) { md_scroll(mut s.md, false, page) } else if k == 100 || k == ctrl(100) { md_scroll(mut s.md, true, half) } else if k == 117 || k == ctrl(117) { md_scroll(mut s.md, false, half) } else if k == 103 || k == terminal.KEY_HOME { md_go(mut s.md, 0) } else if k == 71 || k == terminal.KEY_END { md_go(mut s.md, md_max(s.md)) } else if k == 93 { md_head_step(mut s.md, true) } else if k == 91 { md_head_step(mut s.md, false) } else if k == terminal.KEY_TAB { md_next_link(mut s.md, true) } else if k == K_STAB { md_next_link(mut s.md, false) } else if enter {
+        if s.md.link > 0 { return md_follow(mut s, s.md.link) }
+        if !full { md_focus(mut s, false) }
+    } else if k == 47 || k == ctrl(102) || k == modk(102) { md_find(mut s.md) } else if k == 110 || k == modk(103) { md_step(mut s.md, true) } else if k == 78 { md_step(mut s.md, false) } else if k == 111 { md_toc(mut s.md) } else if k == 121 || k == modk(99) {
+        if s.md.link > 0 { md_copy(mut s, s.md.page.links[s.md.link - 1].clone(), "link") } else { s.md.note = "Press Tab to select a link to copy" }
+    } else if k == terminal.KEY_BACKSPACE || k == ctrl(111) {
+        match try s.md.back.pop() {
+            .Ok(r) => md_go(mut s.md, r),
+            .Err(_) => s.md.note = "No earlier position",
+        }
+    } else if k == 101 || k == 112 { md_focus(mut s, false) } else if k == 116 || k == ctrl(107) {
+        md_set_mode(mut s, if full { V_SPLIT } else { V_FULL })
+    } else if k == ctrl(119) { md_focus(mut s, false) } else if k == 115 && !full { return md_button(mut s, B_SYNC) } else if k == 113 || k == 81 {
+        if full { return md_quit(mut s) }
+        md_focus(mut s, false)
+    } else if esc {
+        if s.md.link > 0 { s.md.link = 0 } else if s.md.query.len() > 0 { s.md.query = ""; s.md.hits = [] } else if k == ctrl(99) || full { return md_quit(mut s) } else { md_focus(mut s, false) }
+    } else { return .None }
+    .Redraw
+}
+
+// ---------- chrome ----------
+
+fn md_icon(m: MdView, nerd: u32, plain: str) -> str { if m.nerd { chs(nerd) } else { plain.clone() } }
+
+fn md_header(s: State, p: Pal) -> Line {
+    let m = s.md
+    let r = Line {}
+    let wide = m.w >= 56
+    let bs = st(p.dim, p.bar)
+    add_act(mut r, if wide { " ${md_icon(m, 0xF0349, "⌕")} Find " } else { " ${md_icon(m, 0xF0349, "⌕")} " }, bs, B_FIND)
+    add_act(mut r, if wide { " ${md_icon(m, 0xF0279, "☰")} Outline " } else { " ${md_icon(m, 0xF0279, "☰")} " }, bs, B_TOC)
+    if m.mode == V_FULL {
+        add_act(mut r, " ${md_icon(m, 0xF03EB, "✎")} Edit ", bs, B_SPLIT)
+        add_act(mut r, " ${md_icon(m, 0xF0156, "×")} ", bs, B_CLOSE)
+    } else {
+        add_act(mut r, " ${md_icon(m, if m.sync { 0xF0337 } else { 0xF0338 }, if m.sync { "⇅" } else { "↕" })} ", st(if m.sync { p.blue } else { p.faint }, p.bar), B_SYNC)
+        add_act(mut r, if wide { " ${md_icon(m, 0xF0293, "⤢")} Full " } else { " ${md_icon(m, 0xF0293, "⤢")} " }, bs, B_FULL)
+        add_act(mut r, " ${md_icon(m, 0xF0156, "×")} ", bs, B_HIDE)
+    }
+    if r.w + 6 > m.w { r = Line {} }
+    let l = Line {}
+    let room = sat(m.w, r.w + 1)
+    if m.mode == V_FULL {
+        add(mut l, " ${file_glyph(s.editor)} ", st(p.blue, p.bar))
+        add(mut l, fit(file_name(s.path), sat(room, 5)), stb(p.fg, p.bar))
+        if s.editor.dirty { add(mut l, " ●", st(p.orange, p.bar)) }
+    } else {
+        add(mut l, " ${md_icon(m, 0xF0208, "◉")} ", st(if m.focus { p.blue } else { p.dim }, p.bar))
+        add(mut l, fit("Preview", sat(room, 4)), if m.focus { stb(p.blue, p.bar) } else { st(p.dim, p.bar) })
+    }
+    pad_to(mut l, sat(m.w, r.w), p.bar)
+    append(mut l, r)
+    l
+}
+
+fn md_footer(s: State, p: Pal) -> Line {
+    let m = s.md
+    let l = Line {}
+    let count = if m.query.len() == 0 { "" } else if m.hits.len() == 0 { " No matches " } else { " ${m.hit + 1}/${m.hits.len()} " }
+    if m.finding {
+        add(mut l, " / ", stb(p.on, p.yellow))
+        add_field(mut l, m.query, m.qat, sat(m.w, 3 + count.len()), true, false, "Search", p, 0)
+        add(mut l, count, st(if m.hits.len() == 0 { p.red } else { p.fg }, p.bar))
+        return cut_line(l, m.w)
+    }
+    let max_t = md_max(m)
+    let pct = if max_t == 0 || m.top >= max_t { " All " } else { " ${m.top * 100 / max_t}% " }
+    let pct2 = if max_t > 0 && m.top >= max_t { " 100% " } else { pct }
+    let r = Line {}
+    add(mut r, count, st(p.yellow, p.bar))
+    add(mut r, pct2, st(p.dim, p.seg))
+    if m.focus { add(mut l, " VIEW ", stb(p.on, p.cyan)) }
+    let room = sat(m.w, l.w + r.w + 2)
+    if m.note.len() > 0 { add(mut l, " ${fit(m.note, room)}", st(p.fg, p.bar)) } else if m.link > 0 && m.link <= m.page.links.len() {
+        add(mut l, " ${fit("→ ${m.page.links[m.link - 1]}", room)}", st(p.blue, p.bar))
+    } else if m.big { add(mut l, " ${fit("Showing the start of this large file", room)}", st(p.yellow, p.bar)) } else if m.focus {
+        let hints = if m.mode == V_FULL { "e edit  / find  o outline  Tab links  q close" } else { "e edit  t full  / find  o outline  Tab links" }
+        add(mut l, " ${fit(hints, room)}", st(p.dim, p.bar))
+    } else {
+        let h = md_current_head(m)
+        let where_ = if h > 0 { m.page.heads[h - 1].title.clone() } else { "Ctrl-K full view  Ctrl-W focus" }
+        add(mut l, " ${fit(where_, room)}", st(p.dim, p.bar))
+    }
+    if l.w + r.w > m.w { return cut_line(l, m.w) }
+    pad_to(mut l, m.w - r.w, p.bar)
+    append(mut l, r)
+    l
+}
+
+fn md_float(m: MdView, p: Pal) -> Float {
+    if !m.toc { return Float {} }
+    let w = umin(70, sat(m.w, 4))
+    let inner = sat(w, 2)
+    let room = umax(umin(16, sat(m.h, 8)), 1)
+    let f = Float { on: true, x: m.x + sat(m.w, w) / 2, y: umin(3, sat(m.h, 6)), w, edge: p.blue }
+    let t = Line {}
+    add(mut t, " Outline", stb(p.blue, p.float))
+    f.rows.push(t)
+    let least = 6u64
+    for h in m.page.heads { least = umin(least, h.level) }
+    let first = if m.toc_at >= room { m.toc_at + 1 - room } else { 0 }
+    for i in first..umin(m.page.heads.len(), first + room) {
+        let h = m.page.heads[i]
+        f.rows.push(item_row("${spaces(sat(h.level, least) * 2)}${h.title}", "${h.src + 1}", inner, i == m.toc_at, p, A_ITEM + i))
+    }
+    f
+}
+
+// ---------- mouse ----------
+
+fn md_bar(mut m: MdView, y: u64) {
+    let i = umin(sat(y, 1), sat(m.rows, 1))
+    md_go(mut m, if m.rows > 1 { i * md_max(m) / (m.rows - 1) } else { 0 })
+}
+
+fn md_mouse(mut s: State, kind: u8, button: u8, x: u64, y: u64) -> tui.Action needs { std.sys.Fs, MdFont } {
+    let fl = md_float(s.md, Pal {})
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if s.md.toc { s.md.toc_at = step_index(s.md.toc_at, s.md.page.heads.len(), down) } else { md_scroll(mut s.md, down, 3) }
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        let was = s.md.drag_bar
+        s.md.drag_bar = false
+        return if was { .Redraw } else { .None }
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if s.md.drag_bar { md_bar(mut s.md, y); return .Redraw }
+        return .None
+    }
+    if kind != terminal.MOUSE_PRESS { return .None }
+    s.md.note = ""
+    if fl.on {
+        s.md.toc = false
+        if x > fl.x && y > fl.y && y <= fl.y + fl.rows.len() && x < fl.x + fl.w {
+            let a = act_at(fl.rows[y - fl.y - 1], x - fl.x - 1)
+            if a >= A_ITEM && a - A_ITEM < s.md.page.heads.len() {
+                s.md.back.push(s.md.top)
+                md_go(mut s.md, s.md.page.heads[a - A_ITEM].row)
+            }
+        }
+        return .Redraw
+    }
+    let cx = sat(x, s.md.x)
+    if y == 0 {
+        let b = act_at(md_header(s, Pal {}), cx)
+        if b == 0 { md_focus(mut s, true); return .Redraw }
+        return md_button(mut s, b)
+    }
+    if y > s.md.rows { return .None }
+    s.md.finding = false
+    if cx + 1 == s.md.w && md_max(s.md) > 0 {
+        s.md.drag_bar = true
+        md_bar(mut s.md, y)
+        return .Redraw
+    }
+    let r = s.md.top + y - 1
+    if r >= s.md.page.rows.len() || cx < s.md.left { md_focus(mut s, true); return .Redraw }
+    let a = act_at(s.md.page.rows[r].l, cx - s.md.left)
+    if button == 0 && a >= L_COPY {
+        let k = a - L_COPY
+        if k < s.md.page.codes.len() { md_copy(mut s, s.md.page.codes[k].clone(), "code") }
+        return .Redraw
+    }
+    if button == 0 && a >= L_LINK { return md_follow(mut s, a - L_LINK + 1) }
+    s.md.link = 0
+    if s.md.mode == V_SPLIT && !s.md.focus {
+        // Clicking text beside the editor moves the cursor to its source.
+        let src = umin(s.md.page.rows[r].src, last_row(s.editor))
+        if s.editor.panel is .Find { close_find(mut s.editor) }
+        if s.editor.mode is .Command { close_cmd(mut s.editor, true) }
+        exit_visual(mut s.editor)
+        goto(mut s.editor, pos(src, 0))
+        keep_visible(mut s.editor)
+        s.md.seen_scroll = s.editor.scroll
+        s.md.seen_row = s.editor.row
+        return .Redraw
+    }
+    md_focus(mut s, true)
+    .Redraw
+}
+
+/// Handles input for a Markdown session.
+fn md_event(mut s: State, ev: terminal.Event, rx: [u8], now: u64, token: str) -> tui.Action needs { std.sys.Fs, MdFont } {
+    if !s.md.on { return editor_event(mut s, ev, rx, now, token) }
+    let shown = md_visible(s.md)
+    let modal = !(s.editor.panel is .None | .Find) || s.editor.confirm_sub
+    if ev is .Mouse { kind, button, col, row, .. } {
+        let x = col.to_u64()
+        let y = row.to_u64()
+        if s.md.drag_split {
+            if kind == terminal.MOUSE_RELEASE { s.md.drag_split = false }
+            if kind == terminal.MOUSE_DRAG {
+                let total = umax(s.md.x + s.md.w, 1)
+                s.md.split = umin(umax(x * 100 / total, 20), 80)
+            }
+            return .Redraw
+        }
+        if s.md.drag_bar { return md_mouse(mut s, kind, button, x, y) }
+        if shown && !modal && !s.editor.ui.dragging && !s.editor.ui.bar_drag {
+            if s.md.mode == V_FULL || x >= s.md.x { return md_mouse(mut s, kind, button, x, y) }
+            if x + 1 == s.md.x && kind == terminal.MOUSE_PRESS { s.md.drag_split = true; return .None }
+            if s.md.focus && kind == terminal.MOUSE_PRESS {
+                s.md.moved = false
+                md_focus(mut s, false)
+                let act = editor_event(mut s, ev, rx, now, token)
+                return if act is .None { .Redraw } else { act }
+            }
+        }
+        return editor_event(mut s, ev, rx, now, token)
+    }
+    let k = 0u32
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        k = encode_key(code, mods)
+    } else if ev is .Paste { span } {
+        let a = span.off.to_u64()
+        let b = a + span.len.to_u64()
+        if b > rx.len() { return .None }
+        let text = std.text.from_utf8_lossy(rx[a..b])
+        k = wire_key(token, text)
+        if k == 0 && s.md.focus && shown {
+            if !s.md.finding { return .None }
+            field_insert(mut s.md.query, mut s.md.qat, clean_paste(text))
+            md_search(mut s.md)
+            md_seek(mut s.md, s.md.origin)
+            return .Redraw
+        }
+    }
+    if k != 0 && s.md.focus && shown { return md_key(mut s, k) }
+    if k != 0 && (s.editor.panel is .None) && !s.editor.confirm_sub && !(s.editor.mode is .Command) {
+        if k == ctrl(107) { md_set_mode(mut s, V_FULL); return .Redraw }
+        // Insert mode keeps Ctrl+W for deleting a word.
+        if k == ctrl(119) && ((s.editor.mode is .Normal) || visual(s.editor)) && !s.editor.soft_sel {
+            if shown { md_focus(mut s, true) } else { md_set_mode(mut s, V_SPLIT) }
+            return .Redraw
+        }
+    }
+    let act = editor_event(mut s, ev, rx, now, token)
+    let req = s.editor.ui.md_req
+    s.editor.ui.md_req = 0
+    if req == 1 { md_set_mode(mut s, V_FULL) } else if req == 2 { md_set_mode(mut s, if s.md.mode == V_EDIT { V_SPLIT } else { V_EDIT }) } else if req == 3 {
+        if shown { md_focus(mut s, true) } else { md_set_mode(mut s, V_FULL) }
+    } else if req == 4 { return md_button(mut s, B_SYNC) }
+    act
+}
+
+// ---------- drawing ----------
+
+fn md_refresh(mut s: State, p: Pal, light: bool) needs { std.sys.Fs, MdFont } {
+    let keep = md_src(s.md)
+    let had = s.md.page.rows.len() > 0 && s.md.top > 0
+    let dirty = false
+    if !s.md.parsed || s.md.rev != s.editor.rev {
+        let text = editor_text(s.editor)
+        s.md.big = text.len() > MD_LIMIT
+        if s.md.big { text = head(text, MD_LIMIT) }
+        s.md.doc = md_parse(text)
+        s.md.rev = s.editor.rev
+        s.md.parsed = true
+        dirty = true
+    }
+    if s.md.media.bg != rgb_of(p.bg) {
+        media_clear(mut s.md.media)
+        s.md.media.bg = rgb_of(p.bg)
+        dirty = true
+    }
+    s.md.media.light = light
+    s.md.pal = p.clone()
+    if dirty || s.md.made != s.md.cols {
+        s.md.page = md_layout(s.md.doc, mut s.md.media, p, s.md.cols, s.md.nerd, true)
+        s.md.made = s.md.cols
+        s.md.link = 0
+        s.md.back = []
+        if had { s.md.top = row_for_src(s.md.page, keep) }
+        if s.md.query.len() > 0 {
+            let at = s.md.hit
+            md_search(mut s.md)
+            s.md.hit = umin(at, sat(s.md.hits.len(), 1))
+        }
+        if s.md.toc { s.md.toc_at = umin(s.md.toc_at, sat(s.md.page.heads.len(), 1)) }
+        if s.md.anchor.len() > 0 {
+            let r = md_anchor(s.md, s.md.anchor)
+            s.md.anchor = ""
+            if r > 0 { md_go(mut s.md, r - 1); s.md.resync = false }
+        }
+    }
+    let scrolled = s.editor.scroll != s.md.seen_scroll
+    let moved = s.editor.row != s.md.seen_row
+    if s.md.resync || (s.md.sync && s.md.mode == V_SPLIT && !s.md.focus && (scrolled || moved || dirty)) {
+        let row = row_for_src(s.md.page, s.editor.row)
+        if s.md.resync || scrolled {
+            // Keep the cursor's line at the same height on both sides.
+            let off = sat(s.editor.row, s.editor.scroll)
+            if s.editor.scroll == 0 { s.md.top = 0 } else if off < s.editor.view_rows { s.md.top = sat(row, off) } else { s.md.top = row_for_src(s.md.page, s.editor.scroll) }
+            if !s.md.resync && s.editor.scroll > 0 && s.editor.scroll >= sat(nlines(s.editor), s.editor.view_rows) && off >= s.editor.view_rows { s.md.top = md_max(s.md) }
+        }
+        if s.editor.row >= s.editor.scroll && s.editor.row < s.editor.scroll + s.editor.view_rows {
+            if row < s.md.top { s.md.top = sat(row, 2) } else if row + 2 >= s.md.top + s.md.rows { s.md.top = sat(row + 3, s.md.rows) }
+        }
+        s.md.resync = false
+        s.md.moved = false
+    }
+    s.md.seen_scroll = s.editor.scroll
+    s.md.seen_row = s.editor.row
+    s.md.top = umin(s.md.top, md_max(s.md))
+}
+
+fn placeholder_row(row: u64, cols: u64) -> str {
+    let hd = "\u{10EEEE}${chs(DIACRITICS[umin(row, 296)])}"
+    let out = ""
+    for c in 0..umin(cols, 297) {
+        out.push(hd)
+        out.push(chs(DIACRITICS[c]))
+    }
+    out
+}
+
+fn cell_c(c: Vec<u8>, i: u64) -> ui.tokens.PackedColor { ui.tokens.PackedColor.rgb(c[i], c[i + 1], c[i + 2]) }
+
+/// A row with its picture filled in.
+fn pic_line(r: MdRow, m: MdMedia, p: Pal, flag: ui.tokens.PackedColor, flagged: bool) -> Line {
+    let l = Line {}
+    let i = 0u64
+    while i < r.l.segs.len() && l.w < r.px {
+        l.w += width_of(r.l.segs[i].text)
+        l.segs.push(r.l.segs[i].clone())
+        i += 1
+    }
+    let pic = m.pics[r.pic - 1]
+    if flagged && l.w > 0 {
+        l = cut_line(l, l.w - 1)
+        add(mut l, "▌", st(flag, p.bg))
+    }
+    if m.gfx {
+        l.segs.push(Seg { text: placeholder_row(r.prow, pic.cols), style: st(hx(pic.id.to_u32()), p.bg) })
+        l.w += pic.cols
+    } else {
+        for c in 0..pic.cols {
+            let at = (r.prow * pic.cols + c) * 6
+            if at + 5 < pic.cells.len() { add(mut l, "▀", st(cell_c(pic.cells, at), cell_c(pic.cells, at + 3))) }
+        }
+    }
+    l
+}
+
+fn md_draw_pane(mut s: State, mut v: tui.View<Msg>, p: Pal) needs { std.sys.Fs, MdFont } {
+    let hd = md_header(s, p)
+    let ft = md_footer(s, p)
+    let w = s.md.w
+    let rows = s.md.rows
+    let total = s.md.page.rows.len()
+    let ta = 0u64
+    let tb = 0u64
+    if total > rows {
+        let size = umax(rows * rows / total, 1)
+        ta = s.md.top * (rows - size) / (total - rows)
+        tb = ta + size
+    }
+    // Prepare pictures and lines before drawing.
+    let lines = Vec.new<Line>()
+    let h = 0u64
+    while h < s.md.hits.len() && s.md.hits[h].row < s.md.top { h += 1 }
+    let mirror = ""
+    if !s.md.focus && s.editor.find.shown && s.editor.find.query.literal { mirror = std.text.ascii_lower_str(s.editor.find.query.pattern) }
+    for i in 0..rows {
+        let r = s.md.top + i
+        let l = Line {}
+        if total == 0 && i == 1 {
+            add(mut l, spaces(s.md.left), st(p.fg, p.bg))
+            add(mut l, fit("Nothing to preview yet. Start typing in the editor.", s.md.cols), st(p.dim, p.bg))
+        } else if r < total {
+            let hits = Vec.new<MdHit>()
+            let now = 999999u64
+            while h < s.md.hits.len() && s.md.hits[h].row == r {
+                if h == s.md.hit { now = hits.len() }
+                hits.push(s.md.hits[h].clone())
+                h += 1
+            }
+            let row = s.md.page.rows[r]
+            let shown = false
+            if row.pic > 0 {
+                shown = if s.md.media.gfx { send_pic(mut s.md.media, row.pic - 1, p) } else { true }
+            }
+            let body = Line {}
+            if shown {
+                let sel = s.md.link > 0 && act_at(row.l, row.px) == L_LINK + s.md.link - 1
+                let flag = if sel { p.blue } else { p.hit_now }
+                if (sel || hits.len() > 0) && row.px == 0 { add(mut l, spaces(sat(s.md.left, 1)), st(p.fg, p.bg)); add(mut l, "▌", st(flag, p.bg)) } else { add(mut l, spaces(s.md.left), st(p.fg, p.bg)) }
+                body = pic_line(row, s.md.media, p, flag, sel || hits.len() > 0)
+            } else {
+                add(mut l, spaces(s.md.left), st(p.fg, p.bg))
+                if row.pic > 0 {
+                    body = cut_line(row.l, row.px)
+                    add(mut body, fit(row.alt, sat(s.md.cols, row.px)), stb(p.blue, p.bg))
+                } else {
+                    if mirror.len() > 1 && hits.len() == 0 {
+                        let t = std.text.ascii_lower_str(line_text(row.l))
+                        let at = find_at(t, mirror, 0)
+                        while at < t.len() && hits.len() < 50 {
+                            hits.push(MdHit { a: at, b: at + mirror.len() })
+                            at = find_at(t, mirror, at + mirror.len())
+                        }
+                    }
+                    body = cut_line(mark_line(row.l, hits, now, s.md.link, p), sat(w, s.md.left + 1))
+                }
+            }
+            append(mut l, body)
+        }
+        if tb > 0 {
+            pad_to(mut l, sat(w, 1), p.bg)
+            if i >= ta && i < tb { add(mut l, "┃", st(p.faint, p.bg)) } else { add(mut l, "┊", st(p.guide, p.bg)) }
+        }
+        lines.push(l)
+    }
+    v.col_keyed("md_view", width: .fixed(w.to_u16()), min_width: w.to_u16(), height: .Fill, background: p.bg) { mut v =>
+        draw_line(mut v, hd, w, p.bar)
+        for l in lines { draw_line(mut v, l, w, p.bg) }
+        draw_line(mut v, ft, w, p.bar)
+    }
+}
+
+fn draw_md(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, MdFont } {
+    let cols = umax(v.width().to_u64(), 1)
+    let rows = umax(v.height().to_u64(), 3)
+    if s.md.mode == V_EDIT || (s.md.mode == V_SPLIT && cols < SPLIT_MIN) {
+        s.md.w = 0
+        s.md.focus = false
+        s.editor.ui.md_hidden = true
+        draw_editor(mut s.editor, mut v)
+        return
+    }
+    s.editor.ui.md_hidden = false
+    let th = v.theme()
+    let p = editor_pal(th)
+    let full = s.md.mode == V_FULL
+    let ew = if full { 0 } else { umin(umax(cols * s.md.split / 100, 24), cols - 24) }
+    s.md.x = if full { 0 } else { ew + 1 }
+    s.md.w = cols - s.md.x
+    s.md.h = rows
+    s.md.rows = rows - 2
+    s.md.left = if s.md.w >= 120 { 4 } else if s.md.w >= 60 { 3 } else if s.md.w >= 30 { 2 } else { 1 }
+    s.md.cols = umax(sat(s.md.w, s.md.left * 2 + 1), 8)
+    if !full { apply_layout(mut s.editor, ew, rows) }
+    md_refresh(mut s, p, th.mode is .Light)
+    let fl = md_float(s.md, p)
+    s.editor.ui.blur = s.md.focus
+    v.row_keyed("md_root", width: .Fill, height: .Fill, background: p.bg) { mut v =>
+        if !full {
+            v.col_keyed("md_left", width: .fixed(ew.to_u16()), min_width: ew.to_u16(), height: .Fill) { mut v =>
+                draw_editor_in(mut s.editor, mut v, ew, rows)
+            }
+            let edge = Line {}
+            add(mut edge, "│", st(edge_c(p), p.bg))
+            let cap = Line {}
+            add(mut cap, "│", st(edge_c(p), p.bar))
+            v.col_keyed("md_edge", width: .fixed(1), min_width: 1, height: .Fill) { mut v =>
+                draw_line(mut v, cap, 1, p.bar)
+                for _ in 0..rows - 2 { draw_line(mut v, edge, 1, p.bg) }
+                draw_line(mut v, cap, 1, p.bar)
+            }
+        }
+        md_draw_pane(mut s, mut v, p)
+        if fl.on && fl.w > 8 { draw_float(mut v, fl, p) }
+    }
+}
+
+/// Live frame: tracks the cell size and sends pictures to the terminal.
+fn live_draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, MdFont } {
+    if !s.md.on { draw(mut s, mut v); return }
+    if s.md.media.gfx {
+        match try std.os.term_winsize(1) {
+            .Ok(ws) => {
+                let (c, r, xp, yp) = (ws.cols.to_u64(), ws.rows.to_u64(), ws.x_pixels.to_u64(), ws.y_pixels.to_u64())
+                if c > 0 && r > 0 && xp >= c * 4 && yp >= r * 8 {
+                    let cw = xp / c
+                    let ch = yp / r
+                    if cw != s.md.media.cw || ch != s.md.media.ch {
+                        media_clear(mut s.md.media)
+                        s.md.media.cw = cw
+                        s.md.media.ch = ch
+                        s.md.made = 0
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    draw_md(mut s, mut v)
+    md_flush(mut s.md)
+}
+
+fn md_flush(mut m: MdView) needs { std.sys.Stdio } {
+    if m.media.outbox.len() == 0 { return }
+    write_tty(m.media.outbox)
+    m.media.outbox = ""
+}
+
+fn md_setup(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, MdFont } {
+    if !s.md.on { return }
+    s.md.nerd = native_images()
+    s.md.can_browse = !remote_session()
+    if s.md.nerd && (terminal.caps_from_env().color is .Truecolor) {
+        s.md.media.gfx = true
+        load_fonts(mut s.md.media)
+    }
+}
+
+// Kitty placeholder row numbers, from ui.tokens.
+const DIACRITICS: [u32; 297] = [
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
+    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
+    0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+    0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611,
+    0x0612, 0x0613, 0x0614, 0x0615, 0x0616, 0x0617, 0x0657, 0x0658,
+    0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6, 0x06D7, 0x06D8,
+    0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2,
+    0x06E4, 0x06E7, 0x06E8, 0x06EB, 0x06EC, 0x0730, 0x0732, 0x0733,
+    0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743,
+    0x0745, 0x0747, 0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE,
+    0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817, 0x0818, 0x0819,
+    0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822,
+    0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C,
+    0x082D, 0x0951, 0x0953, 0x0954, 0x0F82, 0x0F83, 0x0F86, 0x0F87,
+    0x135D, 0x135E, 0x135F, 0x17DD, 0x193A, 0x1A17, 0x1A75, 0x1A76,
+    0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C, 0x1B6B, 0x1B6D,
+    0x1B6E, 0x1B6F, 0x1B70, 0x1B71, 0x1B72, 0x1B73, 0x1CD0, 0x1CD1,
+    0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4,
+    0x1DC5, 0x1DC6, 0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1,
+    0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5, 0x1DD6, 0x1DD7, 0x1DD8, 0x1DD9,
+    0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF, 0x1DE0, 0x1DE1,
+    0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5, 0x1DE6, 0x1DFE, 0x20D0, 0x20D1,
+    0x20D4, 0x20D5, 0x20D6, 0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7,
+    0x20E9, 0x20F0, 0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2,
+    0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6, 0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA,
+    0x2DEB, 0x2DEC, 0x2DED, 0x2DEE, 0x2DEF, 0x2DF0, 0x2DF1, 0x2DF2,
+    0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8, 0x2DF9, 0x2DFA,
+    0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D,
+    0xA6F0, 0xA6F1, 0xA8E0, 0xA8E1, 0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5,
+    0xA8E6, 0xA8E7, 0xA8E8, 0xA8E9, 0xA8EA, 0xA8EB, 0xA8EC, 0xA8ED,
+    0xA8EE, 0xA8EF, 0xA8F0, 0xA8F1, 0xAAB0, 0xAAB2, 0xAAB3, 0xAAB7,
+    0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xFE20, 0xFE21, 0xFE22, 0xFE23,
+    0xFE24, 0xFE25, 0xFE26, 0x10A0F, 0x10A38, 0x1D185, 0x1D186, 0x1D187,
+    0x1D188, 0x1D189, 0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243,
+    0x1D244,
+]

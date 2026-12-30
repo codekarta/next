@@ -1,0 +1,20 @@
+show all running processes with their PIDs	ps aux
+list files sorted by newest first	ls -t .
+display the first two lines of notes.txt	cat notes.txt | head -2
+show the last line of colors.txt	cat colors.txt | tail -n 1
+read the last two lines of app.log	cat "app.log" | tail -n 2
+print the first line of app.log	head -n 1 "app.log"
+count bytes in app.log	wc -c < app.log
+how many lines contain error in app.log	grep -c "error" "app.log"
+find all Java source files recursively	find . -name "*.java" -type f
+find all symbolic links below here	find . -type l
+list local git branches	git branch -l
+list files sorted by size	ls -S .
+show detailed listing of current directory	ls -l .
+show permissions of notes.txt	ls -la notes.txt
+create an archive docs.tar from docs	cd <fixture> && tar -cf docs.tar docs
+compress src into src.tar.gz	cd <fixture> && tar -czf src.tar.gz src
+create directory build	mkdir -p build
+copy colors.txt to docs	cd <fixture> && cp colors.txt docs/
+display notes.txt in uppercase	cat notes.txt | tr '[:lower:]' '[:upper:]'
+print colors.txt in lowercase	cat colors.txt | tr '[:upper:]' '[:lower:]'

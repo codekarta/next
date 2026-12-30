@@ -1,0 +1,199 @@
+namespace view
+
+pub const TEXT_LIMIT: u64 = 512_000
+pub const PREVIEW_ROWS: u64 = 400
+pub const PREVIEW_COLS: u64 = 24
+pub const HEX_LIMIT: u64 = 4096
+
+pub fn file_name(path: str) -> str {
+    try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() }
+}
+
+fn char_end(text: str, i: u64) -> u64 {
+    if i >= text.len() { return text.len() }
+    if !text.is_char_boundary(i) {
+        let n = i + 1
+        while n < text.len() && !text.is_char_boundary(n) { n += 1 }
+        return n
+    }
+    let decoded = std.text.decode_char(text, i)
+    i + decoded.len
+}
+
+pub fn ascii_lower(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(bytes_text([b + 32u8]))
+            i += 1
+            continue
+        }
+        let end = char_end(text, i)
+        if end <= i {
+            i += 1
+            continue
+        }
+        out.push(text[i..end])
+        i = end
+    }
+    out
+}
+
+pub fn lower_name(path: str) -> str {
+    ascii_lower(file_name(path))
+}
+
+pub fn suffix_of(path: str) -> str {
+    let name = lower_name(path)
+    if name.ends_with(".tar.gz") { return ".tgz" }
+    if name.ends_with(".tar.bz2") { return ".tbz2" }
+    if name.ends_with(".tar.xz") { return ".txz" }
+    let ext = ascii_lower(try { std.path.extension(path)? } catch { std.NotFound { .. } => "" })
+    if ext.len() == 0 { return "" }
+    if ext.starts_with(".") { ext } else { ".${ext}" }
+}
+
+pub fn is_image_suffix(suffix: str) -> bool {
+    suffix == ".png" || suffix == ".jpg" || suffix == ".jpeg" || suffix == ".gif"
+        || suffix == ".webp" || suffix == ".bmp" || suffix == ".tif" || suffix == ".tiff"
+        || suffix == ".ico" || suffix == ".ppm" || suffix == ".qoi"
+}
+
+pub fn is_markdown_suffix(suffix: str) -> bool {
+    suffix == ".md" || suffix == ".markdown"
+}
+
+pub fn is_office_suffix(suffix: str) -> bool {
+    suffix == ".doc" || suffix == ".docx" || suffix == ".docm" || suffix == ".rtf" || suffix == ".odt" || suffix == ".pages"
+}
+
+pub fn is_sheet_suffix(suffix: str) -> bool {
+    suffix == ".xlsx" || suffix == ".xlsm"
+}
+
+pub fn is_csv_suffix(suffix: str) -> bool {
+    suffix == ".csv" || suffix == ".tsv"
+}
+
+pub fn is_json_suffix(suffix: str) -> bool {
+    suffix == ".json" || suffix == ".jsonl" || suffix == ".ndjson"
+}
+
+pub fn is_sqlite_suffix(suffix: str) -> bool {
+    suffix == ".db" || suffix == ".sqlite" || suffix == ".sqlite3"
+}
+
+pub fn is_zip_suffix(suffix: str) -> bool {
+    suffix == ".zip" || suffix == ".jar" || suffix == ".whl"
+}
+
+pub fn is_tar_suffix(suffix: str) -> bool {
+    suffix == ".tar" || suffix == ".tgz" || suffix == ".tbz" || suffix == ".tbz2" || suffix == ".txz"
+}
+
+pub fn clip_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let cut = text.floor_char_boundary(limit)
+    "${text[0..cut]}\n\n[preview truncated]\n"
+}
+
+pub fn bytes_text(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+pub fn looks_like_text(data: [u8]) -> bool {
+    let n = if data.len() < 65_536 { data.len() } else { 65_536 }
+    for i in 0..n {
+        if data[i] == 0u8 { return false }
+    }
+    try { let _ = std.bytes.to_str(data[0..n])?; true } catch { std.Malformed { .. } => false }
+}
+
+pub fn strip_ansi(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        if !text.is_char_boundary(i) {
+            i += 1
+            continue
+        }
+        let b = text.byte(i)
+        if b == 0x1bu8 {
+            i += 1
+            if i < text.len() && text.byte(i) == '[' {
+                i += 1
+                while i < text.len() {
+                    let c = text.byte(i)
+                    i += 1
+                    if c >= 0x40u8 && c <= 0x7eu8 { break }
+                }
+                continue
+            }
+            if i < text.len() && text.byte(i) == ']' {
+                i += 1
+                while i < text.len() {
+                    let c = text.byte(i)
+                    i += 1
+                    if c == 0x07u8 { break }
+                    if c == 0x1bu8 && i < text.len() && text.byte(i) == '\\' {
+                        i += 1
+                        break
+                    }
+                }
+                continue
+            }
+            continue
+        }
+        if b == '\r' {
+            i += 1
+            continue
+        }
+        let end = char_end(text, i)
+        if end <= i {
+            i += 1
+            continue
+        }
+        out.push(text[i..end])
+        i = end
+    }
+    out
+}
+
+pub fn wrap_lines(text: str, width: u64) -> Vec<str> {
+    let w = if width < 8 { 8 } else { width }
+    let out: Vec<str> = Vec.new()
+    let raw_lines = text.lines()
+    if raw_lines.len() == 0 {
+        out.push("")
+        return out
+    }
+    for raw in raw_lines {
+        let line = raw.replace("\t", "    ")
+        if line.len() == 0 {
+            out.push("")
+            continue
+        }
+        let rest = line
+        while rest.len() > 0 {
+            if rest.len() <= w {
+                out.push(rest.clone())
+                break
+            }
+            let cut = rest.floor_char_boundary(w)
+            if cut == 0 {
+                out.push(rest.clone())
+                break
+            }
+            out.push(rest[0..cut].clone())
+            rest = rest[cut..rest.len()].clone()
+        }
+    }
+    out
+}
+
+pub fn preview_lines(text: str) -> Vec<str> {
+    let lines = strip_ansi(text).lines()
+    if lines.len() == 0 { ["(empty)"] } else { lines }
+}

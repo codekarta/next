@@ -1,0 +1,338 @@
+namespace patch.copy
+
+const MARKER: str = "Prompt clicks are resolved on mouse-up so a drag can select text."
+
+const OLD_FORWARD: str = "priv fn se_mouse_forwarded(modes: vt.Modes, mods: vt.KeyMods) -> bool {
+    !(modes.mouse_tracking is vt.MouseTracking.None) && !mods.shift
+}
+"
+
+const NEW_FORWARD: str = "priv fn se_mouse_forwarded(modes: vt.Modes, mods: vt.KeyMods) -> bool {
+    !(modes.mouse_tracking is vt.MouseTracking.None) && !mods.shift
+}
+
+// Prompt clicks are resolved on mouse-up so a drag can select text.
+priv fn se_x10_local_left(modes: vt.Modes, button: vt.MouseButton, mods: vt.KeyMods) -> bool {
+    (button is vt.MouseButton.Left) && (modes.mouse_tracking is vt.MouseTracking.X10) && !mods.shift
+}
+
+priv fn se_local_right_paste(modes: vt.Modes, button: vt.MouseButton, mods: vt.KeyMods) -> bool {
+    if !(button is vt.MouseButton.Right) { return false }
+    if mods.shift { return true }
+    (modes.mouse_tracking is vt.MouseTracking.None) || (modes.mouse_tracking is vt.MouseTracking.X10)
+}
+
+priv fn se_is_select_all_chord(platform: HostPlatform, ev: vt.KeyEvent) -> bool {
+    match ev.key {
+        .Char(cp) => {
+            if cp != 97u32 && cp != 65u32 { return false }
+            match platform {
+                .MacOs => ev.mods.super_key && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift,
+                .Other => ev.mods.ctrl && ev.mods.shift && !ev.mods.super_key && !ev.mods.alt,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn se_select_all(mut state: PaneState) {
+    let total: u64 = state.term.total_rows()
+    let cols: u64 = state.term.cols()
+    if total == 0u64 || cols == 0u64 { return }
+    let sel: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 0u64),
+        focus: vt.AbsPoint.new(total - 1u64, cols - 1u64),
+        kind: vt.SelectionKind.Char,
+    }
+    state.selection_from_hold = false
+    state.held_sel_row_ids = .None
+    state.held_anchor_row_id = .None
+    state.term.set_selection(sel)
+    state.selection = .Some(sel)
+    se_sync_sel_line_range(mut state, false)
+    se_sync_published_selection_text(mut state)
+    state.dirty = true
+}
+
+priv fn se_emit_x10_click(
+    state: PaneState,
+    col: u64,
+    row: u64,
+    x_pt: f32,
+    y_pt: f32,
+    mods: vt.KeyMods,
+    mut actions: Vec<PaneAction>,
+) {
+    if row < state.snap.rows.len() {
+        let rs: vt.RowSnapshot = state.snap.rows[row]
+        for span in rs.links {
+            if col >= span.start_col && col < span.end_col && span.uri.starts_with(\"item:\") {
+                let parsed = try { std.text.parse_u64(span.uri[5..span.uri.len()])? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64
+                }
+                if parsed > 0u64 {
+                    let packet = std.bytes.Bytes.new()
+                    packet.push_str(\"\\x1b[>\")
+                    packet.push_u64(parsed)
+                    packet.push_str(\"~\")
+                    actions.push(PaneAction.SendBytes(move packet))
+                    return
+                }
+            }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    se_encode_mouse_action(state, vt.MouseButton.Left, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
+    if out.len() > 0u64 {
+        actions.push(PaneAction.SendBytes(move out))
+    }
+}
+"
+
+const OLD_DOWN: str = "            if se_mouse_forwarded(modes, mods) {
+                state.drag = DragState.ForwardedMouse { button }
+"
+
+const NEW_DOWN: str = "            if se_local_right_paste(modes, button, mods) {
+                actions.push(PaneAction.RequestPaste)
+                return
+            }
+            if se_mouse_forwarded(modes, mods) && !se_x10_local_left(modes, button, mods) {
+                state.drag = DragState.ForwardedMouse { button }
+"
+
+const OLD_UP: str = "                .LocalSelecting { .. } => {
+                    clear_scrollbar_hover_outside(mut state, state.term.modes(), mods, x_pt, y_pt, now_ns)
+                    if button is vt.MouseButton.Left {
+                        state.drag = DragState.None
+                        state.last_edge_scroll_ns = .None
+                        if state.copy_on_select {
+                            let selected: str = se_current_selected_text(state)
+                            if selected.len() > 0u64 {
+                                actions.push(PaneAction.CopyText(selected))
+                            }
+                        }
+                        state.dirty = true
+                    }
+                    return
+                }
+"
+
+const NEW_UP: str = "                .LocalSelecting { moved, .. } => {
+                    clear_scrollbar_hover_outside(mut state, state.term.modes(), mods, x_pt, y_pt, now_ns)
+                    if button is vt.MouseButton.Left {
+                        state.drag = DragState.None
+                        state.last_edge_scroll_ns = .None
+                        let clicked: bool = !moved && (state.selection is .None)
+                        if clicked && (state.term.modes().mouse_tracking is vt.MouseTracking.X10) {
+                            se_emit_x10_click(state, col, row, x_pt, y_pt, mods, mut actions)
+                        } else if state.copy_on_select {
+                            let selected: str = se_current_selected_text(state)
+                            if selected.len() > 0u64 {
+                                actions.push(PaneAction.CopyText(selected))
+                            }
+                        }
+                        state.dirty = true
+                    }
+                    return
+                }
+"
+
+const OLD_KEY: str = "            let kitty: vt.KittyFlags = state.term.kitty_flags()
+            // Drop unbound Super/Cmd chords unless the Kitty keyboard protocol is active.
+            if ev.mods.super_key && kitty.is_empty() {
+                return
+            }
+"
+
+const TEST_MARKER: str = "X10 prompt tracking still allows drag selection, click delivery, and select-all copy"
+
+const PASTE_TEST_MARKER: str = "Selecting copies immediately and right-click pastes from the clipboard"
+
+const TEST_BLOCK: str = "
+test \"X10 prompt tracking still allows drag selection, click delivery, and select-all copy\" {
+    let s: PaneState = PaneState.with_platform(24u64, 80u64, .Dark, .MacOs)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, \"hello world\\x1b[?9h\\x1b[?1006h\", 10u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 30u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 40u64, mut actions)
+    assert set_collect_sent(actions) == \"\"
+    assert s.selection is .Some(_)
+    s.handle_input(PaneInput.Copy, 50u64, mut actions)
+    let dragged: str = \"\"
+    for act in move actions {
+        if act is PaneAction.CopyText(txt) { dragged = txt }
+    }
+    assert dragged == \"hello\"
+
+    actions = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 1u64, row: 0u64, x_pt: 8.0, y_pt: 0.0, clicks: .Single, mods: none }, 60u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 0u64, x_pt: 8.0, y_pt: 0.0, mods: none }, 70u64, mut actions)
+    assert set_collect_sent(actions) == \"\\x1b[<0;2;1M\"
+    assert s.selection is .None
+
+    actions = Vec.new<PaneAction>()
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..none }
+    s.handle_input(set_key(.Char(97u32), \"a\", cmd), 80u64, mut actions)
+    assert s.selection is .Some(_)
+    s.handle_input(PaneInput.Copy, 90u64, mut actions)
+    let all: str = \"\"
+    for act in move actions {
+        if act is PaneAction.CopyText(txt) { all = txt }
+    }
+    assert all.contains(\"hello world\")
+}
+
+test \"Selecting copies immediately and right-click pastes from the clipboard\" {
+    let s: PaneState = PaneState.with_platform(24u64, 80u64, .Dark, .MacOs)
+    s.copy_on_select = true
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, \"hello world\\x1b[?9h\\x1b[?1006h\", 10u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 30u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 40u64, mut actions)
+    let copied: str = \"\"
+    for act in actions {
+        if act is PaneAction.CopyText(txt) { copied = txt.clone() }
+    }
+    assert copied == \"hello\"
+
+    actions = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.PointerDown { button: .Right, col: 1u64, row: 0u64, x_pt: 8.0, y_pt: 0.0, clicks: .Single, mods: none }, 50u64, mut actions)
+    assert actions.len() == 1u64 && (actions[0u64] is PaneAction.RequestPaste)
+}
+"
+
+const NEW_KEY: str = "            if se_is_select_all_chord(state.platform, ev) && !(ev.action is vt.KeyAction.Release) {
+                se_select_all(mut state)
+                return
+            }
+            let kitty: vt.KittyFlags = state.term.kitty_flags()
+            // Drop unbound Super/Cmd chords unless the Kitty keyboard protocol is active.
+            if ev.mods.super_key && kitty.is_empty() {
+                return
+            }
+"
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let path = match std.sys.Env.arg(0) {
+        .Some(value) => value,
+        .None => ".blood/source/pkg/ui/terminal/session.blood",
+    }
+    let text = try { read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("missing ${path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${path}: not valid text")
+            return 1
+        },
+    }
+    if !text.contains(MARKER) {
+        if !text.contains(OLD_FORWARD) {
+            std.sys.Stdio.eprintln("${path}: missing mouse-forward helper")
+            return 1
+        }
+        if !text.contains(OLD_DOWN) {
+            std.sys.Stdio.eprintln("${path}: missing mouse-forward press path")
+            return 1
+        }
+        if !text.contains(OLD_UP) {
+            std.sys.Stdio.eprintln("${path}: missing local selection release path")
+            return 1
+        }
+        if !text.contains(OLD_KEY) {
+            std.sys.Stdio.eprintln("${path}: missing pane key handler")
+            return 1
+        }
+        let next = text.replace(OLD_FORWARD, NEW_FORWARD).replace(OLD_DOWN, NEW_DOWN).replace(OLD_UP, NEW_UP).replace(OLD_KEY, NEW_KEY).replace("    pub copy_on_select: bool = false,", "    pub copy_on_select: bool = true,")
+        try { std.sys.write_text(path, next)? } catch { std.sys.IoError { .. } => return 1 }
+    }
+    let copy_code = patch_copy_defaults(path)
+    if copy_code != 0 { return copy_code }
+    patch_tests(path)
+}
+
+fn patch_copy_defaults(session_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = try { std.path.parent(session_path)? } catch { std.NotFound { .. } => "." }
+    let workspaces = std.path.join(dir, "workspaces.blood")
+    if patch_replace(workspaces, "    pub copy_on_select: bool = false,", "    pub copy_on_select: bool = true,") != 0 { return 1 }
+    if patch_replace(workspaces, "        copy_on_select: false,", "        copy_on_select: true,") != 0 { return 1 }
+    let ui_terminal = try { std.path.parent(dir)? } catch { std.NotFound { .. } => "." }
+    let pkg = try { std.path.parent(ui_terminal)? } catch { std.NotFound { .. } => "." }
+    let root = try { std.path.parent(pkg)? } catch { std.NotFound { .. } => "." }
+    let config = std.path.join(root, "apps/bterm/config.blood")
+    if patch_replace(config, "    priv copy_on_select: bool = false,", "    priv copy_on_select: bool = true,") != 0 { return 1 }
+    0
+}
+
+fn patch_replace(path: str, old: str, new: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return 0 }
+    let text = try { read_text(path)? } catch {
+        std.sys.IoError { .. } => return 1,
+        std.Malformed { .. } => return 1,
+    }
+    if text.contains(new) { return 0 }
+    if !text.contains(old) {
+        std.sys.Stdio.eprintln("${path}: missing ${old}")
+        return 1
+    }
+    try { std.sys.write_text(path, text.replace(old, new))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn patch_tests(session_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = try { std.path.parent(session_path)? } catch { std.NotFound { .. } => "." }
+    let tests = std.path.join(dir, "session_tests.blood")
+    let exists = try { std.sys.Fs.exists(tests)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return 0 }
+    let text = try { read_text(tests)? } catch {
+        std.sys.IoError { .. } => return 1,
+        std.Malformed { .. } => return 1,
+    }
+    if text.contains(PASTE_TEST_MARKER) { return 0 }
+    let next = if text.contains(TEST_MARKER) { std.text.concat(text, paste_test_only()) } else { std.text.concat(text, TEST_BLOCK) }
+    try { std.sys.write_text(tests, next)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn paste_test_only() -> str {
+    "
+test \"Selecting copies immediately and right-click pastes from the clipboard\" {
+    let s: PaneState = PaneState.with_platform(24u64, 80u64, .Dark, .MacOs)
+    s.copy_on_select = true
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, \"hello world\\x1b[?9h\\x1b[?1006h\", 10u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: none }, 20u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 30u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, mods: none }, 40u64, mut actions)
+    let copied: str = \"\"
+    for act in actions {
+        if act is PaneAction.CopyText(txt) { copied = txt.clone() }
+    }
+    assert copied == \"hello\"
+
+    actions = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.PointerDown { button: .Right, col: 1u64, row: 0u64, x_pt: 8.0, y_pt: 0.0, clicks: .Single, mods: none }, 50u64, mut actions)
+    assert actions.len() == 1u64 && (actions[0u64] is PaneAction.RequestPaste)
+}
+"
+}
+
+test "copy patch marker is stable" {
+    assert MARKER.contains("mouse-up")
+}

@@ -1,0 +1,204 @@
+namespace files
+
+test "hidden names start with a dot" {
+    assert is_hidden_name(".git")
+    assert !is_hidden_name("README.md")
+}
+
+test "size labels stay compact" {
+    assert format_size(12, false) == "12 B"
+    assert format_size(2048, false) == "2.0 KB"
+    assert format_size(0, true) == "--"
+}
+
+test "home paths abbreviate" {
+    assert display_path("/Users/me", "/Users/me") == "~"
+    assert display_path("/Users/me/proj", "/Users/me") == "~/proj"
+    assert display_path("/tmp", "/Users/me") == "/tmp"
+}
+
+test "folder name is the last path component" {
+    assert folder_name("/", "/Users/me") == "/"
+    assert folder_name("/Users/me", "/Users/me") == "~"
+    assert folder_name("/Users/me/proj", "/Users/me") == "proj"
+    assert folder_name("/tmp/work/", "/Users/me") == "work"
+}
+
+test "listing hides dotfiles until asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-list")?
+        let root = std.r#test.TempDir.path(tmp)
+        let shown_n = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+            std.sys.write_text(std.path.join(root, "README.md"), "hi")?
+            std.sys.write_text(std.path.join(root, ".secret"), "no")?
+            let entries = load_dir(root)?
+            let shown = visible_indices(entries, "", .All, false, 0, false)
+            let hidden = visible_indices(entries, "", .All, true, 0, false)
+            assert shown.len() == 2
+            assert hidden.len() == 3
+            assert entries[shown[0]].name == "src"
+            shown.len()
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert shown_n == 2
+    }
+}
+
+test "search and folder filter shrink the listing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-filter")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "Notes"))?
+            std.sys.write_text(std.path.join(root, "notes.txt"), "n")?
+            std.sys.write_text(std.path.join(root, "photo.png"), "p")?
+            let entries = load_dir(root)?
+            let folders = visible_indices(entries, "", .Folders, false, 0, false)
+            let images = visible_indices(entries, "", .Images, false, 0, false)
+            let hits = visible_indices(entries, "note", .All, false, 0, false)
+            assert folders.len() == 1
+            assert entries[folders[0]].name == "Notes"
+            assert images.len() == 1
+            assert entries[images[0]].name == "photo.png"
+            assert hits.len() == 2
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "type filters keep images docs pdf and sheets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-types")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "Album"))?
+            std.sys.write_text(std.path.join(root, "Photo.PNG"), "p")?
+            std.sys.write_text(std.path.join(root, "notes.docx"), "d")?
+            std.sys.write_text(std.path.join(root, "readme.md"), "m")?
+            std.sys.write_text(std.path.join(root, "todo.txt"), "t")?
+            std.sys.write_text(std.path.join(root, "paper.pdf"), "f")?
+            std.sys.write_text(std.path.join(root, "budget.xlsx"), "x")?
+            std.sys.write_text(std.path.join(root, "rows.csv"), "c")?
+            std.sys.write_text(std.path.join(root, "app.blood"), "b")?
+            let entries = load_dir(root)?
+            let images = visible_indices(entries, "", .Images, false, 0, false)
+            let docs = visible_indices(entries, "", .Docs, false, 0, false)
+            let pdf = visible_indices(entries, "", .Pdf, false, 0, false)
+            let sheet = visible_indices(entries, "", .Sheet, false, 0, false)
+            let files = visible_indices(entries, "", .Files, false, 0, false)
+            assert images.len() == 1
+            assert entries[images[0]].name == "Photo.PNG"
+            assert docs.len() == 3
+            assert pdf.len() == 1
+            assert entries[pdf[0]].name == "paper.pdf"
+            assert sheet.len() == 2
+            assert files.len() == 8
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "query kind picks fuzzy glob or regex" {
+    assert query_kind("modl") is .Fuzzy
+    assert query_kind("README.md") is .Fuzzy
+    assert query_kind("*.blood") is .Glob
+    assert query_kind("files/*.blood") is .Glob
+    assert query_kind("feat.*md") is .Regex
+}
+
+test "search finds names in subfolders with glob and regex" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-tree")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+            std.sys.write_text(std.path.join(std.path.join(root, "src"), "model.blood"), "m")?
+            std.sys.write_text(std.path.join(root, "features.md"), "f")?
+            std.sys.write_text(std.path.join(root, "README.md"), "r")?
+            std.sys.write_text(std.path.join(root, "READMEXmd"), "x")?
+            let tree = load_tree(root, false)
+            let fuzzy = search_hits(tree, "modl")
+            let glob = search_hits(tree, "*.blood")
+            let regex = search_hits(tree, "feat.*md")
+            let dotted = search_hits(tree, "README.md")
+            assert fuzzy.len() == 1
+            assert fuzzy[0].name == "src/model.blood"
+            assert glob.len() == 1
+            assert glob[0].name == "src/model.blood"
+            assert regex.len() == 1
+            assert regex[0].name == "features.md"
+            assert dotted.len() == 1
+            assert dotted[0].name == "README.md"
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "open policy allows text images and known previews" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-open")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let md = std.path.join(root, "SKILL.md")
+            let txt = std.path.join(root, "notes.txt")
+            let png = std.path.join(root, "photo.png")
+            let pdf = std.path.join(root, "paper.pdf")
+            let blob = std.path.join(root, "blob.bin")
+            let exe = std.path.join(root, "tool.exe")
+            std.sys.write_text(md, "# Skill\n")?
+            std.sys.write_text(txt, "hello")?
+            std.sys.Fs.write(png, [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])?
+            std.sys.write_text(pdf, "%PDF-1.4")?
+            std.sys.Fs.write(blob, [0u8, 1u8, 2u8, 255u8])?
+            std.sys.Fs.write(exe, [0x4du8, 0x5au8, 0u8, 1u8])?
+            assert open_ask(md) is .Open
+            assert open_ask(txt) is .Open
+            assert open_ask(png) is .Open
+            assert open_ask(pdf) is .Open
+            assert open_ask(blob) is .Refuse
+            assert open_ask(exe) is .Confirm
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "star jpeg glob finds jpeg names in subfolders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-jpeg")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "photos"))?
+            std.sys.write_text(std.path.join(root, "shot.jpeg"), "j")?
+            std.sys.write_text(std.path.join(std.path.join(root, "photos"), "nested.jpeg"), "n")?
+            std.sys.write_text(std.path.join(root, "notes.txt"), "t")?
+            let hits = search_hits(load_tree(root, false), "*.jpeg")
+            assert hits.len() == 2
+            assert hits[0].name == "photos/nested.jpeg" || hits[0].name == "shot.jpeg"
+            assert hits[1].name == "photos/nested.jpeg" || hits[1].name == "shot.jpeg"
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

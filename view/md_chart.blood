@@ -1,0 +1,527 @@
+namespace view
+
+// Mermaid kinds beyond the `mermaid` package. Graph-like kinds are rewritten
+// as flowcharts or class diagrams; the rest become simple text charts.
+
+struct ChartRow {
+    label: str = "",
+    /// Bar start and end in thousandths of the chart width.
+    a: u64 = 0,
+    b: u64 = 0,
+    note: str = "",
+    tone: u64 = 0,
+    /// 0 bar, 1 section, 2 point, 3 text.
+    kind: u64 = 0,
+}
+
+struct Chart {
+    title: str = "",
+    rows: Vec<ChartRow> = [],
+    left: str = "",
+    right: str = "",
+}
+
+fn words_of(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for w in s.replace("\t", " ").split(" ") {
+        if w.len() > 0 { out.push(w.clone()) }
+    }
+    out
+}
+
+fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { return sub(t, 1, t.len() - 1) }
+    t
+}
+
+fn split_once(s: str, sep: str) -> (str, str) {
+    let i = find_at(s, sep, 0)
+    if i >= s.len() { return (s.trim(), "") }
+    (head(s, i).trim(), tail(s, i + sep.len()).trim())
+}
+
+/// Meaningful lines of a diagram, without comments or front matter.
+fn chart_lines(src: str) -> Vec<str> {
+    let all = src.split("\n")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < all.len() && blank_line(all[i]) { i += 1 }
+    if i < all.len() && all[i].trim() == "---" {
+        i += 1
+        while i < all.len() && all[i].trim() != "---" { i += 1 }
+        i += 1
+    }
+    while i < all.len() {
+        let t = all[i].trim()
+        if t.len() > 0 && !t.starts_with("%%") { out.push(all[i].replace("\t", "    ")) }
+        i += 1
+    }
+    out
+}
+
+fn chart_kind(src: str) -> str {
+    let ls = chart_lines(src)
+    if ls.len() == 0 { return "" }
+    let w = words_of(ls[0])
+    std.text.ascii_lower_str(w[0].replace(":", ""))
+}
+
+fn flow_label(s: str) -> str {
+    let t = unquote(s).replace("\"", "'").replace(";", ",").replace("[", "(").replace("]", ")").replace("{", "(").replace("}", ")").replace("|", "/")
+    if t.len() == 0 { " " } else { t }
+}
+
+fn class_id(s: str) -> str {
+    let t = unquote(s)
+    let out = "E_"
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if is_alpha(c.to_u32()) || is_digit(c.to_u32()) || c == 95 { out.push(t[i..(i + 1)]) } else { out.push("_") }
+    }
+    out
+}
+
+fn mind_label(t: str) -> (str, u64) {
+    let opens: Vec<str> = ["((", "))", "{{", "[", "(", ")"]
+    let closes: Vec<str> = ["))", "((", "}}", "]", ")", "("]
+    let shapes: Vec<u64> = [1, 1, 2, 3, 0, 0]
+    for k in 0..opens.len() {
+        let a = find_at(t, opens[k], 0)
+        if a < t.len() && t.ends_with(closes[k]) && t.len() >= a + opens[k].len() + closes[k].len() {
+            return (flow_label(sub(t, a + opens[k].len(), t.len() - closes[k].len())), shapes[k])
+        }
+    }
+    (flow_label(t), 0)
+}
+
+fn mind_to_flow(ls: Vec<str>) -> str {
+    let out = "flowchart LR\n"
+    let indents = Vec.new<u64>()
+    let ids = Vec.new<u64>()
+    let n = 0u64
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if t.starts_with("::") { continue }
+        let ind = indent_end(ls[i])
+        while indents.len() > 0 && indents[indents.len() - 1] >= ind {
+            let _ = try indents.pop()
+            let _ = try ids.pop()
+        }
+        let (label, shape) = mind_label(t)
+        let node = match shape {
+            1 => "n${n}((\"${label}\"))",
+            2 => "n${n}{{\"${label}\"}}",
+            3 => "n${n}[\"${label}\"]",
+            _ => "n${n}(\"${label}\")",
+        }
+        if ids.len() > 0 { out.push("n${ids[ids.len() - 1]} --- ${node}\n") } else { out.push("${node}\n") }
+        indents.push(ind)
+        ids.push(n)
+        n += 1
+    }
+    if n == 0 { "" } else { out }
+}
+
+fn er_card(s: str) -> str {
+    match s {
+        "|o" | "o|" => "0..1",
+        "||" => "1",
+        "}o" | "o{" => "0..*",
+        "}|" | "|{" => "1..*",
+        _ => "",
+    }
+}
+
+fn er_to_class(ls: Vec<str>) -> str {
+    let out = "classDiagram\n"
+    let inside = false
+    let count = 0u64
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if inside {
+            if t == "}" { out.push("}\n"); inside = false; continue }
+            let (body, _) = split_once(t, "\"")
+            let w = words_of(body)
+            if w.len() >= 2 {
+                let keys = if w.len() > 2 { " [${join_range(w, 2, w.len()).replace("\n", " ")}]" } else { "" }
+                out.push("  ${w[1].replace("(", "").replace(")", "")} : ${w[0].replace("(", "").replace(")", "").replace("~", "")}${keys}\n")
+            }
+            continue
+        }
+        if t.starts_with("direction ") { out.push("${t}\n"); continue }
+        let (rel, label) = split_once(t, ":")
+        let w = words_of(rel)
+        if w.len() == 3 && w[1].len() == 6 && (has_at(w[1], 2, "--") || has_at(w[1], 2, "..")) {
+            let a = class_id(w[0])
+            let b = class_id(w[2])
+            let ca = er_card(head(w[1], 2))
+            let cb = er_card(tail(w[1], 4))
+            let lab = flow_label(label)
+            out.push("class ${a}[\"${flow_label(w[0])}\"]\nclass ${b}[\"${flow_label(w[2])}\"]\n")
+            out.push("${a} \"${ca}\" ${sub(w[1], 2, 4)} \"${cb}\" ${b}")
+            if lab.trim().len() > 0 { out.push(" : ${lab}") }
+            out.push("\n")
+            count += 1
+        } else if w.len() >= 1 {
+            let name = head(t, find_at(t, "{", 0)).trim()
+            let (id, alias) = split_once(name, "[")
+            let shown = if alias.len() > 0 { alias.replace("]", "") } else { id.clone() }
+            out.push("class ${class_id(id)}[\"${flow_label(shown)}\"]")
+            if t.ends_with("{") { out.push(" {"); inside = true }
+            out.push("\n")
+            count += 1
+        }
+    }
+    if inside { out.push("}\n") }
+    if count == 0 { "" } else { out }
+}
+
+fn git_opt(t: str, key: str) -> str {
+    let a = find_at(t, "${key}:", 0)
+    if a >= t.len() { return "" }
+    let rest = tail(t, a + key.len() + 1).trim()
+    if rest.starts_with("\"") { return sub(rest, 1, find_at(rest, "\"", 1)) }
+    let w = words_of(rest)
+    if w.len() > 0 { w[0].clone() } else { "" }
+}
+
+fn git_to_flow(ls: Vec<str>) -> str {
+    let out = "flowchart LR\n"
+    let names: Vec<str> = ["main"]
+    let heads: Vec<u64> = [0]
+    let colors: Vec<str> = ["#5b8def", "#4caf7d", "#e0a040", "#c06ad0", "#e06c75", "#40b0c0"]
+    for c in 0..colors.len() { out.push("classDef g${c} stroke:${colors[c]},stroke-width:3px\n") }
+    let cur_b = 0u64
+    let n = 0u64
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        let w = words_of(t)
+        let cmd = w[0].clone()
+        let arg = if w.len() > 1 { unquote(w[1]) } else { "" }
+        let idx = names.len()
+        for k in 0..names.len() { if names[k] == arg { idx = k } }
+        if cmd == "branch" && arg.len() > 0 {
+            if idx == names.len() {
+                names.push(arg.clone())
+                let h = heads[cur_b]
+                heads.push(h)
+            }
+            cur_b = idx
+        } else if (cmd == "checkout" || cmd == "switch") && idx < names.len() {
+            cur_b = idx
+        } else if cmd == "commit" || (cmd == "merge" && idx < names.len()) || cmd == "cherry-pick" {
+            n += 1
+            let id = git_opt(t, "id")
+            let tag = git_opt(t, "tag")
+            let label = if id.len() > 0 { id.clone() } else if cmd == "merge" { "merge ${arg}" } else { names[cur_b].clone() }
+            if tag.len() > 0 { label = "${label} (${tag})" }
+            let shape = if cmd == "merge" { "[\"${flow_label(label)}\"]" } else { "([\"${flow_label(label)}\"])" }
+            out.push("c${n}${shape}:::g${cur_b % colors.len()}\n")
+            if heads[cur_b] > 0 { out.push("c${heads[cur_b]} --> c${n}\n") }
+            if cmd == "merge" && heads[idx] > 0 && heads[idx] != heads[cur_b] { out.push("c${heads[idx]} --> c${n}\n") }
+            heads[cur_b] = n
+        }
+    }
+    if n == 0 { "" } else { out }
+}
+
+fn timeline_to_flow(ls: Vec<str>) -> str {
+    let out = "flowchart LR\n"
+    let n = 0u64
+    let e = 0u64
+    let open = false
+    let sec = 0u64
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if t.starts_with("title ") { continue }
+        if t.starts_with("section ") {
+            if open { out.push("end\n") }
+            out.push("subgraph s${sec}[\"${flow_label(tail(t, 8))}\"]\n")
+            sec += 1
+            open = true
+            continue
+        }
+        let parts = t.split(":")
+        if parts[0].trim().len() > 0 {
+            n += 1
+            out.push("t${n}[\"${flow_label(parts[0])}\"]\n")
+            if n > 1 { out.push("t${n - 1} --> t${n}\n") }
+        }
+        if n == 0 { continue }
+        for k in 1..parts.len() {
+            if parts[k].trim().len() == 0 { continue }
+            out.push("t${n} --- e${e}(\"${flow_label(parts[k])}\")\n")
+            e += 1
+        }
+    }
+    if open { out.push("end\n") }
+    if n == 0 { "" } else { out }
+}
+
+/// A flowchart or class diagram standing in for `src`, or "".
+fn chart_rewrite(src: str) -> str {
+    let ls = chart_lines(src)
+    if ls.len() < 2 || ls.len() > 400 { return "" }
+    match chart_kind(src) {
+        "mindmap" => mind_to_flow(ls),
+        "erdiagram" => er_to_class(ls),
+        "gitgraph" => git_to_flow(ls),
+        "timeline" => timeline_to_flow(ls),
+        _ => "",
+    }
+}
+
+// ---------- text charts ----------
+
+fn num_f(s: str, fallback: f64) -> f64 {
+    let v = try { std.num.parse_f64(s.trim())? } catch { _ => return fallback }
+    if v.is_finite() && v.abs() < 1.0e12 { v } else { fallback }
+}
+
+fn days_from(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy.div_floor(400)
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+const NO_DAY: f64 = -1.0e9
+
+fn parse_day(s: str) -> f64 {
+    let p = s.trim().split("-")
+    if p.len() != 3 || p[0].len() != 4 { return NO_DAY }
+    let y = parse_index(p[0], 0)
+    let m = parse_index(p[1], 0)
+    let d = parse_index(head(p[2], 2), 0)
+    if y < 1000 || m < 1 || m > 12 || d < 1 || d > 31 { return NO_DAY }
+    days_from(y.to_i64(), m.to_i64(), d.to_i64()).to_f64()
+}
+
+fn parse_span(s: str) -> f64 {
+    let t = s.trim()
+    let e = 0u64
+    while e < t.len() && (is_digit(t.byte(e).to_u32()) || t.byte(e) == 46) { e += 1 }
+    if e == 0 { return -1.0 }
+    let v = num_f(head(t, e), -1.0)
+    if v < 0.0 { return -1.0 }
+    match tail(t, e) {
+        "d" => v,
+        "w" => v * 7.0,
+        "M" => v * 30.0,
+        "y" => v * 365.0,
+        "h" => v / 24.0,
+        "m" => v / 1440.0,
+        "s" => v / 86400.0,
+        _ => -1.0,
+    }
+}
+
+fn permille(v: f64, lo: f64, hi: f64) -> u64 {
+    if hi <= lo { return 0 }
+    let x = (v - lo) / (hi - lo) * 1000.0
+    if x <= 0.0 { 0 } else if x >= 1000.0 { 1000 } else { x.round().to_u64() }
+}
+
+fn gantt_chart(ls: Vec<str>) -> Chart {
+    let c = Chart {}
+    let starts = Vec.new<f64>()
+    let ends = Vec.new<f64>()
+    let ids = Map.new<str, f64>()
+    let prev = 0.0
+    let dated = false
+    let sec = 0u64
+    let lo = 1.0e12
+    let hi = -1.0e12
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if t.starts_with("title ") { c.title = tail(t, 6).trim(); continue }
+        if t.starts_with("section ") {
+            c.rows.push(ChartRow { label: tail(t, 8).trim(), kind: 1, tone: sec })
+            starts.push(0.0)
+            ends.push(0.0)
+            sec += 1
+            continue
+        }
+        if !t.contains(":") { continue }
+        let (name, spec) = split_once(t, ":")
+        let parts = Vec.new<str>()
+        let tone = sec
+        let point = false
+        let done = false
+        for p in spec.split(",") {
+            let q = p.trim()
+            match q {
+                "done" => done = true,
+                "active" => tone = 100,
+                "crit" => tone = 101,
+                "milestone" => point = true,
+                _ => parts.push(q),
+            }
+        }
+        if done && tone < 100 { tone = 102 }
+        if parts.len() == 0 { continue }
+        let k = parts.len()
+        let id = if k >= 3 { parts[k - 3].clone() } else { "" }
+        let from = prev
+        if k >= 2 {
+            let s = parts[k - 2].clone()
+            if s.starts_with("after ") {
+                for dep in words_of(tail(s, 6)) { from = ids.lookup(dep) ?? from }
+            } else {
+                let d = parse_day(s)
+                if d > NO_DAY { from = d; dated = true }
+            }
+        }
+        let last = parts[k - 1].clone()
+        let to = parse_day(last)
+        if to <= NO_DAY {
+            let len = parse_span(last)
+            to = from + (if len < 0.0 { 1.0 } else { len })
+        }
+        if to < from { to = from }
+        if id.len() > 0 { ids.insert(id, to) }
+        prev = to
+        if from < lo { lo = from }
+        if to > hi { hi = to }
+        let len = to - from
+        let note = if len < 1.0 && len > 0.0 { "${trim_zeros(fixed_text(len * 24.0, 1, false))}h" } else { "${trim_zeros(fixed_text(len, 1, false))}d" }
+        c.rows.push(ChartRow { label: name, note: if point { "" } else { note }, tone, kind: if point { 2 } else { 0 } })
+        starts.push(from)
+        ends.push(to)
+    }
+    if hi < lo { return Chart {} }
+    if hi == lo { hi = lo + 1.0 }
+    for i in 0..c.rows.len() {
+        if c.rows[i].kind == 1 { continue }
+        c.rows[i].a = permille(starts[i], lo, hi)
+        c.rows[i].b = permille(ends[i], lo, hi)
+    }
+    if dated && lo > -700000.0 && hi < 2900000.0 {
+        c.left = civil_date(lo.to_i64())
+        c.right = civil_date(hi.to_i64())
+    }
+    c
+}
+
+fn journey_chart(ls: Vec<str>) -> Chart {
+    let c = Chart {}
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if t.starts_with("title ") { c.title = tail(t, 6).trim(); continue }
+        if t.starts_with("section ") { c.rows.push(ChartRow { label: tail(t, 8).trim(), kind: 1 }); continue }
+        let p = t.split(":")
+        if p.len() < 2 { continue }
+        let v = num_f(p[1], -1.0)
+        if v < 0.0 { continue }
+        let who = if p.len() > 2 { " ${p[2].trim()}" } else { "" }
+        c.rows.push(ChartRow { label: p[0].trim(), b: permille(v, 0.0, 5.0), note: "${p[1].trim()}/5${who}", tone: if v >= 4.0 { 1 } else if v >= 3.0 { 2 } else { 101 } })
+    }
+    c
+}
+
+fn bracket_list(s: str) -> Vec<str> {
+    let a = find_at(s, "[", 0)
+    let e = find_at(s, "]", a)
+    let out = Vec.new<str>()
+    if e >= s.len() { return out }
+    for p in sub(s, a + 1, e).split(",") { out.push(unquote(p)) }
+    out
+}
+
+fn xy_chart(ls: Vec<str>) -> Chart {
+    let c = Chart {}
+    let xs = Vec.new<str>()
+    let series = Vec.new<Vec<str>>()
+    let names = Vec.new<str>()
+    let lo = 1.0e13
+    let hi = -1.0e13
+    let fixed = false
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if t.starts_with("title ") { c.title = unquote(tail(t, 6)) } else if t.starts_with("x-axis") { xs = bracket_list(t) } else if t.starts_with("y-axis") && t.contains("-->") {
+            let (l, r) = split_once(t, "-->")
+            let w = words_of(l)
+            if w.len() > 0 {
+                lo = num_f(w[w.len() - 1], 0.0)
+                hi = num_f(r, 0.0)
+                fixed = hi > lo
+            }
+        } else if t.starts_with("bar") || t.starts_with("line") {
+            let vals = bracket_list(t)
+            if vals.len() == 0 { continue }
+            names.push(unquote(head(t, find_at(t, "[", 0))))
+            series.push(vals)
+        }
+    }
+    if series.len() == 0 { return Chart {} }
+    if !fixed {
+        lo = 0.0
+        hi = -1.0e13
+        for s in series {
+            for v in s {
+                let x = num_f(v, 0.0)
+                if x < lo { lo = x }
+                if x > hi { hi = x }
+            }
+        }
+    }
+    for k in 0..series.len() {
+        if series.len() > 1 { c.rows.push(ChartRow { label: names[k].clone(), kind: 1 }) }
+        for i in 0..series[k].len() {
+            let label = if i < xs.len() { xs[i].clone() } else { "${i + 1}" }
+            c.rows.push(ChartRow { label, b: permille(num_f(series[k][i], 0.0), lo, hi), note: series[k][i].clone(), tone: k })
+        }
+    }
+    c
+}
+
+fn list_chart(kind: str, ls: Vec<str>) -> Chart {
+    let c = Chart {}
+    for i in 1..ls.len() {
+        let t = ls[i].trim()
+        if t.starts_with("title ") { c.title = tail(t, 6).trim(); continue }
+        if kind == "quadrantchart" {
+            if t.contains("-->") {
+                let (l, r) = split_once(t, "-->")
+                c.rows.push(ChartRow { label: "${l} → ${r}", kind: 1 })
+            } else if t.starts_with("quadrant-") {
+                c.rows.push(ChartRow { label: t.clone(), kind: 3 })
+            } else {
+                let (name, spec) = split_once(t, ":")
+                let v = bracket_list(spec)
+                if v.len() == 2 {
+                    let x = num_f(v[0], 0.0)
+                    let y = num_f(v[1], 0.0)
+                    let q = if y >= 0.5 { if x >= 0.5 { 1u64 } else { 2u64 } } else if x >= 0.5 { 4u64 } else { 3u64 }
+                    c.rows.push(ChartRow { label: name, note: "Q${q}  (${v[0]}, ${v[1]})", kind: 3, tone: q })
+                }
+            }
+        } else if kind == "kanban" {
+            let a = find_at(t, "[", 0)
+            let e = find_at(t, "]", a)
+            let label = if e < t.len() { sub(t, a + 1, e) } else { t.clone() }
+            let top = indent_end(ls[i]) <= indent_end(ls[1])
+            c.rows.push(ChartRow { label, kind: if top { 1 } else { 3 } })
+        } else if kind == "sankey" || kind == "sankey-beta" {
+            let p = t.split(",")
+            if p.len() == 3 { c.rows.push(ChartRow { label: "${unquote(p[0])} → ${unquote(p[1])}", note: p[2].trim(), kind: 3 }) }
+        }
+    }
+    c
+}
+
+fn text_chart(src: str) -> Chart {
+    let ls = chart_lines(src)
+    if ls.len() < 2 || ls.len() > 500 { return Chart {} }
+    let kind = chart_kind(src)
+    match kind {
+        "gantt" => gantt_chart(ls),
+        "journey" => journey_chart(ls),
+        "xychart" | "xychart-beta" => xy_chart(ls),
+        _ => list_chart(kind, ls),
+    }
+}

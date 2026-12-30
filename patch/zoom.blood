@@ -1,0 +1,114 @@
+namespace patch.zoom
+
+const MARKER: str = "metal_titlebar_double_click_zoom"
+
+const OLD_FIELDS: str = "    bool               has_origin;
+    float              win_x;
+    float              win_y;
+"
+
+const FIELDS: str = "    bool               has_origin;
+    float              win_x;
+    float              win_y;
+    // Title-bar double-click expand/restore: saved windowed frame while filled to the screen.
+    bool               titlebar_restore_valid;
+    NSRect             titlebar_restore_frame;
+"
+
+const HELPER: str = "
+// Double-clicking the window title bar fills the visible screen; a second double-click restores.
+static bool frames_nearly_equal(NSRect a, NSRect b) {
+    return fabs(a.origin.x - b.origin.x) < 2.0 && fabs(a.origin.y - b.origin.y) < 2.0
+        && fabs(a.size.width - b.size.width) < 2.0 && fabs(a.size.height - b.size.height) < 2.0;
+}
+
+static bool metal_titlebar_double_click_zoom(UiMetalView *view, NSEvent *e) {
+    if (!view || !e || e.type != NSEventTypeLeftMouseDown || e.clickCount != 2) return false;
+    NSWindow *win = view.window;
+    if (!win || (win.styleMask & NSWindowStyleMaskFullScreen) != 0) return false;
+    {
+        BORROW_SHELL(s, view.shellHandle);
+        if (!s || s->is_panel || s->headless || !s->window || s->window != win) return false;
+        NSPoint local = [view convertPoint:e.locationInWindow fromView:nil];
+        CGFloat chrome_h = 52.0;
+        NSRect layout = win.contentLayoutRect;
+        CGFloat from_layout = view.bounds.size.height - layout.size.height;
+        if (from_layout > chrome_h) chrome_h = from_layout;
+        if (local.y < 0.0 || local.y >= chrome_h) return false;
+        // Leave traffic lights and the trailing chrome buttons to their own clicks.
+        if (local.x < 78.0 || local.x > view.bounds.size.width - 130.0) return false;
+        NSScreen *scr = win.screen ? win.screen : [NSScreen mainScreen];
+        if (!scr) return false;
+        NSRect visible = scr.visibleFrame;
+        NSRect current = win.frame;
+        bool filled = frames_nearly_equal(current, visible);
+        NSRect next = visible;
+        if (filled && s->titlebar_restore_valid) {
+            next = s->titlebar_restore_frame;
+            s->titlebar_restore_valid = false;
+        } else if (filled) {
+            [win performZoom:nil];
+            return true;
+        } else {
+            s->titlebar_restore_frame = current;
+            s->titlebar_restore_valid = true;
+        }
+        [win setFrame:next display:YES animate:YES];
+        return true;
+    }
+}
+
+"
+
+const OLD_IMPL: str = "@implementation UiMetalView
+"
+
+const OLD_MOUSE: str = "- (void)mouseDown:(NSEvent *)e {
+    [self pushNonPanelMouseDown:e button:UI_BUTTON_LEFT];
+    [super mouseDown:e];
+}
+"
+
+const NEW_MOUSE: str = "- (void)mouseDown:(NSEvent *)e {
+    [self pushNonPanelMouseDown:e button:UI_BUTTON_LEFT];
+    if (metal_titlebar_double_click_zoom(self, e)) return;
+    [super mouseDown:e];
+}
+"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let path = match std.sys.Env.arg(0) {
+        .Some(value) => value,
+        .None => ".blood/source/pkg/ui/mac/shell_mac.m",
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("missing ${path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${path}: not valid text")
+            return 1
+        },
+    }
+    if text.contains(MARKER) { return 0 }
+    if !text.contains(OLD_FIELDS) {
+        std.sys.Stdio.eprintln("${path}: missing MacShell origin fields")
+        return 1
+    }
+    if !text.contains(OLD_IMPL) {
+        std.sys.Stdio.eprintln("${path}: missing UiMetalView implementation")
+        return 1
+    }
+    if !text.contains(OLD_MOUSE) {
+        std.sys.Stdio.eprintln("${path}: missing UiMetalView mouseDown")
+        return 1
+    }
+    let next = text.replace(OLD_FIELDS, FIELDS).replace(OLD_IMPL, "${HELPER}${OLD_IMPL}").replace(OLD_MOUSE, NEW_MOUSE)
+    try { std.sys.write_text(path, next)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+test "zoom patch marker is stable" {
+    assert MARKER == "metal_titlebar_double_click_zoom"
+}

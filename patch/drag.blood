@@ -1,0 +1,313 @@
+namespace patch.drag
+
+const MARKER: str = "Files can be dragged between splits."
+
+const OLD_PANE: str = "    priv pointer_cursor: Option<ui.PointerCursor> = .None,
+}
+"
+const NEW_PANE: str = "    priv pointer_cursor: Option<ui.PointerCursor> = .None,
+    // Files can be dragged between splits.
+    files_token: str = \"\",
+}
+"
+
+const OLD_WIN: str = "    pane_capture_id: Option<PaneId> = .None,
+"
+const NEW_WIN: str = "    pane_capture_id: Option<PaneId> = .None,
+    // Files can be dragged between splits.
+    file_drag: FileDrag = FileDrag {},
+"
+
+const OLD_OSC: str = "            .OscExt(ext) => {
+                if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
+"
+const NEW_OSC: str = "            .OscExt(ext) => {
+                if !fd_on_signal(mut app, wi, pi, pane_id, ext, mux) && !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
+"
+
+const OLD_EV: str = "    let bar_h: f32 = bt_chrome_bar_height(app.wins[wi].model)
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+"
+const NEW_EV: str = "    if fd_on_event(mut app, win_id, wi, ev, mux, now_ns) {
+        return true
+    }
+    let bar_h: f32 = bt_chrome_bar_height(app.wins[wi].model)
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+"
+
+const LABEL_MARKER: str = "A label follows the pointer during a file drag."
+
+const OLD_MODEL: str = "    pending_msgs: Vec<BtMsg>,
+}
+"
+const NEW_MODEL: str = "    pending_msgs: Vec<BtMsg>,
+    // A label follows the pointer during a file drag.
+    file_drag_label: FileDragLabel = FileDragLabel {},
+}
+"
+
+const OLD_DRAW: str = "        bt_draw_toasts(m, pal, bar_h, mut v)
+"
+const NEW_DRAW: str = "        bt_draw_toasts(m, pal, bar_h, mut v)
+        fd_draw_label(m, pal, mut v)
+"
+
+const OLD_PRESENT: str = "    let any_pane_dirty: bool = false
+"
+const NEW_PRESENT: str = "    // A label follows the pointer during a file drag.
+    fd_sync_label(mut win)
+    let any_pane_dirty: bool = false
+"
+
+const SPLIT_MARKER: str = "The files toolbar can open a split."
+
+const OLD_SPLIT_WIN: str = "    file_drag: FileDrag = FileDrag {},
+"
+const NEW_SPLIT_WIN: str = "    file_drag: FileDrag = FileDrag {},
+    // The files toolbar can open a split.
+    file_split: FileSplit = FileSplit {},
+"
+
+const OLD_SPLIT: str = "    let cwd: str = bt_focused_cwd(app, win_id)
+    let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }
+"
+const NEW_SPLIT: str = "    let cwd: str = fd_split_cwd(app.wins[wi], bt_focused_cwd(app, win_id))
+    let split_cmd: str = fd_split_cmd(app.wins[wi])
+    let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }
+"
+
+const OLD_SPAWN: str = "    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(rect.w, rect.h)
+    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, \"\", true, mux, now_ns) {
+"
+const NEW_SPAWN: str = "    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(rect.w, rect.h)
+    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, split_cmd, true, mux, now_ns) {
+"
+
+const OLD_DRAIN: str = "http.HostLookup } {
+    loop {
+        let msgs: Vec<BtMsg> = match bt_find_win_idx"
+const NEW_DRAIN: str = "http.HostLookup } {
+    fd_run_split(mut app, win_id, mux, now_ns)
+    loop {
+        let msgs: Vec<BtMsg> = match bt_find_win_idx"
+
+const OLD_TRANSPORT: str = "            let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
+            let (extra_env, bash_rc) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
+"
+const NEW_TRANSPORT: str = "            // The files toolbar can open a split.
+            let open_files: bool = command == FD_SPLIT_CMD
+            let command: str = if open_files { \"\" } else { command.clone() }
+            let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
+            let (extra_env, bash_rc) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
+            if open_files { extra_env.push((\"TERMINAL_OPEN_FILES\", cwd.clone())) }
+"
+
+const MOUSE_MARKER: str = "Pixel mouse reports stay inside the cell under the pointer."
+
+const OLD_MOUSE: str = "priv fn se_encode_mouse_action(
+"
+const NEW_MOUSE: str = "// Pixel mouse reports stay inside the cell under the pointer.
+// Programs divide the reported window size by the grid and keep a whole number of
+// pixels per cell. With a fractional cell (15.9 px read as 15 px) raw coordinates
+// drift further right and down across the pane, so express them on that whole grid.
+priv fn se_mouse_px(pos: f32, cell_pt: f32, index: u64, total_px: u32, count: u64, raw: u32) -> u32 {
+    if count == 0u64 || index >= count || !(cell_pt > 0.0) { return raw }
+    let cell: u64 = total_px.to_u64() / count
+    if cell < 2u64 { return raw }
+    let frac: f32 = (pos - index.to_f32() * cell_pt) / cell_pt
+    let sub: u64 = se_to_u32_clamped(frac * cell.to_f32()).to_u64()
+    // Offset 0 reads as the previous cell in decoders that expect 1-based pixels.
+    if sub == 0u64 { sub = 1u64 }
+    if sub >= cell { sub = cell - 1u64 }
+    (index * cell + sub).to_u32()
+}
+
+priv fn se_encode_mouse_action(
+"
+
+const OLD_MOUSE_PX: str = "    let px_y: u32 = if std.f32.is_finite(y_pt) { se_to_u32_clamped((y_pt - pad_y) * scale) } else { 0u32 }
+"
+const NEW_MOUSE_PX: str = "    let px_y: u32 = if std.f32.is_finite(y_pt) { se_to_u32_clamped((y_pt - pad_y) * scale) } else { 0u32 }
+    if state.term.modes().mouse_encoding is vt.MouseEncoding.SgrPixel {
+        let grid: vt.GridSize = state.term.size()
+        let shown: Option<vt.PixelSize> = if state.reported_pixel_size is .Some(_) { state.reported_pixel_size } else { se_pixel_size(state.metrics, grid) }
+        if shown is .Some(px) {
+            px_x = se_mouse_px(x_pt - pad_x, state.metrics.cell_w, col, px.width, grid.cols, px_x)
+            px_y = se_mouse_px(y_pt - pad_y, state.metrics.cell_h, row, px.height, grid.rows, px_y)
+        }
+    }
+"
+
+const MOUSE_TEST: str = "
+test \"Pixel mouse reports stay inside the cell under the pointer.\" {
+    // 187 columns of 15.9 px: programs read each cell as 15 px.
+    let x: u32 = se_mouse_px(163.5 * 7.95, 7.95, 163u64, 2973u32, 187u64, 2599u32)
+    assert x / 15u32 == 163u32 && (x - 1u32) / 15u32 == 163u32
+    let edge: u32 = se_mouse_px(163.0 * 7.95, 7.95, 163u64, 2973u32, 187u64, 2591u32)
+    assert edge / 15u32 == 163u32 && (edge - 1u32) / 15u32 == 163u32
+    let far: u32 = se_mouse_px(5000.0, 7.95, 186u64, 2973u32, 187u64, 9999u32)
+    assert far / 15u32 == 186u32
+
+    let s: PaneState = PaneState.new(20u64, 187u64, .Dark)
+    s.set_metrics(CellMetrics { cell_w: 7.95, cell_h: 19.58, ascent: 15.0, descent: 4.0, pad_x: 0.0, pad_y: 0.0, scale_factor: 2.0 }, 13.25)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, \"\\x1b[?1003;1006;1016h\", 1u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 163u64, row: 10u64, x_pt: 163.5 * 7.95, y_pt: 10.5 * 19.58, clicks: .Single, mods: vt.KeyMods.none() }, 2u64, mut actions)
+    let sent: str = set_collect_sent(actions)
+    // Cells read as 15 by 39 px, so the middle of cell (163, 10) is near (2452, 409).
+    let parts = sent.replace(\"\\x1b[<0;\", \"\").replace(\"M\", \"\").split(\";\")
+    assert parts.len() == 2u64
+    assert (std.num.parse_u64(parts[0u64]) ?? 0u64) / 15u64 == 163u64
+    assert (std.num.parse_u64(parts[1u64]) ?? 0u64) / 39u64 == 10u64
+}
+"
+
+fn swap(text: str, old: str, new: str) -> str fails { std.NotFound } {
+    if !text.contains(old) { fail std.NotFound {} }
+    text.replace(old, new)
+}
+
+const TAIL: str = "\n// ---- appended by patch/drag.blood ----\n"
+const TESTS: str = "// ---- tests ----\n"
+
+/// Replaces any code an earlier run appended, so edits to the source take effect.
+fn with_tail(text: str, code: str) -> str {
+    let cut = text.find(TAIL) ?? text.len()
+    "${text[0..cut]}${TAIL}${code}"
+}
+
+const SSH_MARKER: str = "SSH sessions can switch to files mode."
+
+fn ssh_pairs_chrome() -> Vec<(str, str)> {
+    [
+        ("    files_token: str = \"\",\n", "    files_token: str = \"\",\n    // SSH sessions can switch to files mode.\n    ssh: SshPane = SshPane {},\n"),
+        ("    file_drag_label: FileDragLabel = FileDragLabel {},\n", "    file_drag_label: FileDragLabel = FileDragLabel {},\n    ssh_bar: bool = false,\n"),
+        ("    ConfirmCancel,\n}\n", "    ConfirmCancel,\n    ToggleSshFiles,\n}\n"),
+        ("    } else if m.top_inset > 0.0 || m.ws.tabs.len() > 1u64 {", "    } else if m.top_inset > 0.0 || m.ws.tabs.len() > 1u64 || m.ssh_bar {"),
+        ("    priv compact: bool,\n}\n", "    priv compact: bool,\n    priv ssh_mode: u8 = 0u8,\n}\n"),
+        ("        actions_width: pill_height * buttons,\n        compact,\n", "        actions_width: pill_height * buttons + ssh_button_room(m),\n        compact,\n        ssh_mode: ssh_bar_mode(m),\n"),
+        ("        ch_bar_button(mut v, \"new_tab\", pal,", "        ssh_draw_button(mut v, pal, bar.ssh_mode, size, face)\n        ch_bar_button(mut v, \"new_tab\", pal,"),
+    ]
+}
+
+fn ssh_pairs_main() -> Vec<(str, str)> {
+    [
+        ("    file_split: FileSplit = FileSplit {},\n", "    file_split: FileSplit = FileSplit {},\n    // SSH sessions can switch to files mode.\n    ssh_groups: Vec<SshGroup> = [],\n"),
+        ("            .SendBytes(bytes) => {\n                bt_send_pty_bytes(mut app, mux_id, move bytes, mux)\n", "            .SendBytes(bytes) => {\n                if from_user { ssh_note_input(mut app.wins[wi], pane_id, bytes.view_of()) }\n                bt_send_pty_bytes(mut app, mux_id, move bytes, mux)\n"),
+        ("    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }\n    bt_clear_win_pointer_state(mut app.wins[wi])\n    let removed:", "    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }\n    ssh_before_close(mut app, wi, pane_id, mux)\n    bt_clear_win_pointer_state(mut app.wins[wi])\n    let removed:"),
+        ("    let pane_ids: Vec<PaneId> = ly_close_tab(mut app.wins[wi].model.ws, tab_idx)\n", "    let pane_ids: Vec<PaneId> = ly_close_tab(mut app.wins[wi].model.ws, tab_idx)\n    ssh_close_hidden(mut app.wins[wi], mut pane_ids)\n"),
+        ("    let cwd: str = fd_split_cwd(app.wins[wi], bt_focused_cwd(app, win_id))\n    let split_cmd: str = fd_split_cmd(app.wins[wi])\n    let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }\n", "    let cwd: str = fd_split_cwd(app.wins[wi], bt_focused_cwd(app, win_id))\n    let split_cmd: str = fd_split_cmd(app.wins[wi])\n    let ssh_from = ly_active_pane(app.wins[wi].model.ws)\n    let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }\n    ssh_join_split(mut app.wins[wi], ssh_from, new_pane)\n"),
+        ("        bt_set_toast(mut app, win_id, \"Failed to start shell\", now_ns)\n        return\n    }\n    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n}\n\npriv fn bt_send_focused_input(", "        bt_set_toast(mut app, win_id, \"Failed to start shell\", now_ns)\n        return\n    }\n    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi3) { ssh_tag_split(mut app.wins[wi3], new_pane) }\n    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n}\n\npriv fn bt_send_focused_input("),
+        ("        .NewTab => bt_exec_action(", "        .ToggleSshFiles => ssh_toggle(mut app, win_id, mux, now_ns),\n        .NewTab => bt_exec_action("),
+        ("                    if exit_status.is_success() {\n", "                    ssh_on_exit(mut app, win_id, pane_id, mux)\n                    if exit_status.is_success() {\n"),
+    ]
+}
+
+fn ssh_pairs_transport() -> Vec<(str, str)> {
+    [
+        ("            let open_files: bool = command == FD_SPLIT_CMD\n            let command: str = if open_files { \"\" } else { command.clone() }\n", "            let open_files: bool = command == FD_SPLIT_CMD\n            // SSH sessions can switch to files mode.\n            let ssh_files: bool = command.starts_with(SSH_FILES_CMD)\n            let ssh_spec: str = if ssh_files { command[SSH_FILES_CMD.len()..command.len()].clone() } else { \"\" }\n            let command: str = if open_files || ssh_files { \"\" } else { command.clone() }\n"),
+        ("            if open_files { extra_env.push((\"TERMINAL_OPEN_FILES\", cwd.clone())) }\n", "            if open_files { extra_env.push((\"TERMINAL_OPEN_FILES\", cwd.clone())) }\n            if ssh_files {\n                ssh_files_env(ssh_spec, mut extra_env)\n                shell_cmd = std.sys.command(\"/bin/sh\")\n                shell_cmd.args = [\"-c\", SSH_FILES_RUN]\n            }\n"),
+        ("            if command.is_empty() && !is_win {\n", "            if command.is_empty() && !is_win && !ssh_files {\n"),
+    ]
+}
+
+const TAB_MARKER: str = "An SSH session names its tab after the destination."
+const OLD_TAB: str = "    if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {\n        // Folder name stays"
+const NEW_TAB: str = "    if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {\n        // An SSH session names its tab after the destination.\n        let remote = ssh_tab_label(m.panes[pi].ssh)\n        if !remote.is_empty() { return remote }\n        // Folder name stays"
+
+const BACK_MARKER: str = "Closing SSH files mode returns to its terminal."
+
+fn back_pairs_main() -> Vec<(str, str)> {
+    [
+        ("    let need_confirm: bool = false\n", "    // Closing SSH files mode returns to its terminal.\n    if ssh_close_pane_back(mut app, win_id, wi, pane_id, mux, now_ns) { return }\n    let need_confirm: bool = false\n"),
+        ("    let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab_idx)\n", "    if ssh_close_tab_back(mut app, win_id, wi, tab_idx, mux, now_ns) { return }\n    let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab_idx)\n"),
+    ]
+}
+
+fn swap_all(text: str, pairs: Vec<(str, str)>) -> str fails { std.NotFound } {
+    let out = text.clone()
+    if out.contains(SSH_MARKER) { return out }
+    for (old, new) in pairs { out = swap(out, old, new)? }
+    out
+}
+
+fn apply(dir: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let chrome_path = std.path.join(dir, "chrome.blood")
+    let main_path = std.path.join(dir, "main.blood")
+    let tests_path = std.path.join(dir, "main_tests.blood")
+    let chrome = std.sys.Fs.read_text(chrome_path)?
+    let main = std.sys.Fs.read_text(main_path)?
+    let tests = std.sys.Fs.read_text(tests_path)?
+    let code = std.sys.Fs.read_text(extra)?
+    let split = code.find(TESTS)?
+    if !chrome.contains(MARKER) { chrome = swap(chrome, OLD_PANE, NEW_PANE)? }
+    if !main.contains(MARKER) {
+        main = swap(main, OLD_WIN, NEW_WIN)?
+        main = swap(main, OLD_OSC, NEW_OSC)?
+        main = swap(main, OLD_EV, NEW_EV)?
+    }
+    if !chrome.contains(LABEL_MARKER) {
+        chrome = swap(chrome, OLD_MODEL, NEW_MODEL)?
+        chrome = swap(chrome, OLD_DRAW, NEW_DRAW)?
+    }
+    if !main.contains(LABEL_MARKER) { main = swap(main, OLD_PRESENT, NEW_PRESENT)? }
+    let transport_path = std.path.join(dir, "transport.blood")
+    let transport = std.sys.Fs.read_text(transport_path)?
+    if !main.contains(SPLIT_MARKER) {
+        main = swap(main, OLD_SPLIT_WIN, NEW_SPLIT_WIN)?
+        main = swap(main, OLD_SPLIT, NEW_SPLIT)?
+        main = swap(main, OLD_SPAWN, NEW_SPAWN)?
+        main = swap(main, OLD_DRAIN, NEW_DRAIN)?
+    }
+    if !transport.contains(SPLIT_MARKER) { transport = swap(transport, OLD_TRANSPORT, NEW_TRANSPORT)? }
+    chrome = swap_all(chrome, ssh_pairs_chrome())?
+    main = swap_all(main, ssh_pairs_main())?
+    if !main.contains(BACK_MARKER) {
+        for (old, new) in back_pairs_main() { main = swap(main, old, new)? }
+    }
+    transport = swap_all(transport, ssh_pairs_transport())?
+    if !chrome.contains(TAB_MARKER) {
+        chrome = swap(chrome, OLD_TAB, NEW_TAB)?
+        chrome = swap(chrome, "    ssh_bar: bool = false,\n", "    ssh_bar: bool = false,\n    ssh_titled: bool = false,\n")?
+    }
+    std.sys.write_text(transport_path, transport)?
+    // `dir` is `<source>/apps/bterm`.
+    let session_dir = std.path.join(dir, "../../pkg/ui/terminal")
+    let session_path = std.path.join(session_dir, "session.blood")
+    let session = std.sys.Fs.read_text(session_path)?
+    if !session.contains(MOUSE_MARKER) {
+        session = swap(session, OLD_MOUSE, NEW_MOUSE)?
+        session = swap(session, OLD_MOUSE_PX, NEW_MOUSE_PX)?
+        std.sys.write_text(session_path, session)?
+    }
+    let session_tests_path = std.path.join(session_dir, "session_tests.blood")
+    let session_tests = std.sys.Fs.read_text(session_tests_path)?
+    std.sys.write_text(session_tests_path, with_tail(session_tests, MOUSE_TEST))?
+    // Next only compiles the files listed in its package, so append to those.
+    std.sys.write_text(chrome_path, chrome)?
+    std.sys.write_text(main_path, with_tail(main, code[0..split]))?
+    std.sys.write_text(tests_path, with_tail(tests, code[split..code.len()]))?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let dir = std.sys.Env.arg(0) ?? ".blood/source/apps/bterm"
+    let extra = std.sys.Env.arg(1) ?? "patch/files_drag.blood.inc"
+    try { apply(dir, extra)?; 0 } catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("${dir}: missing drag and drop anchors")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("${dir}: cannot apply drag and drop patch")
+            1
+        },
+    }
+}
+
+test "drag patch swaps known anchors" {
+    assert (swap("a b", "b", "c") ?? "") == "a c"
+    assert (swap("a b", "x", "c") ?? "missing") == "missing"
+}

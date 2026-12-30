@@ -1,0 +1,722 @@
+namespace view
+
+@derive(std.Eq, Copy)
+enum MKind { Excl, Incl, Line }
+
+@derive(Copy)
+struct Motion {
+    ok: bool = false,
+    to: Pos = Pos {},
+    kind: MKind = .Excl,
+    jump: bool = false,
+    vert: bool = false,
+    eol: bool = false,
+}
+
+fn mv(to: Pos, kind: MKind) -> Motion { Motion { ok: true, to, kind } }
+fn mjump(to: Pos, kind: MKind) -> Motion { Motion { ok: true, to, kind, jump: true } }
+
+// ---------- walking ----------
+
+fn fwd1(ed: Editor, p: Pos) -> Pos {
+    if p.c < llen(ed, p.r) { return after_ch(ed, p) }
+    if p.r < last_row(ed) { return pos(p.r + 1, 0) }
+    p
+}
+
+fn back1(ed: Editor, p: Pos) -> Pos {
+    if p.c > 0 { return pos(p.r, pv(ed.lines[p.r], p.c)) }
+    if p.r > 0 { return pos(p.r - 1, llen(ed, p.r - 1)) }
+    p
+}
+
+fn at_eol(ed: Editor, p: Pos) -> bool { p.c >= llen(ed, p.r) }
+
+fn cls(c: u32, big: bool) -> u64 {
+    if c == 0 || is_blank(c) { return 0 }
+    if big || is_word(c) { return 2 }
+    1
+}
+
+fn pcls(ed: Editor, p: Pos, big: bool) -> u64 { cls(cat(ed, p), big) }
+
+fn word_fwd(ed: Editor, start: Pos, big: bool, stop_eol: bool) -> Pos {
+    let p = start
+    let k = pcls(ed, p, big)
+    if k != 0 {
+        while pcls(ed, p, big) == k { p = after_ch(ed, p) }
+    } else if at_eol(ed, p) {
+        let q = fwd1(ed, p)
+        if q == p { return p }
+        p = q
+        if llen(ed, p.r) == 0 { return p }
+    }
+    loop {
+        if pcls(ed, p, big) != 0 { return p }
+        if at_eol(ed, p) {
+            if stop_eol { return p }
+            let q = fwd1(ed, p)
+            if q == p { return p }
+            p = q
+            if llen(ed, p.r) == 0 { return p }
+        } else {
+            p = after_ch(ed, p)
+        }
+    }
+}
+
+fn word_end(ed: Editor, start: Pos, big: bool) -> Pos {
+    let p = fwd1(ed, start)
+    if p == start { return p }
+    while pcls(ed, p, big) == 0 {
+        let q = fwd1(ed, p)
+        if q == p { return p }
+        p = q
+    }
+    let k = pcls(ed, p, big)
+    loop {
+        let q = after_ch(ed, p)
+        if pcls(ed, q, big) != k { return p }
+        p = q
+    }
+}
+
+fn word_back(ed: Editor, start: Pos, big: bool) -> Pos {
+    let p = back1(ed, start)
+    while pcls(ed, p, big) == 0 {
+        if llen(ed, p.r) == 0 && p != start { return p }
+        let q = back1(ed, p)
+        if q == p { return p }
+        p = q
+    }
+    let k = pcls(ed, p, big)
+    while p.c > 0 {
+        let q = back1(ed, p)
+        if pcls(ed, q, big) != k { break }
+        p = q
+    }
+    p
+}
+
+fn word_end_back(ed: Editor, start: Pos, big: bool) -> Pos {
+    let p = start
+    let k = pcls(ed, p, big)
+    if k != 0 {
+        while pcls(ed, p, big) == k {
+            let q = back1(ed, p)
+            if q == p { return p }
+            p = q
+        }
+    } else {
+        p = back1(ed, p)
+    }
+    while pcls(ed, p, big) == 0 {
+        if llen(ed, p.r) == 0 && p != start { return p }
+        let q = back1(ed, p)
+        if q == p { return p }
+        p = q
+    }
+    p
+}
+
+// ---------- characters and brackets ----------
+
+fn find_in_line(ed: Editor, from: Pos, kind: u32, ch: u32, count: u64, again: bool) -> Option<Pos> {
+    let l = ed.lines[from.r]
+    let forward = kind == 102 || kind == 116
+    let till = kind == 116 || kind == 84
+    let c = from.c
+    if again && till && count == 1 { c = if forward { nx(l, c) } else { pv(l, c) } }
+    let left = count
+    loop {
+        if forward {
+            c = nx(l, c)
+            if c >= l.len() { return .None }
+        } else {
+            if c == 0 { return .None }
+            c = pv(l, c)
+        }
+        if cp_at(l, c) == ch {
+            left -= 1
+            if left == 0 { break }
+        }
+    }
+    if till { c = if forward { pv(l, c) } else { nx(l, c) } }
+    .Some(pos(from.r, c))
+}
+
+fn pair_of(c: u32) -> u32 {
+    if c == 40 { return 41 }
+    if c == 41 { return 40 }
+    if c == 91 { return 93 }
+    if c == 93 { return 91 }
+    if c == 123 { return 125 }
+    if c == 125 { return 123 }
+    if c == 60 { return 62 }
+    if c == 62 { return 60 }
+    0
+}
+
+fn is_open(c: u32) -> bool { c == 40 || c == 91 || c == 123 || c == 60 }
+
+/// Scans from `from` (exclusive) for the unmatched `open`/`close` bracket.
+fn scan_bracket(ed: Editor, from: Pos, open: u32, close: u32, forward: bool, limit: u64) -> Option<Pos> {
+    let depth = 0u64
+    let r = from.r
+    let c = from.c
+    let steps = 0u64
+    loop {
+        steps += 1
+        if steps > limit { return .None }
+        if forward {
+            if c >= llen(ed, r) {
+                if r >= last_row(ed) { return .None }
+                r += 1
+                c = 0
+                if llen(ed, r) == 0 { continue }
+            } else {
+                c = nx(ed.lines[r], c)
+                if c >= llen(ed, r) { continue }
+            }
+        } else {
+            if c == 0 {
+                if r == 0 { return .None }
+                r -= 1
+                c = llen(ed, r)
+                continue
+            }
+            c = pv(ed.lines[r], c)
+        }
+        let b = ed.lines[r].byte(c).to_u32()
+        let same = if forward { open } else { close }
+        let other = if forward { close } else { open }
+        if b == same { depth += 1 } else if b == other {
+            if depth == 0 { return .Some(pos(r, c)) }
+            depth -= 1
+        }
+    }
+}
+
+fn match_bracket(ed: Editor, p: Pos, limit: u64) -> Option<Pos> {
+    let c = cat(ed, p)
+    if c == 60 || c == 62 || pair_of(c) == 0 { return .None }
+    if is_open(c) { scan_bracket(ed, p, c, pair_of(c), true, limit) } else { scan_bracket(ed, p, pair_of(c), c, false, limit) }
+}
+
+// ---------- paragraphs and sentences ----------
+
+fn empty_row(ed: Editor, r: u64) -> bool { llen(ed, r) == 0 }
+
+fn para_fwd(ed: Editor, r0: u64, count: u64) -> Pos {
+    let r = r0
+    for _ in 0..count {
+        while r < last_row(ed) && empty_row(ed, r) { r += 1 }
+        while r < last_row(ed) && !empty_row(ed, r) { r += 1 }
+    }
+    if empty_row(ed, r) { pos(r, 0) } else { pos(r, llen(ed, r)) }
+}
+
+fn para_back(ed: Editor, r0: u64, count: u64) -> Pos {
+    let r = r0
+    for _ in 0..count {
+        while r > 0 && empty_row(ed, r) { r -= 1 }
+        while r > 0 && !empty_row(ed, r) { r -= 1 }
+    }
+    pos(r, 0)
+}
+
+/// Start positions of every sentence near row `around`.
+fn sentence_starts(ed: Editor, around: u64) -> Vec<Pos> {
+    let lo = around
+    while lo > 0 && around - lo < 200 && !empty_row(ed, lo - 1) { lo -= 1 }
+    if lo > 0 { lo -= 1 }
+    let hi = around
+    while hi < last_row(ed) && hi - around < 200 && !empty_row(ed, hi + 1) { hi += 1 }
+    if hi < last_row(ed) { hi += 1 }
+    let out = Vec.new<Pos>()
+    let want = true
+    let ended = false
+    for r in lo..=hi {
+        if empty_row(ed, r) {
+            out.push(pos(r, 0))
+            want = true
+            ended = false
+            continue
+        }
+        let l = ed.lines[r]
+        let c = 0u64
+        while c < l.len() {
+            let ch = cp_at(l, c)
+            if is_blank(ch) {
+                if ended { want = true; ended = false }
+            } else {
+                if want { out.push(pos(r, c)); want = false }
+                if ch == 46 || ch == 33 || ch == 63 { ended = true } else if !(ended && (ch == 41 || ch == 93 || ch == 34 || ch == 39)) { ended = false }
+            }
+            c = nx(l, c)
+        }
+        if ended { want = true; ended = false }
+    }
+    out
+}
+
+fn sentence_move(ed: Editor, from: Pos, forward: bool, count: u64) -> Pos {
+    let p = from
+    for _ in 0..count {
+        let starts = sentence_starts(ed, p.r)
+        let found = false
+        if forward {
+            for s in starts {
+                if before(p, s) { p = s; found = true; break }
+            }
+            if !found { return pos(last_row(ed), llen(ed, last_row(ed))) }
+        } else {
+            let i = starts.len()
+            while i > 0 {
+                i -= 1
+                if before(starts[i], p) { p = starts[i]; found = true; break }
+            }
+            if !found { return pos(0, 0) }
+        }
+    }
+    p
+}
+
+// ---------- motion dispatch ----------
+
+fn last_nonblank(ed: Editor, r: u64) -> u64 {
+    let l = ed.lines[r]
+    let e = l.trim_end_view().len()
+    pv(l, e)
+}
+
+fn vert_motion(ed: Editor, r: u64) -> Motion {
+    Motion { ok: true, to: pos(r, bcol(ed, r, ed.want)), kind: .Line, vert: true }
+}
+
+fn repeat_word(ed: Editor, from: Pos, k: u32, count: u64, op: u32) -> Pos {
+    let p = from
+    let big = is_upper(k)
+    let key = lower_c(k)
+    for i in 0..count {
+        let q = if key == 119 { word_fwd(ed, p, big, op != 0 && i + 1 == count) } else if key == 101 { word_end(ed, p, big) } else if key == 98 { word_back(ed, p, big) } else { word_end_back(ed, p, big) }
+        if q == p { break }
+        p = q
+    }
+    p
+}
+
+/// Resolves a motion key. `prefix` is `g`, `f`, `'`, and so on; `raw` is the count or 0.
+fn motion(mut ed: Editor, prefix: u32, k: u32, raw: u64, op: u32) -> Motion {
+    let n = umax(raw, 1)
+    let p = cur(ed)
+    let none = Motion {}
+    if prefix == 102 || prefix == 70 || prefix == 116 || prefix == 84 {
+        ed.find_kind = prefix
+        ed.find_ch = k
+        return char_motion(ed, prefix, k, n, false)
+    }
+    if prefix == 39 || prefix == 96 {
+        let .Some(m) = mark_get(ed, k) else {
+            oops(mut ed, "Mark not set")
+            return none
+        }
+        if prefix == 39 { return mjump(pos(m.r, fnb(ed, m.r)), .Line) }
+        return mjump(m, .Excl)
+    }
+    if prefix == 103 {
+        if k == 103 {
+            let r = umin(sat(n, 1), last_row(ed))
+            return mjump(pos(r, fnb(ed, r)), .Line)
+        }
+        if k == 101 { return mv(repeat_word(ed, p, 120, n, op), .Incl) }
+        if k == 69 { return mv(repeat_word(ed, p, 88, n, op), .Incl) }
+        if k == 95 {
+            let r = umin(p.r + n - 1, last_row(ed))
+            return mv(pos(r, last_nonblank(ed, r)), .Incl)
+        }
+        if k == 106 { return motion(mut ed, 0, 106, raw, op) }
+        if k == 107 { return motion(mut ed, 0, 107, raw, op) }
+        if k == 48 || k == 94 || k == 36 { return motion(mut ed, 0, k, raw, op) }
+        if k == 109 { return mv(pos(p.r, bcol(ed, p.r, ed.hscroll + ed.view_cols / 2)), .Excl) }
+        return none
+    }
+    if prefix != 0 { return none }
+    let l = ed.lines[p.r].clone()
+    if k == 104 || k == terminal.KEY_LEFT || k == terminal.KEY_BACKSPACE || k == ctrl(104) {
+        if p.c == 0 { return none }
+        let c = p.c
+        for _ in 0..n { c = pv(l, c) }
+        return mv(pos(p.r, c), .Excl)
+    }
+    if k == 108 || k == terminal.KEY_RIGHT {
+        if p.c >= l.len() { return none }
+        let c = p.c
+        for _ in 0..n { c = nx(l, c) }
+        if op == 0 && c >= l.len() && c == nx(l, p.c) && n >= 1 && pv(l, l.len()) == p.c { return none }
+        return mv(pos(p.r, c), .Excl)
+    }
+    if k == 106 || k == terminal.KEY_DOWN || k == ctrl(110) || k == ctrl(106) {
+        if p.r >= last_row(ed) { return none }
+        return vert_motion(ed, umin(p.r + n, last_row(ed)))
+    }
+    if k == 107 || k == terminal.KEY_UP || k == ctrl(112) {
+        if p.r == 0 { return none }
+        return vert_motion(ed, sat(p.r, n))
+    }
+    if k == 43 || k == terminal.KEY_ENTER {
+        if p.r >= last_row(ed) { return none }
+        let r = umin(p.r + n, last_row(ed))
+        return mv(pos(r, fnb(ed, r)), .Line)
+    }
+    if k == 45 {
+        if p.r == 0 { return none }
+        let r = sat(p.r, n)
+        return mv(pos(r, fnb(ed, r)), .Line)
+    }
+    if k == 95 {
+        let r = umin(p.r + n - 1, last_row(ed))
+        return mv(pos(r, fnb(ed, r)), .Line)
+    }
+    if k == 119 || k == 87 {
+        if op == OP_CHANGE && pcls(ed, p, false) != 0 {
+            // cw acts like ce, without skipping a one-letter word.
+            let big = k == 87
+            let q = p
+            let kk = pcls(ed, q, big)
+            while pcls(ed, after_ch(ed, q), big) == kk { q = after_ch(ed, q) }
+            if n > 1 { q = repeat_word(ed, q, if big { 69 } else { 101 }, n - 1, op) }
+            return mv(q, .Incl)
+        }
+        let q = repeat_word(ed, p, k, n, op)
+        if q == p { return none }
+        return mv(q, .Excl)
+    }
+    if k == 101 || k == 69 {
+        let q = repeat_word(ed, p, k, n, op)
+        if q == p { return none }
+        return mv(q, .Incl)
+    }
+    if k == 98 || k == 66 {
+        let q = repeat_word(ed, p, k, n, op)
+        if q == p { return none }
+        return mv(q, .Excl)
+    }
+    if k == 48 || k == terminal.KEY_HOME { return mv(pos(p.r, 0), .Excl) }
+    if k == 94 { return mv(pos(p.r, fnb(ed, p.r)), .Excl) }
+    if k == 36 || k == terminal.KEY_END {
+        let r = umin(p.r + n - 1, last_row(ed))
+        return Motion { ok: true, to: pos(r, pv(ed.lines[r], llen(ed, r))), kind: .Incl, eol: true }
+    }
+    if k == 124 { return mv(pos(p.r, bcol(ed, p.r, n - 1)), .Excl) }
+    if k == 71 {
+        let r = if raw == 0 { last_row(ed) } else { umin(raw - 1, last_row(ed)) }
+        return mjump(pos(r, fnb(ed, r)), .Line)
+    }
+    if k == 59 || k == 44 {
+        if ed.find_kind == 0 { return none }
+        let kind = ed.find_kind
+        if k == 44 { kind = if is_upper(kind) { kind + 32 } else { kind - 32 } }
+        return char_motion(ed, kind, ed.find_ch, n, true)
+    }
+    if k == 37 {
+        if raw > 0 {
+            let r = sat((umin(raw, 100) * nlines(ed) + 99) / 100, 1)
+            return mjump(pos(r, fnb(ed, r)), .Line)
+        }
+        let c = p.c
+        while c < l.len() {
+            let ch = cp_at(l, c)
+            if ch != 60 && ch != 62 && pair_of(ch) != 0 {
+                let .Some(m) = match_bracket(ed, pos(p.r, c), 2000000) else { return none }
+                return mjump(m, .Incl)
+            }
+            c = nx(l, c)
+        }
+        return none
+    }
+    if k == 125 { return mjump(para_fwd(ed, p.r, n), .Excl) }
+    if k == 123 { return mjump(para_back(ed, p.r, n), .Excl) }
+    if k == 41 { return mjump(sentence_move(ed, p, true, n), .Excl) }
+    if k == 40 { return mjump(sentence_move(ed, p, false, n), .Excl) }
+    if k == 72 || k == 77 || k == 76 {
+        let top = umin(ed.scroll, last_row(ed))
+        let bottom = umin(ed.scroll + sat(ed.view_rows, 1), last_row(ed))
+        let margin = umin(ed.opts.scrolloff, sat(ed.view_rows, 1) / 2)
+        let r = top + (bottom - top) / 2
+        if k == 72 { r = umin(top + umax(n - 1, if top > 0 { margin } else { 0 }), bottom) }
+        if k == 76 { r = umax(sat(bottom, umax(n - 1, if bottom < last_row(ed) { margin } else { 0 })), top) }
+        return mjump(pos(r, fnb(ed, r)), .Line)
+    }
+    if k == 110 || k == 78 {
+        let back = if k == 110 { ed.search_back } else { !ed.search_back }
+        let .Some(t) = search_target(mut ed, p, back, n) else { return none }
+        return mjump(t, .Excl)
+    }
+    if k == 42 || k == 35 {
+        let c = p.c
+        while c < l.len() && !is_word(cp_at(l, c)) { c = nx(l, c) }
+        if c >= l.len() {
+            oops(mut ed, "No word under cursor")
+            return none
+        }
+        let (a, b) = word_bounds(l, c)
+        let pat = "\\<${l[a..b]}\\>"
+        begin_vim_search(mut ed, pat, k == 35)
+        let .Some(t) = search_target(mut ed, pos(p.r, a), k == 35, n) else { return none }
+        return mjump(t, .Excl)
+    }
+    none
+}
+
+fn char_motion(ed: Editor, kind: u32, ch: u32, n: u64, again: bool) -> Motion {
+    let .Some(t) = find_in_line(ed, cur(ed), kind, ch, n, again) else { return Motion {} }
+    mv(t, if is_lower(kind) { .Incl } else { .Excl })
+}
+
+fn word_bounds(l: str, c: u64) -> (u64, u64) {
+    let k = cls(cp_at(l, c), false)
+    let a = c
+    while a > 0 && cls(cp_at(l, pv(l, a)), false) == k { a = pv(l, a) }
+    let b = c
+    while b < l.len() && cls(cp_at(l, b), false) == k { b = nx(l, b) }
+    (a, b)
+}
+
+fn motion_region(ed: Editor, from: Pos, m: Motion, op: u32) -> Region {
+    let a = if before(m.to, from) { m.to } else { from }
+    let b = if before(m.to, from) { from } else { m.to }
+    match m.kind {
+        .Line => lines_region(a.r, b.r),
+        .Incl => chars_region(a, after_ch(ed, b)),
+        .Excl => {
+            if b.r > a.r && b.c == 0 {
+                // Vim's exclusive-linewise rule.
+                let end = pos(b.r - 1, llen(ed, b.r - 1))
+                if a.c <= fnb(ed, a.r) && op != 0 { return lines_region(a.r, b.r - 1) }
+                return chars_region(a, end)
+            }
+            chars_region(a, b)
+        },
+    }
+}
+
+// ---------- text objects ----------
+
+fn text_object(ed: Editor, p: Pos, k: u32, inner: bool, count: u64) -> Option<Region> {
+    if k == 119 || k == 87 { return obj_word(ed, p, k == 87, inner, count) }
+    if k == 34 || k == 39 || k == 96 { return obj_quote(ed, p, k, inner) }
+    if k == 40 || k == 41 || k == 98 { return obj_pair(ed, p, 40, inner, count) }
+    if k == 91 || k == 93 { return obj_pair(ed, p, 91, inner, count) }
+    if k == 123 || k == 125 || k == 66 { return obj_pair(ed, p, 123, inner, count) }
+    if k == 60 || k == 62 { return obj_pair(ed, p, 60, inner, count) }
+    if k == 112 { return .Some(obj_para(ed, p.r, inner, count)) }
+    if k == 115 { return obj_sentence(ed, p, inner) }
+    if k == 116 { return obj_tag(ed, p, inner, count) }
+    .None
+}
+
+fn run_end(l: str, c: u64, big: bool) -> u64 {
+    let k = cls(cp_at(l, c), big)
+    let b = c
+    while b < l.len() && cls(cp_at(l, b), big) == k { b = nx(l, b) }
+    b
+}
+
+fn run_start(l: str, c: u64, big: bool) -> u64 {
+    let k = cls(cp_at(l, c), big)
+    let a = c
+    while a > 0 && cls(cp_at(l, pv(l, a)), big) == k { a = pv(l, a) }
+    a
+}
+
+fn obj_word(ed: Editor, p: Pos, big: bool, inner: bool, count: u64) -> Option<Region> {
+    let l = ed.lines[p.r]
+    if l.len() == 0 { return .None }
+    let c = umin(p.c, pv(l, l.len()))
+    let a = run_start(l, c, big)
+    let b = run_end(l, c, big)
+    let on_space = cls(cp_at(l, c), big) == 0
+    if inner {
+        for _ in 1..count { b = run_end(l, b, big) }
+    } else {
+        for i in 0..count {
+            if i > 0 { b = run_end(l, b, big) }
+            if b < l.len() && (on_space || cls(cp_at(l, b), big) == 0) {
+                b = run_end(l, b, big)
+            } else if i == 0 && !on_space && a > 0 && cls(cp_at(l, pv(l, a)), big) == 0 {
+                let s = run_start(l, pv(l, a), big)
+                if s > 0 { a = s }
+            }
+        }
+    }
+    .Some(chars_region(pos(p.r, a), pos(p.r, b)))
+}
+
+fn obj_quote(ed: Editor, p: Pos, q: u32, inner: bool) -> Option<Region> {
+    let l = ed.lines[p.r]
+    let qs = Vec.new<u64>()
+    let i = 0u64
+    while i < l.len() {
+        let b = l.byte(i).to_u32()
+        if b == 92 { i += 2; continue }
+        if b == q { qs.push(i) }
+        i += 1
+    }
+    let j = 0u64
+    while j + 1 < qs.len() {
+        let a = qs[j]
+        let b = qs[j + 1]
+        if p.c <= b {
+            if inner { return .Some(chars_region(pos(p.r, a + 1), pos(p.r, b))) }
+            let e = b + 1
+            while e < l.len() && is_blank(cp_at(l, e)) { e += 1 }
+            let s = a
+            if e == b + 1 {
+                while s > 0 && is_blank(cp_at(l, s - 1)) { s -= 1 }
+            }
+            return .Some(chars_region(pos(p.r, s), pos(p.r, e)))
+        }
+        j += 2
+    }
+    .None
+}
+
+fn obj_pair(ed: Editor, p: Pos, open: u32, inner: bool, count: u64) -> Option<Region> {
+    let close = pair_of(open)
+    let lim = 2000000u64
+    let c = cat(ed, p)
+    let a = p
+    if c == close {
+        let .Some(o) = scan_bracket(ed, p, open, close, false, lim) else { return .None }
+        a = o
+    } else if c != open {
+        let .Some(o) = scan_bracket(ed, p, open, close, false, lim) else { return .None }
+        a = o
+    }
+    for _ in 1..count {
+        let .Some(o) = scan_bracket(ed, a, open, close, false, lim) else { return .None }
+        a = o
+    }
+    let .Some(b) = scan_bracket(ed, a, open, close, true, lim) else { return .None }
+    if !inner { return .Some(chars_region(a, after_ch(ed, b))) }
+    let s = after_ch(ed, a)
+    let e = b
+    if b.r > a.r && blank_line(tail(ed.lines[a.r], s.c)) {
+        s = pos(a.r + 1, 0)
+        if b.c <= fnb(ed, b.r) {
+            if s.r == b.r { return .Some(chars_region(s, s)) }
+            return .Some(lines_region(s.r, b.r - 1))
+        }
+    } else if b.r > a.r && b.c <= fnb(ed, b.r) {
+        e = pos(b.r - 1, llen(ed, b.r - 1))
+    }
+    .Some(chars_region(s, e))
+}
+
+fn para_end(ed: Editor, r0: u64) -> u64 {
+    let e = empty_row(ed, r0)
+    let r = r0
+    while r < last_row(ed) && empty_row(ed, r + 1) == e { r += 1 }
+    r
+}
+
+fn obj_para(ed: Editor, r: u64, inner: bool, count: u64) -> Region {
+    let e = empty_row(ed, r)
+    let a = r
+    while a > 0 && empty_row(ed, a - 1) == e { a -= 1 }
+    let b = para_end(ed, r)
+    let steps = if inner { count - 1 } else { count * 2 - 1 }
+    let done = 0u64
+    while done < steps && b < last_row(ed) {
+        b = para_end(ed, b + 1)
+        done += 1
+    }
+    if !inner && done < steps && !e && a > 0 {
+        a -= 1
+        while a > 0 && empty_row(ed, a - 1) { a -= 1 }
+    }
+    lines_region(a, b)
+}
+
+fn obj_sentence(ed: Editor, p: Pos, inner: bool) -> Option<Region> {
+    if empty_row(ed, p.r) { return .None }
+    let starts = sentence_starts(ed, p.r)
+    let a = p
+    let e = pos(last_row(ed), llen(ed, last_row(ed)))
+    for s in starts {
+        if before(p, s) { e = s; break }
+        a = s
+    }
+    let stop = e
+    while before(a, stop) && pcls(ed, back1(ed, stop), true) == 0 { stop = back1(ed, stop) }
+    if inner { return .Some(chars_region(a, stop)) }
+    let t = stop
+    while !at_eol(ed, t) && is_blank(cat(ed, t)) { t = after_ch(ed, t) }
+    .Some(chars_region(a, t))
+}
+
+struct Tag {
+    name: str,
+    a: Pos,
+    b: Pos,
+}
+
+fn obj_tag(ed: Editor, p: Pos, inner: bool, count: u64) -> Option<Region> {
+    let lo = sat(p.r, 2000)
+    let hi = umin(p.r + 2000, last_row(ed))
+    let stack = Vec.new<Tag>()
+    let left = count
+    for r in lo..=hi {
+        let l = ed.lines[r]
+        let i = 0u64
+        while i < l.len() {
+            if l.byte(i) != 60 { i += 1; continue }
+            let closing = i + 1 < l.len() && l.byte(i + 1) == 47
+            let s = if closing { i + 2 } else { i + 1 }
+            let e = s
+            while e < l.len() && (is_word(cp_at(l, e)) || l.byte(e) == 45 || l.byte(e) == 58 || l.byte(e) == 46) { e = nx(l, e) }
+            if e == s { i += 1; continue }
+            let name = l[s..e].clone()
+            // find the closing '>'
+            let er = r
+            let ec = e
+            let ok = false
+            while er <= hi && er < r + 20 {
+                let at = ed.lines[er].find_from(">", ec) ?? llen(ed, er)
+                if at < llen(ed, er) { ec = at; ok = true; break }
+                er += 1
+                ec = 0
+            }
+            if !ok { i += 1; continue }
+            let start = pos(r, i)
+            let end = pos(er, ec + 1)
+            let selfclose = ec > 0 && ed.lines[er].byte(ec - 1) == 47
+            if closing {
+                let j = stack.len()
+                while j > 0 {
+                    j -= 1
+                    if stack[j].name == name {
+                        let t = stack[j].clone()
+                        stack.truncate(j)
+                        if !before(p, t.a) && before(p, end) {
+                            left -= 1
+                            if left == 0 {
+                                if !inner { return .Some(chars_region(t.a, end)) }
+                                if start.r > t.b.r + 1 && blank_line(tail(ed.lines[t.b.r], t.b.c)) && start.c <= fnb(ed, start.r) {
+                                    return .Some(lines_region(t.b.r + 1, start.r - 1))
+                                }
+                                return .Some(chars_region(t.b, start))
+                            }
+                        }
+                        break
+                    }
+                }
+            } else if !selfclose {
+                stack.push(Tag { name, a: start, b: end })
+            }
+            i = if er == r { ec + 1 } else { l.len() }
+        }
+    }
+    .None
+}

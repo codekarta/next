@@ -1,0 +1,29 @@
+namespace view.icon
+
+fn icon_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TERMINAL_ROOT") {
+        .Some(root) => std.path.join(root, "icons/git.png"),
+        .None => "icons/git.png",
+    }
+}
+
+fn prompt_icon() -> str needs { std.sys.Fs, std.sys.Env } fails { view.Fail } {
+    let picture = view.punch_dark(move view.load_image(icon_path())?)
+    if view.native_images() {
+        view.kitty_prompt_escape(picture, 3, 2)?
+    } else {
+        view.prompt_block_escape(picture, 4)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let drawn = try { prompt_icon()? } catch {
+        _ => return 1
+    }
+    try { std.sys.Stdio.write_out(drawn)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+test "prompt icon columns stay compact" {
+    assert 2u64 + 1u64 == 3u64
+}

@@ -1,0 +1,38 @@
+namespace view
+
+fn peek_of(dir: str, name: str, data: Vec<u8>, page: u64, id: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, MdFont } {
+    let path = std.path.join(dir, name)
+    let ask = PeekAsk { dir: dir.clone(), cols: 40, rows: 20, page, cell_w: 8, cell_h: 16, image_id: id, path: path.clone() }
+    try {
+        std.sys.Fs.write(path, data)?
+        std.text.from_utf8_lossy(peek_build(ask)?)
+    } catch { _ => "failed" }
+}
+
+test "side previews cover text, sheets, pages, and binaries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, PdfDraw, MdFont } {
+        let tmp = std.r#test.TempDir.with_prefix("view-peek-test")?
+        let dir = std.r#test.TempDir.path(tmp)
+        let text = peek_of(dir, "a.txt", std.bytes.of_str("hello\n\tworld\n"), 0, 0)
+        let empty = peek_of(dir, "e.txt", [], 0, 0)
+        let blob = peek_of(dir, "b.dat", [0u8, 1u8, 2u8, 3u8], 0, 0)
+        let md = peek_of(dir, "m.md", std.bytes.of_str("# Title\n\nbody\n"), 0, 0)
+        let csv = peek_of(dir, "c.csv", std.bytes.of_str("name,qty\npear,3\n"), 0, 0)
+        let book = peek_of(dir, "w.xlsx", try { full_xlsx()? } catch { _ => [] }, 0, 0)
+        let blocks = peek_of(dir, "p.pdf", draw_sample_pdf(), 0, 0)
+        let kitty = peek_of(dir, "p.pdf", draw_sample_pdf(), 9, 77)
+        let doc = peek_of(dir, "d.docx", try { full_docx()? } catch { _ => [] }, 0, 0)
+        let converts = office_tool().len() > 0
+        let cached = file_there(std.path.join(dir, "pages.pdf"))
+        std.r#test.TempDir.close(move tmp)?
+        assert text == "text 0 1 \nhello\n    world\n"
+        assert empty.starts_with("note ")
+        assert blob.starts_with("note ") && blob.contains("No preview")
+        assert md.starts_with("rich ") && md.contains("Title") && !md.contains("\u{1b}")
+        assert csv.starts_with("table 0 1 ") && csv.contains("pear")
+        assert book.starts_with("table 0 ")
+        assert blocks.starts_with("blocks ") && blocks.contains("Page 1 of 1")
+        assert kitty.starts_with("kitty ") && kitty.contains("a=T,U=1") && kitty.contains("i=77")
+        if converts { assert doc.starts_with("blocks ") && cached } else { assert doc.starts_with("text ") }
+    }
+}

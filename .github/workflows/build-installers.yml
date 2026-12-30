@@ -1,0 +1,59 @@
+name: Build installers
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  # A manual run builds installers as artifacts without publishing anything.
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        default: 0.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build-${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos
+            runner: macos-15
+          - os: linux
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check version
+        run: sh .github/release.sh next patch "$VERSION"
+      - name: Install build tools
+        run: sh packaging/setup-build.sh
+      - name: Build
+        run: sh packaging/build.sh "$VERSION"
+      - name: Check the window renders
+        run: .blood/bin/next --demo --screenshot "$RUNNER_TEMP/demo.png"
+      - name: Package
+        run: sh packaging/package.sh "$VERSION" dist
+      - name: Test the Debian package
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          test "$(next --version)" = "next $VERSION"
+          test "$(/opt/next-terminal/.blood/bin/next --version)" = "next $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-${{ matrix.os }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

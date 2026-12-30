@@ -1,0 +1,346 @@
+namespace files
+
+// Transfers that involve at least one remote machine.
+
+/// Moves stay on one machine. Anything that crosses machines is a copy.
+pub fn allowed_op(from: Session, to: Session, op: Transfer) -> Transfer {
+    if same_machine(from, to) { op } else { .Copy }
+}
+
+@derive(std.Eq)
+pub enum Moved {
+    Done { dest: str },
+    Clash,
+    Failed { reason: str },
+}
+
+fn secs_of(ns: i64) -> u32 {
+    if ns <= 0 { return 0 }
+    std.num.min(ns / 1_000_000_000, 4_294_967_295).to_u32()
+}
+
+fn temp_name() -> str needs { std.sys.Random } {
+    let t = new_token()
+    ".next-part-${if t.len() > 0 { t } else { "x" }}"
+}
+
+fn local_mode(st: std.sys.Stat, fallback: u32) -> u32 {
+    if st.mode == 0 { fallback } else { (st.mode & 0o777).to_u32() }
+}
+
+fn set_local_attrs(path: str, a: Attrs) needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return }
+    let _ = try std.sys.set_file_mode(fd, a.perm())
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: std.time.Timestamp { ns: a.mtime_ns() } })
+}
+
+/// Publishes a finished local copy without replacing anything.
+fn publish_local(tmp: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path_taken(dest) { fail std.sys.io(.Exists, dest) }
+    let st = std.sys.Fs.lstat(tmp)?
+    if st.kind is .File {
+        let linked = try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(dest))?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .Exists { fail std.sys.IoError { kind, path } }
+                false
+            },
+        }
+        if linked {
+            let _ = try std.sys.Fs.remove(tmp)
+            return
+        }
+    }
+    std.sys.Fs.rename(tmp, dest)?
+}
+
+fn download_tree(mut c: Sftp, src: str, dest: str, depth: u64, m: Meter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    m.check()?
+    let a = c.lstat(src)?
+    match a.kind() {
+        .File => {
+            m.grow(a.size)
+            c.download(src, dest, m)?
+            set_local_attrs(dest, a)
+        },
+        .Symlink => {
+            let target = c.read_link(src)?
+            std.sys.Fs.symlink(target, dest)?
+        },
+        .Dir => {
+            if depth > 256 { fail std.sys.io(.Invalid, src) }
+            let listing = c.list(src)?
+            if listing.skipped > 0 { fail std.sys.io(.Invalid, src) }
+            std.sys.Fs.create_dir_mode(dest, 0o700)?
+            for item in listing.items {
+                download_tree(mut c, std.path.join(src, item.name), std.path.join(dest, item.name), depth + 1, m)?
+            }
+            set_local_attrs(dest, a)
+        },
+        .Other => fail std.sys.io(.Invalid, src),
+    }
+}
+
+fn upload_tree(mut c: Sftp, src: str, dest: str, depth: u64, m: Meter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    m.check()?
+    let st = std.sys.Fs.lstat(src)?
+    let when = Option<u32>.Some(secs_of(st.modified.ns))
+    match st.kind {
+        .File => {
+            m.grow(st.len)
+            c.upload(src, dest, local_mode(st, 0o644), when, m)?
+        },
+        .Symlink => {
+            let target = std.sys.Fs.read_link(src)?
+            c.symlink(target, dest)?
+        },
+        .Dir => {
+            if depth > 256 { fail std.sys.io(.Invalid, src) }
+            let listing = std.sys.Fs.list_lossless(src)?
+            if listing.invalid.len() > 0 { fail std.sys.io(.Invalid, src) }
+            c.mkdir(dest, 0o700)?
+            for item in listing.entries {
+                upload_tree(mut c, std.path.join(src, item.name), std.path.join(dest, item.name), depth + 1, m)?
+            }
+            let _ = try c.set_attrs(dest, .Some(local_mode(st, 0o755)), when)
+        },
+        .Other => fail std.sys.io(.Invalid, src),
+    }
+}
+
+fn fetch_into(mut c: Sftp, src: str, dir: str, dest: str, m: Meter) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let tmp = std.path.join(dir, temp_name())
+    errdefer discard_copy(tmp)
+    download_tree(mut c, src, tmp, 0, m)?
+    m.check()?
+    publish_local(tmp, dest)?
+}
+
+fn send_into(mut c: Sftp, src: str, dir: str, dest: str, m: Meter) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let tmp = std.path.join(dir, temp_name())
+    errdefer c.discard(tmp, 0)
+    upload_tree(mut c, src, tmp, 0, m)?
+    m.check()?
+    c.rename(tmp, dest)?
+}
+
+fn remote_free_dest(mut c: Sftp, src: str, dir: str, is_dir: bool) -> str {
+    let name = std.path.file_name(src) ?? ""
+    for n in 2u64..1000 {
+        let candidate = std.path.join(dir, numbered_name(name, n, is_dir))
+        if !c.taken(candidate) { return candidate }
+    }
+    ""
+}
+
+fn leaf_of(path: str) -> str { std.path.file_name(path) ?? "" }
+
+fn shape_problem(src: str, dir: str) -> str {
+    if !src.starts_with("/") || !dir.starts_with("/") { return "Only full paths can be dropped" }
+    if parent_path(src) == src { return "The root folder cannot be moved" }
+    if !safe_name(leaf_of(src)) { return "That name cannot be used" }
+    ""
+}
+
+/// Checks a drop from what the view already knows, without touching the network.
+pub fn cached_problem(src: str, dir: str, same: bool) -> str {
+    let problem = shape_problem(src, dir)
+    if problem.len() > 0 || !same { return problem }
+    if parent_path(src) == dir { return "Already in this folder" }
+    if is_inside(dir, src) { return "A folder cannot go inside itself" }
+    ""
+}
+
+fn why(op: Transfer, kind: std.sys.IoKind, m: Meter) -> Moved {
+    if m.stopped() { return .Failed { reason: "Cancelled" } }
+    let verb = ascii_lower(transfer_verb(op))
+    let reason = match kind {
+        .BrokenPipe | .UnexpectedEof => "the connection was lost",
+        .TimedOut => "the server stopped answering",
+        .Invalid => "it contains an item that cannot be copied",
+        _ => io_reason(kind),
+    }
+    .Failed { reason: "Cannot ${verb}: ${reason}" }
+}
+
+fn move_within(s: Session, mut c: Sftp, src: str, dir: str, op: Transfer, keep_both: bool, m: Meter) -> Moved needs { std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let a = c.lstat(src)?
+    let target = c.stat(dir)?
+    if !(target.kind() is .Dir) { return .Failed { reason: "Drop onto a folder" } }
+    let real_dir = c.realpath(dir)?
+    let real_parent = c.realpath(parent_path(src))?
+    if real_dir == real_parent { return .Failed { reason: "Already in this folder" } }
+    let is_dir = a.kind() is .Dir
+    if is_dir && is_inside(real_dir, std.path.join(real_parent, leaf_of(src))) {
+        return .Failed { reason: "A folder cannot go inside itself" }
+    }
+    let dest = transfer_dest(src, dir)
+    if c.taken(dest) {
+        if !keep_both { return .Clash }
+        dest = remote_free_dest(mut c, src, dir, is_dir)
+        if dest.len() == 0 { return .Failed { reason: "No free name in this folder" } }
+    }
+    if op is .Move {
+        c.rename(src, dest)?
+        return .Done { dest }
+    }
+    let tmp = std.path.join(dir, temp_name())
+    errdefer c.discard(tmp, 0)
+    let _ = remote_run(s, "cp -RPp ${sh_quote(src)} ${sh_quote(tmp)}", 1_000_000, m)?
+    m.check()?
+    c.rename(tmp, dest)?
+    .Done { dest }
+}
+
+fn send_up(mut c: Sftp, src: str, dir: str, keep_both: bool, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(src)?
+    if !(c.stat(dir)?.kind() is .Dir) { return .Failed { reason: "Drop onto a folder" } }
+    let dest = transfer_dest(src, dir)
+    if c.taken(dest) {
+        if !keep_both { return .Clash }
+        dest = remote_free_dest(mut c, src, dir, st.kind is .Dir)
+        if dest.len() == 0 { return .Failed { reason: "No free name in this folder" } }
+    }
+    send_into(mut c, src, dir, dest, m)?
+    .Done { dest }
+}
+
+fn fetch_down(mut c: Sftp, src: str, dir: str, keep_both: bool, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let a = c.lstat(src)?
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { return .Failed { reason: "Drop onto a folder" } }
+    let dest = transfer_dest(src, dir)
+    if path_taken(dest) {
+        if !keep_both { return .Clash }
+        dest = free_dest(src, dir, a.kind() is .Dir)
+        if dest.len() == 0 { return .Failed { reason: "No free name in this folder" } }
+    }
+    fetch_into(mut c, src, dir, dest, m)?
+    .Done { dest }
+}
+
+fn relay(from: Session, to: Session, src: str, dir: str, keep_both: bool, scratch: str, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let a = Sftp.open(from)?
+    defer Sftp.close(move a)
+    let b = Sftp.open(to)?
+    defer Sftp.close(move b)
+    let _ = a.lstat(src)?
+    if !keep_both && b.taken(transfer_dest(src, dir)) { return .Clash }
+    let tag = new_token()
+    if tag.len() == 0 || !scratch.starts_with("/") { fail std.sys.io(.Invalid, scratch) }
+    let hold = std.path.join(scratch, "files-relay-${tag}")
+    std.sys.Fs.create_dir_mode(hold, 0o700)?
+    defer discard_copy(hold)
+    let mid = std.path.join(hold, leaf_of(src))
+    download_tree(mut a, src, mid, 0, m)?
+    send_up(mut b, mid, dir, keep_both, m)?
+}
+
+fn run_transfer(from: Session, to: Session, src: str, dir: str, op: Transfer, keep_both: bool, scratch: str, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    if from.is_remote() && to.is_remote() && !same_machine(from, to) {
+        return relay(from, to, src, dir, keep_both, scratch, m)?
+    }
+    let c = Sftp.open(if to.is_remote() { to } else { from })?
+    defer Sftp.close(move c)
+    if !from.is_remote() { return send_up(mut c, src, dir, keep_both, m)? }
+    if !to.is_remote() { return fetch_down(mut c, src, dir, keep_both, m)? }
+    move_within(to, mut c, src, dir, op, keep_both, m)?
+}
+
+pub fn remote_transfer(from: Session, to: Session, src: str, dir: str, asked: Transfer, keep_both: bool, scratch: str, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let problem = shape_problem(src, dir)
+    if problem.len() > 0 { return .Failed { reason: problem } }
+    let op = allowed_op(from, to, asked)
+    try { run_transfer(from, to, src, dir, op, keep_both, scratch, m)? } catch {
+        std.sys.IoError { kind, .. } => why(op, kind, m),
+    }
+}
+
+pub fn remote_rename(mut c: Sftp, src: str, name: str) -> Outcome {
+    let problem = name_problem(name)
+    if problem.len() > 0 { return failed(problem) }
+    let dir = parent_path(src)
+    if dir == src { return failed("The root folder cannot be renamed") }
+    let dest = std.path.join(dir, name)
+    if c.taken(dest) { return failed("${name} already exists here") }
+    try { c.rename(src, dest)? } catch {
+        std.sys.IoError { kind, .. } => return failed("Cannot rename: ${io_reason(kind)}"),
+    }
+    .Done { dest }
+}
+
+/// A remote file downloaded for viewing or editing.
+@derive(std.Eq)
+pub struct Fetched {
+    pub remote: str = "",
+    pub local: str = "",
+    pub attrs: Attrs = Attrs {},
+    pub digest: str = "",
+}
+
+pub fn file_digest(path: str) -> str needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sum = 0u64
+    let total = 0u64
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { std.sys.IoError { .. } => return "" }
+        if n == 0 { break }
+        sum = std.hash.xxh64(buf, sum)
+        total += n
+    }
+    "${total}:${sum}"
+}
+
+/// Downloads `path` into its own folder under `hold`.
+pub fn fetch_file(s: Session, path: str, hold: str, m: Meter) -> Fetched needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let c = Sftp.open(s)?
+    defer Sftp.close(move c)
+    let real = c.realpath(path)?
+    let a = c.stat(real)?
+    if !(a.kind() is .File) { fail std.sys.io(.Invalid, path) }
+    let name = leaf_of(path)
+    if !safe_name(name) { fail std.sys.io(.Invalid, path) }
+    let dir = std.path.join(hold, new_token())
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    errdefer discard_copy(dir)
+    let local = std.path.join(dir, name)
+    m.grow(a.size)
+    c.download(real, local, m)?
+    let digest = file_digest(local)
+    Fetched { remote: real, local, attrs: a, digest }
+}
+
+@derive(std.Eq, Copy)
+pub enum Saved {
+    Unchanged,
+    Uploaded,
+    Changed,
+    Failed,
+}
+
+fn upload_edit(s: Session, f: Fetched, force: bool) -> Saved needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let c = Sftp.open(s)?
+    defer Sftp.close(move c)
+    let now = try { c.stat(f.remote)? } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound) { fail std.sys.IoError { kind, path } }
+            if !force { return .Changed }
+            c.upload(f.local, f.remote, f.attrs.perm(), .None, Meter.new())?
+            return .Uploaded
+        },
+    }
+    if !force && (now.size != f.attrs.size || now.mtime != f.attrs.mtime) { return .Changed }
+    // Writing in place keeps the owner, links, and permissions, and respects a read-only file.
+    c.overwrite(f.local, f.remote)?
+    .Uploaded
+}
+
+pub fn save_edit(s: Session, f: Fetched, force: bool) -> Saved needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if file_digest(f.local) == f.digest { return .Unchanged }
+    try { upload_edit(s, f, force)? } catch { std.sys.IoError { .. } => .Failed }
+}

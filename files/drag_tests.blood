@@ -1,0 +1,307 @@
+namespace files
+
+fn sample(name: str, is_dir: bool) -> Entry {
+    Entry {
+        name: name.clone(),
+        path: "/w/${name}",
+        kind: if is_dir { .Folder } else { .File },
+        is_dir,
+        hidden: false,
+        size: 0,
+        modified_ns: 0,
+    }
+}
+
+test "icons follow the file type" {
+    assert icon_for(sample("stuff", true)) == folder_icon()
+    assert icon_for(sample("mystery.qqq", false)) == file_icon()
+    assert icon_for(sample("Report.PDF", false)).glyph == 0xF0226
+    assert icon_for(sample("main.py", false)).glyph == 0xF0320
+    assert icon_for(sample("lib.rs", false)).glyph == 0xF1617
+    assert icon_for(sample("data.json", false)).glyph == 0xF0626
+    assert icon_for(sample("backup.tar.gz", false)).glyph == 0xF05C4
+    assert icon_for(sample("Dockerfile", false)).glyph == 0xF0868
+    assert icon_for(sample(".gitignore", false)).glyph == 0xF02A2
+    assert icon_for(sample("Downloads", true)).glyph == 0xF024D
+    assert icon_for(sample("Makefile", false)).glyph == 0xE673
+    assert icon_for(sample("next.toml", false)).glyph == 0xE6B2
+    let link = sample("a.py", false)
+    link.kind = .Link
+    assert icon_for(link) == link_icon()
+    let tool = sample("tool", false)
+    tool.exec = true
+    assert icon_for(tool).glyph == 0xF018D
+}
+
+test "icon style depends on the terminal" {
+    assert choose_icon_style("", true, "xterm-256color", "") is .Nerd
+    assert choose_icon_style("", false, "xterm-256color", "Apple_Terminal") is .Emoji
+    assert choose_icon_style("off", true, "", "") is .Off
+    assert icon_text(folder_icon(), .Emoji) == "📁"
+}
+
+test "numbered names keep extensions" {
+    assert numbered_name("notes.txt", 2, false) == "notes 2.txt"
+    assert numbered_name("a.tar.gz", 3, false) == "a 3.tar.gz"
+    assert numbered_name(".env", 2, false) == ".env 2"
+    assert numbered_name("v1.2", 2, true) == "v1.2 2"
+}
+
+fn mouse(kind: u8, col: u32, row: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col, row, mods }
+}
+
+fn send(mut s: State, ev: terminal.Event) needs { std.sys.Fs } {
+    let _ = on_event(mut s, ev, [])
+}
+
+fn drag_to(mut s: State, from_row: u32, to_row: u32, mods: u8) needs { std.sys.Fs } {
+    send(mut s, mouse(terminal.MOUSE_PRESS, 5, from_row, 0))
+    send(mut s, mouse(terminal.MOUSE_DRAG, 5, to_row, mods))
+    send(mut s, mouse(terminal.MOUSE_RELEASE, 5, to_row, mods))
+}
+
+fn wire(mut s: State, text: str) -> tui.Action needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    on_event(mut s, terminal.Event.Paste { span: std.bytes.Span { off: 0, len: bytes.len().to_u32() } }, bytes)
+}
+
+test "transfers never overwrite or recurse into themselves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-transfer")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let a = std.path.join(root, "a")
+            let b = std.path.join(root, "b")
+            let inner = std.path.join(a, "inner")
+            std.sys.Fs.make_dir_all(inner)?
+            std.sys.Fs.make_dir_all(b)?
+            let f = std.path.join(inner, "f.txt")
+            std.sys.write_text(f, "one")?
+            std.sys.Fs.symlink("f.txt", std.path.join(inner, "l"))?
+
+            assert transfer(a, inner, .Move, false) is .Failed { .. }
+            assert transfer(a, a, .Copy, false) is .Failed { .. }
+            assert transfer(f, inner, .Move, false) is .Failed { .. }
+            std.sys.Fs.symlink(inner, std.path.join(root, "via"))?
+            assert transfer(a, std.path.join(root, "via"), .Copy, false) is .Failed { .. }
+
+            assert transfer(a, b, .Copy, false) is .Done { .. }
+            assert std.sys.Fs.read_text(std.path.join(b, "a/inner/f.txt"))? == "one"
+            assert std.sys.Fs.read_link(std.path.join(b, "a/inner/l"))? == "f.txt"
+            assert std.sys.Fs.exists(f)?
+
+            std.sys.write_text(f, "two")?
+            assert transfer(a, b, .Move, false) is .Failed { .. }
+            assert transfer(a, b, .Move, true) is .Done { .. }
+            assert !std.sys.Fs.exists(a)?
+            assert std.sys.Fs.read_text(std.path.join(b, "a/inner/f.txt"))? == "one"
+            assert std.sys.Fs.read_text(std.path.join(b, "a 2/inner/f.txt"))? == "two"
+
+            // Clearing the original after a cross-disk move keeps anything that was not copied.
+            let old = std.path.join(b, "a")
+            let new = std.path.join(b, "a 2")
+            let late = std.path.join(old, "inner/late.txt")
+            std.sys.write_text(late, "late")?
+            let cleared = try { remove_copied(old, new)?; true } catch { std.sys.IoError { .. } => false }
+            assert !cleared
+            assert std.sys.Fs.exists(late)?
+            assert !std.sys.Fs.exists(std.path.join(old, "inner/f.txt"))?
+            std.sys.Fs.remove(late)?
+            std.sys.Fs.remove(std.path.join(new, "inner/f.txt"))?
+            std.sys.Fs.remove(std.path.join(new, "inner/l"))?
+            remove_copied(old, new)?
+            assert !std.sys.Fs.exists(old)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "clicking opens on release and dragging moves or copies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-drag")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let box = std.path.join(root, "box")
+            std.sys.Fs.make_dir_all(box)?
+            std.sys.write_text(std.path.join(root, "one.txt"), "1")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(80, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.row(LIST_TOP).contains("box/")
+            assert app.row(LIST_TOP).contains(icon_text(folder_icon(), .Nerd))
+            assert app.row(LIST_TOP + 1).contains("one.txt")
+            assert app.click(5, 7) is .None
+
+            send(mut s, mouse(terminal.MOUSE_PRESS, 5, 7, 0))
+            assert s.pending is .Stay
+            send(mut s, mouse(terminal.MOUSE_RELEASE, 5, 7, 0))
+            assert s.pending is .Open { .. }
+            s.pending = .Stay
+
+            // Escape cancels a drag.
+            send(mut s, mouse(terminal.MOUSE_PRESS, 5, 7, 0))
+            send(mut s, mouse(terminal.MOUSE_DRAG, 5, 6, 0))
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Move one.txt to box")
+            send(mut s, press(terminal.KEY_ESCAPE))
+            send(mut s, mouse(terminal.MOUSE_RELEASE, 5, 6, 0))
+            assert s.pending is .Stay && s.dir == root
+            assert !std.sys.Fs.exists(std.path.join(box, "one.txt"))?
+
+            drag_to(mut s, 7, 6, terminal.MOD_ALT)
+            assert std.sys.Fs.exists(std.path.join(box, "one.txt"))?
+            assert std.sys.Fs.exists(std.path.join(root, "one.txt"))?
+            assert s.notice == "Copied one.txt to box"
+
+            drag_to(mut s, 7, 6, 0)
+            assert s.clash.src.len() > 0
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Keep both")
+            send(mut s, press(terminal.KEY_ENTER))
+            assert std.sys.Fs.exists(std.path.join(box, "one 2.txt"))?
+            assert !std.sys.Fs.exists(std.path.join(root, "one.txt"))?
+
+            // Dropping on the path bar moves up one folder.
+            send(mut s, mouse(terminal.MOUSE_PRESS, 5, 6, 0))
+            send(mut s, mouse(terminal.MOUSE_RELEASE, 5, 6, 0))
+            assert s.dir == box
+            drag_to(mut s, 6, 0, 0)
+            assert s.visible.len() == 1
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "a drop from another split lands in this folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-remote")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let left = std.path.join(root, "left")
+            let right = std.path.join(root, "right")
+            std.sys.Fs.make_dir_all(left)?
+            std.sys.Fs.make_dir_all(right)?
+            let f = std.path.join(left, "f;1.txt")
+            std.sys.write_text(f, "x")?
+            let src = State.blank(left.clone(), "")
+            src.token = "aa"
+            refresh(mut src)
+            let dst = State.blank(right.clone(), "")
+            dst.token = "bb"
+            refresh(mut dst)
+            let app = tui.TestApp.new<Msg>(50, 20)
+            app.draw { mut v => draw(mut dst, mut v) }
+
+            send(mut src, mouse(terminal.MOUSE_PRESS, 5, 6, 0))
+            send(mut src, mouse(terminal.MOUSE_DRAG, 5, 8, 0))
+            let hex = hex_encode(f)
+            assert src.outbox == wire_message("op=drag;path=${hex};icon=0f0219;color=d5dae1")
+            let local = tui.TestApp.new<Msg>(50, 20)
+            local.draw { mut v => draw(mut src, mut v) }
+            assert !local.contains("Move f;1.txt ")
+            // Outside Next the view draws the label itself.
+            src.token = ""
+            local.draw { mut v => draw(mut src, mut v) }
+            assert local.row(9).contains("Move f;1.txt")
+            src.token = "aa"
+            let _ = wire(mut src, "aa;away")
+            assert src.drag.away
+
+            // A paste without this view's token is ignored.
+            assert wire(mut dst, "cc;drop;10;move;${hex}") is .None
+            assert std.sys.Fs.exists(f)?
+
+            let _ = wire(mut dst, "bb;over;10;move;${hex}")
+            app.draw { mut v => draw(mut dst, mut v) }
+            assert app.contains("Move f;1.txt to right")
+            let _ = wire(mut src, "aa;end")
+            let _ = wire(mut dst, "bb;drop;10;move;${hex}")
+            assert std.sys.Fs.exists(std.path.join(right, "f;1.txt"))?
+            assert dst.visible.len() == 1
+            assert dst.outbox == wire_message("op=changed")
+            let _ = wire(mut src, "aa;refresh")
+            assert src.visible.len() == 0
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "Next messages decode as one paste" {
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let events = app.feed_bytes("\x1b[200~aa;drop;7;move;2f61\x1b[201~")
+    assert events.len() == 1
+    assert events[0] is .Paste { .. }
+}
+
+fn bar_click(mut app: tui.TestApp<Msg>, col: u16) -> Option<Msg> {
+    let .Some(ix) = app.click(col, 0) else { return .None }
+    app.rt.msg_at(ix)
+}
+
+test "close button asks Next to close this split" {
+    provide { std.sys.SystemFs } {
+        let s = State.blank("/tmp", "")
+        let _ = on_msg(mut s, .ClosePane)
+        assert s.outbox == ""
+        s.token = "aa"
+        assert on_msg(mut s, .ClosePane) is .None
+        assert s.outbox == wire_message("op=close")
+        assert s.pending is .Stay
+
+        let app = tui.TestApp.new<Msg>(80, 24)
+        let bytes = std.bytes.of_str("\x1b[200~aa;quit\x1b[201~")
+        let events = app.feed_bytes(bytes)
+        assert on_event(mut s, events[0], bytes) is .Quit
+        assert s.pending is .Quit
+    }
+}
+
+test "split buttons ask Next to open this folder" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/tmp/some/rather/long/folder/path/that/keeps/going/on", "")
+        let app = tui.TestApp.new<Msg>(90, 20)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert !app.contains("Split right")
+
+        s.token = "aa"
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.row(0).contains("Split right")
+        assert app.row(0).contains("Split down")
+        assert bar_click(mut app, 87) == .Some(Msg.ClosePane)
+        assert bar_click(mut app, 80) == .Some(Msg.SplitDown)
+        assert bar_click(mut app, 65) == .Some(Msg.SplitRight)
+        assert app.click(40, 0) is .None
+
+        let narrow = tui.TestApp.new<Msg>(40, 20)
+        narrow.draw { mut v => draw(mut s, mut v) }
+        assert narrow.row(0).contains("going/on")
+        assert bar_click(mut narrow, 37) == .Some(Msg.ClosePane)
+        assert bar_click(mut narrow, 32) == .Some(Msg.SplitDown)
+        assert bar_click(mut narrow, 27) == .Some(Msg.SplitRight)
+
+        let tiny = tui.TestApp.new<Msg>(24, 20)
+        tiny.draw { mut v => draw(mut s, mut v) }
+        assert bar_click(mut tiny, 21) == .Some(Msg.ClosePane)
+        assert bar_click(mut tiny, 17) == .Some(Msg.SplitDown)
+        assert bar_click(mut tiny, 13) == .Some(Msg.SplitRight)
+
+        let _ = on_msg(mut s, .SplitRight)
+        let _ = on_msg(mut s, .SplitDown)
+        let hex = hex_encode(s.dir)
+        assert s.outbox == "${wire_message("op=split;side=right;path=${hex}")}${wire_message("op=split;side=down;path=${hex}")}"
+    }
+}

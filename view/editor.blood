@@ -1,0 +1,1114 @@
+namespace view
+
+@derive(std.Eq, std.Show, Copy)
+pub enum EdMode {
+    Normal,
+    Insert,
+    Replace,
+    Visual,
+    VLine,
+    VBlock,
+    Command,
+}
+
+@derive(std.Eq, Copy)
+pub enum EdAction {
+    None,
+    Redraw,
+    Save,
+    Quit,
+    Reload,
+}
+
+@derive(std.Eq, Copy)
+pub enum Panel {
+    None,
+    Find,
+    Palette,
+    Menu,
+    Info,
+    Confirm,
+}
+
+@derive(std.Eq, Copy)
+pub enum SelKind {
+    Chars,
+    Lines,
+    Block,
+}
+
+@derive(std.Eq, Copy)
+pub struct Pos {
+    pub r: u64 = 0,
+    pub c: u64 = 0,
+}
+
+/// A region of the buffer. `Chars` is half-open [a, b). `Lines` covers rows a.r..=b.r.
+/// `Block` covers rows a.r..=b.r and screen columns left..right.
+@derive(std.Eq, Copy)
+pub struct Region {
+    pub kind: SelKind = .Chars,
+    pub a: Pos = Pos {},
+    pub b: Pos = Pos {},
+    pub left: u64 = 0,
+    pub right: u64 = 0,
+}
+
+pub struct Reg {
+    pub name: u32 = 0,
+    pub text: str = "",
+    pub kind: SelKind = .Chars,
+}
+
+@derive(std.Eq, Copy)
+pub struct Mark {
+    pub name: u32 = 0,
+    pub at: Pos = Pos {},
+}
+
+/// One recorded change: `old` lines starting at row `at` became `new`.
+pub struct Change {
+    pub at: u64,
+    pub old: Vec<str>,
+    pub new: Vec<str>,
+}
+
+pub struct UndoGroup {
+    pub changes: Vec<Change>,
+    pub before: Pos,
+    pub id: u64,
+}
+
+@derive(std.Eq, Copy)
+pub struct Opts {
+    pub number: bool = true,
+    pub relative: bool = true,
+    pub ignorecase: bool = false,
+    pub smartcase: bool = false,
+    pub tabstop: u64 = 4,
+    pub shiftwidth: u64 = 4,
+    pub expandtab: bool = true,
+    pub autoindent: bool = true,
+    pub scrolloff: u64 = 4,
+}
+
+/// Keys typed so far for an unfinished command.
+@derive(std.Eq, Copy)
+pub struct Pending {
+    pub count: u64 = 0,
+    pub count2: u64 = 0,
+    pub reg: u32 = 0,
+    pub op: u32 = 0,
+    pub prefix: u32 = 0,
+}
+
+pub struct Editor {
+    pub path: str = "",
+    pub lines: Vec<str> = [],
+    pub crlf: bool = false,
+    pub final_nl: bool = true,
+    pub row: u64 = 0,
+    pub col: u64 = 0,
+    pub want: u64 = 0,
+    pub scroll: u64 = 0,
+    pub hscroll: u64 = 0,
+    pub view_rows: u64 = 20,
+    pub view_cols: u64 = 80,
+    pub mode: EdMode = .Normal,
+    pub opts: Opts = Opts {},
+    pub lang: str = "",
+    pub status: str = "",
+    pub status_err: bool = false,
+    pub action: EdAction = .None,
+    pub quit_after_save: bool = false,
+    pub force_quit: bool = false,
+    pub save_as: str = "",
+
+    // history
+    pub undo: Vec<UndoGroup> = [],
+    pub redo: Vec<UndoGroup> = [],
+    pub open_group: Vec<Change> = [],
+    pub group_before: Pos = Pos {},
+    pub next_id: u64 = 1,
+    pub saved_id: u64 = 0,
+    pub dirty: bool = false,
+    /// True until the first save creates this file on disk.
+    pub new_file: bool = false,
+    pub rev: u64 = 0,
+    pub lexers: Vec<syntax.Lexer> = [],
+    pub md_lex: Vec<MdLex> = [],
+
+    // selection
+    pub anchor: Pos = Pos {},
+    pub soft_sel: bool = false,
+    pub last_vis: EdMode = .Normal,
+    pub last_a: Pos = Pos {},
+    pub last_b: Pos = Pos {},
+    pub last_eol: bool = false,
+
+    // vim state
+    pub pend: Pending = Pending {},
+    pub regs: Vec<Reg> = [],
+    pub marks: Vec<Mark> = [],
+    pub jumps: Vec<Pos> = [],
+    pub jump_at: u64 = 0,
+    pub find_ch: u32 = 0,
+    pub find_kind: u32 = 0,
+    pub rec: u32 = 0,
+    pub rec_keys: Vec<u32> = [],
+    pub last_macro: u32 = 0,
+    pub depth: u64 = 0,
+    pub budget: u64 = 0,
+    pub failed: bool = false,
+    pub cur_keys: Vec<u32> = [],
+    pub vis_keys: Vec<u32> = [],
+    pub dot_keys: Vec<u32> = [],
+    pub dot_vis: EdMode = .Normal,
+    pub dot_rows: u64 = 0,
+    pub dot_cols: u64 = 0,
+    pub cur_vis: EdMode = .Normal,
+    pub cur_rows: u64 = 0,
+    pub cur_cols: u64 = 0,
+    pub replaying: bool = false,
+    pub changed: bool = false,
+
+    // insert session
+    pub ins_keys: Vec<u32> = [],
+    pub ins_count: u64 = 1,
+    pub ins_open: bool = false,
+    pub ins_text: str = "",
+    pub ins_reg: bool = false,
+    pub one_shot: bool = false,
+    pub repl_stack: Vec<u32> = [],
+    pub blk_on: bool = false,
+    pub blk_from: u64 = 0,
+    pub blk_to: u64 = 0,
+    pub blk_col: u64 = 0,
+    pub blk_eol: bool = false,
+    pub blk_start: u64 = 0,
+    pub blk_len: u64 = 0,
+
+    // clipboard bridge
+    pub clip: Reg = Reg {},
+    pub clip_dirty: bool = false,
+
+    // command line
+    pub cmd: str = "",
+    pub cmd_at: u64 = 0,
+    pub cmd_kind: u32 = 58,
+    pub cmd_back: EdMode = .Normal,
+    pub cmd_hist: Vec<str> = [],
+    pub search_hist: Vec<str> = [],
+    pub hist_at: u64 = 0,
+    pub comp: Vec<str> = [],
+    pub comp_at: u64 = 0,
+    pub comp_base: str = "",
+    pub cmd_origin: Pos = Pos {},
+    pub cmd_scroll: u64 = 0,
+
+    // search
+    pub find: Finder = Finder {},
+    pub search_back: bool = false,
+    pub last_sub: str = "",
+    pub last_sub_pat: str = "",
+    pub confirm_sub: bool = false,
+    pub sub_end: u64 = 0,
+    pub sub_from: Pos = Pos {},
+    pub sub_global: bool = false,
+    pub sub_count: u64 = 0,
+    pub sub_query: Query = Query {},
+    pub saved_query: Query = Query {},
+    pub saved_shown: bool = false,
+    pub in_global: bool = false,
+    pub gmarks: Vec<u64> = [],
+
+    // panels
+    pub panel: Panel = .None,
+    pub pal: str = "",
+    pub pal_at: u64 = 0,
+    pub menu_x: u64 = 0,
+    pub menu_y: u64 = 0,
+    pub menu_at: u64 = 0,
+    pub info_title: str = "",
+    pub info: Vec<str> = [],
+    pub info_at: u64 = 0,
+    pub confirm_at: u64 = 0,
+
+    // interface
+    pub ui: EdUi = EdUi {},
+}
+
+const EOL_WANT: u64 = 1000000000
+
+// ---------- text helpers ----------
+
+fn nx(s: str, i: u64) -> u64 {
+    if i >= s.len() { return s.len() }
+    let n = i + 1
+    while n < s.len() && !s.is_char_boundary(n) { n += 1 }
+    n
+}
+
+fn pv(s: str, i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let n = (if i > s.len() { s.len() } else { i }) - 1
+    while n > 0 && !s.is_char_boundary(n) { n -= 1 }
+    n
+}
+
+fn cp_at(s: str, i: u64) -> u32 {
+    if i >= s.len() { return 0 }
+    let b = s.byte(i)
+    if b < 128 { return b.to_u32() }
+    std.text.decode_char(s, i).c.to_u64().to_u32()
+}
+
+fn sub(s: str, a: u64, b: u64) -> str {
+    let hi = if b > s.len() { s.len() } else { s.floor_char_boundary(b) }
+    let lo = if a > hi { hi } else { s.floor_char_boundary(a) }
+    s[lo..hi].clone()
+}
+
+fn head(s: str, a: u64) -> str { sub(s, 0, a) }
+fn tail(s: str, a: u64) -> str { sub(s, a, s.len()) }
+fn chs(c: u32) -> str { std.text.from_scalar(c) }
+fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+fn sat(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+fn is_lower(c: u32) -> bool { c >= 97 && c <= 122 }
+fn is_upper(c: u32) -> bool { c >= 65 && c <= 90 }
+fn is_alpha(c: u32) -> bool { is_lower(c) || is_upper(c) }
+fn is_blank(c: u32) -> bool { c == 32 || c == 9 }
+fn is_word(c: u32) -> bool {
+    is_alpha(c) || is_digit(c) || c == 95 || (c >= 0xc0 && c < 0x2000) || (c >= 0x3040 && c < 0xd800)
+}
+fn lower_c(c: u32) -> u32 { if is_upper(c) { c + 32 } else { c } }
+
+fn before(a: Pos, b: Pos) -> bool { a.r < b.r || (a.r == b.r && a.c < b.c) }
+fn pos(r: u64, c: u64) -> Pos { Pos { r, c } }
+
+fn split_nl(text: str) -> Vec<str> {
+    if text.len() == 0 { return [""] }
+    text.split("\n")
+}
+
+fn join_range(lines: Vec<str>, a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..umin(b, lines.len()) {
+        if i > a { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+fn indent_end(s: str) -> u64 {
+    let i = 0u64
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i
+}
+
+fn blank_line(s: str) -> bool { indent_end(s) == s.len() }
+
+fn count_chars(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+// ---------- screen columns ----------
+
+fn cell_w(c: u32, x: u64, tab: u64) -> u64 {
+    if c == 9 { return tab - (x % tab) }
+    if c > 0x7e && terminal.is_term_hazard(c) { return 1 }
+    if c < 0x300 { return 1 }
+    ui.tokens.scalar_width(c)
+}
+
+fn vx(s: str, col: u64, tab: u64) -> u64 {
+    let i = 0u64
+    let x = 0u64
+    while i < col && i < s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            x += if b == 9 { tab - (x % tab) } else { 1 }
+            i += 1
+        } else {
+            x += cell_w(cp_at(s, i), x, tab)
+            i = nx(s, i)
+        }
+    }
+    x
+}
+
+/// Byte offset of the character covering screen column `want`, or the line end.
+fn bx(s: str, want: u64, tab: u64) -> u64 {
+    let i = 0u64
+    let x = 0u64
+    while i < s.len() {
+        let w = cell_w(cp_at(s, i), x, tab)
+        if want < x + w { return i }
+        x += w
+        i = nx(s, i)
+    }
+    s.len()
+}
+
+// ---------- construction ----------
+
+fn lang_for(path: str) -> str {
+    let suffix = suffix_of(path)
+    let name = file_name(path)
+    if is_markdown_suffix(suffix) { return "markdown" }
+    if name == ".zshrc" || name == ".bashrc" || name == ".profile" || name == ".zprofile" || name == ".bash_profile" || name == ".nextrc" { return "shell" }
+    if suffix.len() > 1 {
+        let ext = tail(suffix, 1)
+        if !(syntax.lang_from_name(ext) is .Plain) { return ext }
+    }
+    if suffix == ".txt" || suffix == ".md" || suffix == ".log" || suffix == ".csv" { return "" }
+    "generic"
+}
+
+pub fn Editor.open(move path: str, text: str) -> Editor {
+    let ed = Editor {}
+    ed.lang = lang_for(path)
+    ed.path = path
+    load_buffer(mut ed, text)
+    ed
+}
+
+fn load_buffer(mut ed: Editor, text: str) {
+    ed.crlf = false
+    let body = text.clone()
+    if has_crlf(text) {
+        ed.crlf = true
+        body = text.replace("\r\n", "\n")
+    }
+    if body.len() == 0 {
+        ed.lines = [""]
+        ed.final_nl = true
+    } else if body.ends_with("\n") {
+        ed.lines = split_nl(head(body, body.len() - 1))
+        ed.final_nl = true
+    } else {
+        ed.lines = split_nl(body)
+        ed.final_nl = false
+    }
+    detect_indent(mut ed)
+    ed.undo = []
+    ed.redo = []
+    ed.open_group = []
+    ed.saved_id = 0
+    ed.dirty = false
+    ed.rev += 1
+    ed.lexers = []
+    ed.md_lex = []
+    clamp_cursor(mut ed)
+}
+
+fn has_crlf(text: str) -> bool {
+    let at = text.find("\n") ?? text.len()
+    at < text.len() && at > 0 && text.byte(at - 1) == 13
+}
+
+fn detect_indent(mut ed: Editor) {
+    let tabs = 0u64
+    let sp = 0u64
+    let two = 0u64
+    for i in 0..umin(ed.lines.len(), 400) {
+        let l = ed.lines[i]
+        if l.len() == 0 { continue }
+        if l.byte(0) == 9 { tabs += 1 } else if l.byte(0) == 32 {
+            let n = indent_end(l)
+            if n >= 2 && n < l.len() {
+                sp += 1
+                if n == 2 || n == 6 { two += 1 }
+            }
+        }
+    }
+    if tabs > sp { ed.opts.expandtab = false } else if two > 2 {
+        ed.opts.shiftwidth = 2
+        ed.opts.tabstop = 2
+    }
+}
+
+pub fn editor_text(ed: Editor) -> str {
+    let body = std.text.join(ed.lines, "\n")
+    if ed.final_nl && !(ed.lines.len() == 1 && body.len() == 0) { body.push("\n") }
+    body
+}
+
+pub fn editor_file_text(ed: Editor) -> str {
+    let body = editor_text(ed)
+    if ed.crlf { body.replace("\n", "\r\n") } else { body }
+}
+
+// ---------- accessors ----------
+
+fn nlines(ed: Editor) -> u64 { ed.lines.len() }
+fn last_row(ed: Editor) -> u64 { ed.lines.len() - 1 }
+fn llen(ed: Editor, r: u64) -> u64 { ed.lines[r].len() }
+fn cur(ed: Editor) -> Pos { pos(ed.row, ed.col) }
+fn cat(ed: Editor, p: Pos) -> u32 { cp_at(ed.lines[p.r], p.c) }
+fn vcol(ed: Editor, p: Pos) -> u64 { vx(ed.lines[p.r], p.c, ed.opts.tabstop) }
+fn bcol(ed: Editor, r: u64, x: u64) -> u64 { bx(ed.lines[r], x, ed.opts.tabstop) }
+fn line_w(ed: Editor, r: u64) -> u64 { vx(ed.lines[r], ed.lines[r].len(), ed.opts.tabstop) }
+fn fnb(ed: Editor, r: u64) -> u64 { indent_end(ed.lines[r]) }
+fn after_ch(ed: Editor, p: Pos) -> Pos { pos(p.r, nx(ed.lines[p.r], p.c)) }
+
+fn say(mut ed: Editor, move msg: str) {
+    ed.status = msg
+    ed.status_err = false
+}
+
+fn oops(mut ed: Editor, move msg: str) {
+    ed.status = msg
+    ed.status_err = true
+    ed.failed = true
+}
+
+fn inserting(ed: Editor) -> bool { ed.mode is .Insert | .Replace }
+fn visual(ed: Editor) -> bool { ed.mode is .Visual | .VLine | .VBlock }
+
+fn clamp_pos(ed: Editor, p: Pos) -> Pos {
+    let r = umin(p.r, last_row(ed))
+    let l = ed.lines[r]
+    pos(r, l.floor_char_boundary(umin(p.c, l.len())))
+}
+
+fn clamp_cursor(mut ed: Editor) {
+    let p = clamp_pos(ed, cur(ed))
+    ed.row = p.r
+    ed.col = p.c
+    if !inserting(ed) && !(ed.mode is .Command) && ed.col > 0 && ed.col == llen(ed, ed.row) {
+        ed.col = pv(ed.lines[ed.row], ed.col)
+    }
+}
+
+fn goto(mut ed: Editor, p: Pos) {
+    ed.row = p.r
+    ed.col = p.c
+    clamp_cursor(mut ed)
+    ed.want = vcol(ed, cur(ed))
+}
+
+fn keep_visible(mut ed: Editor) {
+    let rows = umax(ed.view_rows, 1)
+    let margin = umin(ed.opts.scrolloff, sat(rows, 1) / 2)
+    if ed.row < ed.scroll + margin { ed.scroll = sat(ed.row, margin) }
+    if ed.row + margin >= ed.scroll + rows {
+        let target = sat(ed.row + margin + 1, rows)
+        let limit = umax(sat(nlines(ed), rows), sat(ed.row + 1, rows))
+        ed.scroll = umax(ed.scroll, umin(target, limit))
+        if ed.row >= ed.scroll + rows { ed.scroll = ed.row + 1 - rows }
+    }
+    let cols = umax(ed.view_cols, 2)
+    let x = vcol(ed, cur(ed))
+    let side = umin(4, cols / 4)
+    if x < ed.hscroll + side { ed.hscroll = sat(x, side) }
+    if x + side >= ed.hscroll + cols { ed.hscroll = x + side + 1 - cols }
+}
+
+pub fn editor_scroll(mut ed: Editor, down: bool, step: u64) {
+    let max_scroll = sat(nlines(ed), umax(ed.view_rows, 1))
+    if down {
+        ed.scroll = umin(ed.scroll + step, umax(max_scroll, ed.scroll))
+    } else {
+        ed.scroll = sat(ed.scroll, step)
+    }
+}
+
+// ---------- editing ----------
+
+fn splice_lines(mut ed: Editor, at: u64, remove: u64, add: Vec<str>) {
+    let n = add.len()
+    let common = umin(remove, n)
+    for i in 0..common { ed.lines[at + i] = add[i].clone() }
+    if n > remove {
+        for i in common..n {
+            try { ed.lines.insert(at + i, add[i].clone())? } catch { std.NotFound { .. } => ed.lines.push(add[i].clone()) }
+        }
+    } else if remove > n {
+        for _ in common..remove {
+            let _ = ed.lines.try_remove(at + common)
+        }
+    }
+    if ed.lines.len() == 0 { ed.lines.push("") }
+    if ed.lexers.len() > at + 1 { ed.lexers.truncate(at + 1) }
+    if ed.md_lex.len() > at + 1 { ed.md_lex.truncate(at + 1) }
+    ed.rev += 1
+    if n != remove {
+        for i in 0..ed.marks.len() {
+            let r = ed.marks[i].at.r
+            if r >= at + remove {
+                ed.marks[i].at.r = r + n - remove
+            } else if r >= at + n && n > 0 {
+                ed.marks[i].at.r = at + n - 1
+            }
+        }
+        ed.gmarks.retain { r => r < at || r >= at + remove || r < at + n }
+        for i in 0..ed.gmarks.len() {
+            if ed.gmarks[i] >= at + remove { ed.gmarks[i] = ed.gmarks[i] + n - remove }
+        }
+        for i in 0..ed.jumps.len() {
+            if ed.jumps[i].r >= at + remove { ed.jumps[i].r = ed.jumps[i].r + n - remove }
+        }
+    }
+}
+
+fn record(mut ed: Editor, at: u64, remove: u64, move add: Vec<str>) {
+    let old = ed.lines.slice(at, at + remove)
+    if old.len() == add.len() {
+        let same = true
+        for i in 0..old.len() {
+            if old[i] != add[i] { same = false; break }
+        }
+        if same { return }
+    }
+    splice_lines(mut ed, at, remove, add)
+    ed.changed = true
+    ed.dirty = true
+    let k = ed.open_group.len()
+    if k > 0 && remove == 1 && add.len() == 1 && ed.open_group[k - 1].at == at && ed.open_group[k - 1].old.len() == 1 && ed.open_group[k - 1].new.len() == 1 {
+        ed.open_group[k - 1].new = add
+        return
+    }
+    ed.open_group.push(Change { at, old, new: add })
+}
+
+/// The single edit primitive: replaces [a, b) with `text` and returns the end of the insertion.
+fn edit(mut ed: Editor, a0: Pos, b0: Pos, text: str) -> Pos {
+    let a = clamp_pos(ed, a0)
+    let b1 = clamp_pos(ed, b0)
+    let b = if before(b1, a) { a } else { b1 }
+    let add = split_nl(text)
+    let n = add.len()
+    let end_c = if n == 1 { a.c + add[0].len() } else { add[n - 1].len() }
+    let first = "${head(ed.lines[a.r], a.c)}${add[0]}"
+    add[0] = first
+    let rest = tail(ed.lines[b.r], b.c)
+    add[n - 1].push(rest)
+    record(mut ed, a.r, b.r - a.r + 1, move add)
+    pos(a.r + n - 1, end_c)
+}
+
+fn put(mut ed: Editor, a: Pos, b: Pos, text: str) {
+    let _ = edit(mut ed, a, b, text)
+}
+
+fn set_line(mut ed: Editor, r: u64, move text: str) {
+    let add: Vec<str> = [text]
+    record(mut ed, r, 1, move add)
+}
+
+fn del_lines(mut ed: Editor, a: u64, b: u64) {
+    let none: Vec<str> = []
+    if a == 0 && b >= last_row(ed) {
+        let one: Vec<str> = [""]
+        record(mut ed, 0, nlines(ed), move one)
+        return
+    }
+    record(mut ed, a, b - a + 1, move none)
+}
+
+fn ins_lines(mut ed: Editor, at: u64, move add: Vec<str>) {
+    if add.len() == 0 { return }
+    record(mut ed, at, 0, move add)
+}
+
+fn replace_lines(mut ed: Editor, a: u64, b: u64, move add: Vec<str>) {
+    if add.len() == 0 { del_lines(mut ed, a, b); return }
+    record(mut ed, a, b - a + 1, move add)
+}
+
+fn text_between(ed: Editor, a0: Pos, b0: Pos) -> str {
+    let a = clamp_pos(ed, a0)
+    let b = clamp_pos(ed, b0)
+    if a.r == b.r { return sub(ed.lines[a.r], a.c, b.c) }
+    let out = tail(ed.lines[a.r], a.c)
+    for r in (a.r + 1)..b.r {
+        out.push("\n")
+        out.push(ed.lines[r])
+    }
+    out.push("\n")
+    out.push(head(ed.lines[b.r], b.c))
+    out
+}
+
+// ---------- undo ----------
+
+fn top_id(ed: Editor) -> u64 {
+    if ed.undo.len() == 0 { 0 } else { ed.undo[ed.undo.len() - 1].id }
+}
+
+fn commit(mut ed: Editor) {
+    if ed.open_group.len() == 0 { return }
+    let changes = std.mem.replace(mut ed.open_group, [])
+    ed.undo.push(UndoGroup { changes, before: ed.group_before, id: ed.next_id })
+    ed.next_id += 1
+    ed.redo = []
+    if ed.undo.len() > 1000 { let _ = ed.undo.try_remove(0) }
+    ed.dirty = top_id(ed) != ed.saved_id
+}
+
+pub fn editor_undo(mut ed: Editor) {
+    commit(mut ed)
+    let g = try { ed.undo.pop()? } catch { std.NotFound { .. } => {
+        oops(mut ed, "Already at oldest change")
+        return
+    } }
+    let i = g.changes.len()
+    while i > 0 {
+        i -= 1
+        splice_lines(mut ed, g.changes[i].at, g.changes[i].new.len(), g.changes[i].old)
+    }
+    let at = g.before
+    ed.redo.push(g)
+    ed.dirty = top_id(ed) != ed.saved_id
+    goto(mut ed, at)
+}
+
+pub fn editor_redo(mut ed: Editor) {
+    commit(mut ed)
+    let g = try { ed.redo.pop()? } catch { std.NotFound { .. } => {
+        oops(mut ed, "Already at newest change")
+        return
+    } }
+    for i in 0..g.changes.len() {
+        splice_lines(mut ed, g.changes[i].at, g.changes[i].old.len(), g.changes[i].new)
+    }
+    let at = g.before
+    ed.undo.push(g)
+    ed.dirty = top_id(ed) != ed.saved_id
+    goto(mut ed, at)
+}
+
+pub fn editor_mark_saved(mut ed: Editor) {
+    commit(mut ed)
+    ed.group_before = cur(ed)
+    ed.saved_id = top_id(ed)
+    ed.dirty = false
+    if ed.new_file {
+        ed.new_file = false
+        say(mut ed, "Created ${file_name(ed.path)}")
+    } else {
+        say(mut ed, "Saved ${file_name(ed.path)}")
+    }
+}
+
+// ---------- regions ----------
+
+fn chars_region(a: Pos, b: Pos) -> Region { Region { kind: .Chars, a, b } }
+fn lines_region(a: u64, b: u64) -> Region { Region { kind: .Lines, a: pos(umin(a, b), 0), b: pos(umax(a, b), 0) } }
+
+fn char_w_at(ed: Editor, p: Pos) -> u64 {
+    if p.c >= llen(ed, p.r) { return 1 }
+    umax(cell_w(cat(ed, p), vcol(ed, p), ed.opts.tabstop), 1)
+}
+
+fn sel_region(ed: Editor) -> Region {
+    let x = clamp_pos(ed, ed.anchor)
+    let y = clamp_pos(ed, cur(ed))
+    let a = if before(y, x) { y } else { x }
+    let b = if before(y, x) { x } else { y }
+    match ed.mode {
+        .VLine => lines_region(a.r, b.r),
+        .VBlock => {
+            let xa = vcol(ed, x)
+            let ya = vcol(ed, y)
+            let right = if ed.want >= EOL_WANT { EOL_WANT } else { umax(xa + char_w_at(ed, x), ya + char_w_at(ed, y)) }
+            Region { kind: .Block, a, b, left: umin(xa, ya), right }
+        },
+        _ => {
+            if b.c >= llen(ed, b.r) && b.r < last_row(ed) { chars_region(a, pos(b.r + 1, 0)) } else { chars_region(a, after_ch(ed, b)) }
+        },
+    }
+}
+
+/// Byte range [lo, hi) that `g` covers on row `r`.
+fn row_span(ed: Editor, g: Region, r: u64) -> (u64, u64) {
+    let n = llen(ed, r)
+    match g.kind {
+        .Lines => (0, n),
+        .Block => {
+            let lo = bcol(ed, r, g.left)
+            let hi = if g.right >= EOL_WANT { n } else {
+                let h = bcol(ed, r, g.right)
+                if h < n && vcol(ed, pos(r, h)) < g.right { nx(ed.lines[r], h) } else { h }
+            }
+            (lo, umax(lo, hi))
+        },
+        .Chars => {
+            let lo = if r == g.a.r { g.a.c } else { 0 }
+            let hi = if r == g.b.r { g.b.c } else { n }
+            (lo, umax(lo, hi))
+        },
+    }
+}
+
+fn region_text(ed: Editor, g: Region) -> str {
+    match g.kind {
+        .Chars => text_between(ed, g.a, g.b),
+        .Lines => join_range(ed.lines, g.a.r, g.b.r + 1),
+        .Block => {
+            let out = ""
+            for r in g.a.r..=g.b.r {
+                if r > g.a.r { out.push("\n") }
+                let (lo, hi) = row_span(ed, g, r)
+                out.push(sub(ed.lines[r], lo, hi))
+            }
+            out
+        },
+    }
+}
+
+fn region_start(ed: Editor, g: Region) -> Pos {
+    match g.kind {
+        .Chars => g.a,
+        .Lines => pos(g.a.r, fnb(ed, g.a.r)),
+        .Block => pos(g.a.r, bcol(ed, g.a.r, g.left)),
+    }
+}
+
+fn delete_region(mut ed: Editor, g: Region) {
+    match g.kind {
+        .Chars => put(mut ed, g.a, g.b, ""),
+        .Lines => del_lines(mut ed, g.a.r, g.b.r),
+        .Block => {
+            let add = Vec.new<str>()
+            for r in g.a.r..=g.b.r {
+                let (lo, hi) = row_span(ed, g, r)
+                add.push("${head(ed.lines[r], lo)}${tail(ed.lines[r], hi)}")
+            }
+            replace_lines(mut ed, g.a.r, g.b.r, move add)
+        },
+    }
+}
+
+/// Applies a per-text transform to every covered piece.
+fn map_region(mut ed: Editor, g: Region, op: u32) {
+    let add = Vec.new<str>()
+    for r in g.a.r..=g.b.r {
+        let (lo, hi) = row_span(ed, g, r)
+        let mid = sub(ed.lines[r], lo, hi)
+        let out = transform(mid, op)
+        add.push("${head(ed.lines[r], lo)}${out}${tail(ed.lines[r], hi)}")
+    }
+    replace_lines(mut ed, g.a.r, g.b.r, move add)
+}
+
+fn transform(s: str, op: u32) -> str {
+    if op == OP_LOWER { return std.text.lower(s) }
+    if op == OP_UPPER { return std.text.upper(s) }
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let e = nx(s, i)
+        if op == OP_TOGGLE {
+            let one = s[i..e]
+            let lo = std.text.lower(one)
+            if lo == one { out.push(std.text.upper(one)) } else { out.push(lo) }
+        } else {
+            std.text.push_scalar(mut out, op - OP_REPL)
+        }
+        i = e
+    }
+    out
+}
+
+// ---------- indentation ----------
+
+fn indent_w(ed: Editor, r: u64) -> u64 { vcol(ed, pos(r, fnb(ed, r))) }
+
+fn make_indent(ed: Editor, w: u64) -> str {
+    if ed.opts.expandtab { return spaces(w) }
+    let t = ed.opts.tabstop
+    "${std.text.repeat("\t", w / t)}${spaces(w % t)}"
+}
+
+fn set_indent(mut ed: Editor, r: u64, w: u64) {
+    let line = "${make_indent(ed, w)}${tail(ed.lines[r], fnb(ed, r))}"
+    set_line(mut ed, r, move line)
+}
+
+fn shift_lines(mut ed: Editor, a: u64, b: u64, right: bool, times: u64) {
+    let sw = umax(ed.opts.shiftwidth, 1) * times
+    for r in a..=b {
+        if llen(ed, r) == 0 { continue }
+        let w = indent_w(ed, r)
+        set_indent(mut ed, r, if right { w + sw } else { sat(w, sw) })
+    }
+}
+
+fn reindent(mut ed: Editor, a: u64, b: u64) {
+    let sw = umax(ed.opts.shiftwidth, 1)
+    let base = 0u64
+    let opens = false
+    let k = a
+    while k > 0 {
+        k -= 1
+        if !blank_line(ed.lines[k]) {
+            base = indent_w(ed, k)
+            opens = opens_block(ed.lines[k])
+            break
+        }
+    }
+    for r in a..=b {
+        if blank_line(ed.lines[r]) {
+            set_line(mut ed, r, "")
+            continue
+        }
+        let w = if opens { base + sw } else { base }
+        let c = cp_at(ed.lines[r], fnb(ed, r))
+        if c == 125 || c == 93 || c == 41 { w = sat(w, sw) }
+        set_indent(mut ed, r, w)
+        base = w
+        opens = opens_block(ed.lines[r])
+    }
+}
+
+fn opens_block(s: str) -> bool {
+    let t = s.trim_end_view()
+    t.ends_with("{") || t.ends_with("[") || t.ends_with("(")
+}
+
+// ---------- registers ----------
+
+fn reg_index(ed: Editor, name: u32) -> u64 {
+    for i in 0..ed.regs.len() {
+        if ed.regs[i].name == name { return i }
+    }
+    ed.regs.len()
+}
+
+fn reg_set(mut ed: Editor, name: u32, move text: str, kind: SelKind) {
+    let i = reg_index(ed, name)
+    let reg = Reg { name, text, kind }
+    if i < ed.regs.len() { ed.regs[i] = reg } else { ed.regs.push(reg) }
+}
+
+fn reg_get(ed: Editor, name: u32) -> Reg {
+    if name == 43 || name == 42 { return ed.clip.clone() }
+    if name == 46 { return Reg { name, text: ed.ins_text.clone() } }
+    if name == 58 {
+        let t = if ed.cmd_hist.len() > 0 { ed.cmd_hist[ed.cmd_hist.len() - 1].clone() } else { "" }
+        return Reg { name, text: t }
+    }
+    if name == 47 { return Reg { name, text: ed.find.last_vim.clone() } }
+    if name == 37 { return Reg { name, text: ed.path.clone() } }
+    let i = reg_index(ed, lower_c(if name == 0 { 34 } else { name }))
+    if i < ed.regs.len() { ed.regs[i].clone() } else { Reg { name } }
+}
+
+fn reg_has(ed: Editor, name: u32) -> bool {
+    let r = reg_get(ed, name)
+    r.text.len() > 0 || r.kind is .Lines
+}
+
+fn clip_write(mut ed: Editor, text: str, kind: SelKind) {
+    ed.clip = Reg { name: 43, text: text.clone(), kind }
+    ed.clip_dirty = true
+}
+
+/// Text as it appears on the system clipboard.
+fn clip_external(r: Reg) -> str {
+    if r.kind is .Lines { "${r.text}\n" } else { r.text.clone() }
+}
+
+/// Adopts clipboard text read from outside, keeping the shape when it is our own copy.
+fn clip_adopt(mut ed: Editor, raw: str) {
+    let text = clean_paste(raw)
+    if text == clip_external(ed.clip) { return }
+    if text.ends_with("\n") {
+        ed.clip = Reg { name: 43, text: head(text, text.len() - 1), kind: .Lines }
+    } else {
+        ed.clip = Reg { name: 43, text, kind: .Chars }
+    }
+}
+
+fn clean_paste(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13 {
+            out.push("\n")
+            if i + 1 < raw.len() && raw.byte(i + 1) == 10 { i += 1 }
+            i += 1
+        } else if (b < 32 && b != 9 && b != 10) || b == 127 {
+            i += 1
+        } else if b < 128 {
+            out.push(raw[i..(i + 1)])
+            i += 1
+        } else {
+            let e = nx(raw, i)
+            let c = cp_at(raw, i)
+            if c >= 0xa0 { out.push(raw[i..e]) }
+            i = e
+        }
+    }
+    out
+}
+
+fn store(mut ed: Editor, name: u32, text: str, kind: SelKind, yank: bool) {
+    if name == 95 { return }
+    let body = text.clone()
+    let k = kind
+    if is_upper(name) {
+        let old = reg_get(ed, name)
+        if reg_has(ed, name) {
+            if old.kind is .Lines || kind is .Lines {
+                body = "${old.text}\n${text}"
+                k = .Lines
+            } else {
+                body = "${old.text}${text}"
+            }
+        }
+        reg_set(mut ed, lower_c(name), body.clone(), k)
+    } else if is_lower(name) {
+        reg_set(mut ed, name, body.clone(), k)
+    } else if name == 43 || name == 42 {
+        clip_write(mut ed, body, k)
+    } else if yank {
+        reg_set(mut ed, 48, body.clone(), k)
+        clip_write(mut ed, body, k)
+    } else if kind is .Chars && !text.contains("\n") {
+        reg_set(mut ed, 45, body.clone(), k)
+    } else {
+        let d = 57u32
+        while d > 49 {
+            let i = reg_index(ed, d - 1)
+            if i < ed.regs.len() {
+                let prev = ed.regs[i].clone()
+                reg_set(mut ed, d, prev.text, prev.kind)
+            }
+            d -= 1
+        }
+        reg_set(mut ed, 49, body.clone(), k)
+    }
+    reg_set(mut ed, 34, move body, k)
+}
+
+// ---------- marks and jumps ----------
+
+fn mark_set(mut ed: Editor, name: u32, at: Pos) {
+    for i in 0..ed.marks.len() {
+        if ed.marks[i].name == name {
+            ed.marks[i].at = at
+            return
+        }
+    }
+    ed.marks.push(Mark { name, at })
+}
+
+fn mark_get(ed: Editor, name0: u32) -> Option<Pos> {
+    let name = if name0 == 96 { 39u32 } else { name0 }
+    for m in ed.marks {
+        if m.name == name { return .Some(clamp_pos(ed, m.at)) }
+    }
+    .None
+}
+
+fn push_jump(mut ed: Editor) {
+    let here = cur(ed)
+    mark_set(mut ed, 39, here)
+    ed.jumps.retain { j => j.r != here.r }
+    ed.jumps.push(here)
+    if ed.jumps.len() > 100 { let _ = ed.jumps.try_remove(0) }
+    ed.jump_at = ed.jumps.len()
+}
+
+fn jump_back(mut ed: Editor) {
+    if ed.jump_at == 0 { ed.failed = true; return }
+    if ed.jump_at == ed.jumps.len() {
+        let here = cur(ed)
+        ed.jumps.push(here)
+    }
+    ed.jump_at -= 1
+    let p = ed.jumps[ed.jump_at]
+    goto(mut ed, p)
+}
+
+fn jump_fwd(mut ed: Editor) {
+    if ed.jump_at + 1 >= ed.jumps.len() { ed.failed = true; return }
+    ed.jump_at += 1
+    let p = ed.jumps[ed.jump_at]
+    goto(mut ed, p)
+}
+
+// ---------- putting ----------
+
+fn repeat_reg(r: Reg, n: u64) -> str {
+    if n <= 1 { return r.text.clone() }
+    if r.kind is .Lines { "${std.text.repeat("${r.text}\n", n - 1)}${r.text}" } else { std.text.repeat(r.text, n) }
+}
+
+fn insert_block(mut ed: Editor, top: u64, left: u64, text: str, times: u64) {
+    let rows = split_nl(text)
+    let tab = ed.opts.tabstop
+    let width = 0u64
+    for l in rows { width = umax(width, vx(l, l.len(), tab)) }
+    let add = Vec.new<str>()
+    let extra = Vec.new<str>()
+    for i in 0..rows.len() {
+        let r = top + i
+        let base = if r < nlines(ed) { ed.lines[r].clone() } else { "" }
+        let w = vx(base, base.len(), tab)
+        if w < left { base.push(spaces(left - w)) }
+        let at = bx(base, left, tab)
+        let rest = tail(base, at)
+        let piece = ""
+        let pad = spaces(width - vx(rows[i], rows[i].len(), tab))
+        for t in 0..times {
+            piece.push(rows[i])
+            if t + 1 < times || rest.len() > 0 { piece.push(pad) }
+        }
+        let line = "${head(base, at)}${piece}${rest}"
+        if r < nlines(ed) { add.push(line) } else { extra.push(line) }
+    }
+    let have = add.len()
+    add.append_move(move extra)
+    record(mut ed, top, have, move add)
+}
+
+fn put_reg(mut ed: Editor, r: Reg, fwd: bool, n: u64, after: bool) {
+    if r.text.len() == 0 && !(r.kind is .Lines) {
+        oops(mut ed, "Nothing in register")
+        return
+    }
+    match r.kind {
+        .Lines => {
+            let at = if fwd { ed.row + 1 } else { ed.row }
+            let add = split_nl(repeat_reg(r, n))
+            let k = add.len()
+            ins_lines(mut ed, at, move add)
+            if after {
+                goto(mut ed, pos(umin(at + k, last_row(ed)), 0))
+            } else {
+                goto(mut ed, pos(at, fnb(ed, at)))
+            }
+        },
+        .Block => {
+            let start = if fwd { after_ch(ed, cur(ed)) } else { cur(ed) }
+            let left = vcol(ed, start)
+            insert_block(mut ed, ed.row, left, r.text, n)
+            goto(mut ed, pos(ed.row, bcol(ed, ed.row, left)))
+        },
+        .Chars => {
+            let start = if fwd { after_ch(ed, cur(ed)) } else { cur(ed) }
+            let text = repeat_reg(r, n)
+            let end = edit(mut ed, start, start, text)
+            if after {
+                goto(mut ed, end)
+            } else if end.r != start.r {
+                goto(mut ed, start)
+            } else {
+                goto(mut ed, pos(end.r, pv(ed.lines[end.r], end.c)))
+            }
+        },
+    }
+}

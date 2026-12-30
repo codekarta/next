@@ -1,0 +1,357 @@
+namespace view
+
+// Highlighting for code inside Markdown and for Markdown source in the editor.
+
+pub struct CodeLex {
+    /// 0 syntax package, 1 markup, 2 css, 3 mermaid, 4 markdown.
+    kind: u64 = 0,
+    lx: syntax.Lexer = syntax.start(""),
+    /// Inside a markup comment or tag.
+    mode: u64 = 0,
+}
+
+fn code_alias(lang: str) -> str {
+    if !(syntax.lang_from_name(lang) is .Plain) { return lang.clone() }
+    match lang {
+        "" | "text" | "txt" | "plaintext" | "plain" | "output" | "log" | "none" | "nohighlight" | "ascii" | "csv" | "tsv" => "",
+        "go" | "golang" | "java" | "cs" | "csharp" | "c#" | "scala" | "dart" | "zig" | "groovy" | "gradle" | "proto" | "protobuf" | "glsl" | "hlsl" | "wgsl" | "sol" | "solidity" | "v" | "odin" => "c",
+        "rb" | "ruby" | "elixir" | "ex" | "exs" | "crystal" | "nim" | "r" | "julia" | "jl" | "gdscript" | "coffee" | "coffeescript" | "perl" | "pl" => "python",
+        "shellscript" | "shell-session" | "sh-session" | "terminal" | "dockerfile" | "docker" | "make" | "makefile" | "cmake" | "powershell" | "ps1" | "pwsh" | "bat" | "batch" | "cmd" | "awk" | "nginx" => "shell",
+        "ini" | "cfg" | "conf" | "properties" | "env" | "dotenv" | "editorconfig" => "toml",
+        "jsonl" | "ndjson" | "geojson" => "json",
+        "node" | "vue" | "svelte" | "astro" | "graphql" | "gql" | "php" => "js",
+        "plpgsql" | "psql" | "hive" => "sql",
+        _ => "generic",
+    }
+}
+
+fn code_lex(lang: str) -> CodeLex {
+    match lang {
+        "html" | "htm" | "xml" | "svg" | "xhtml" | "plist" | "xaml" | "rss" => CodeLex { kind: 1 },
+        "css" | "scss" | "sass" | "less" => CodeLex { kind: 2 },
+        "mermaid" | "mmd" => CodeLex { kind: 3 },
+        "md" | "markdown" | "mdx" => CodeLex { kind: 4 },
+        _ => CodeLex { lx: syntax.start(code_alias(lang)) },
+    }
+}
+
+fn sp(mut out: Vec<syntax.Span>, a: u64, b: u64, tone: syntax.Tone) {
+    if b > a { out.push(syntax.Span { start: a, end: b, tone }) }
+}
+
+fn ident_end(l: str, i: u64) -> u64 {
+    let k = i
+    while k < l.len() && (is_word(l.byte(k).to_u32()) || l.byte(k) == 45 || l.byte(k) == 58 || l.byte(k) >= 128) { k += 1 }
+    k
+}
+
+fn quote_end(l: str, i: u64) -> u64 {
+    let q = l.byte(i)
+    let k = i + 1
+    while k < l.len() {
+        if l.byte(k) == 92 { k += 2; continue }
+        if l.byte(k) == q { return k + 1 }
+        k += 1
+    }
+    l.len()
+}
+
+fn lex_markup(mut c: CodeLex, l: str, mut out: Vec<syntax.Span>) {
+    let i = 0u64
+    let n = l.len()
+    while i < n {
+        if c.mode == 1 {
+            let e = umin(find_at(l, "-->", i), n)
+            let stop = umin(e + 3, n)
+            sp(mut out, i, stop, .Comment)
+            if e < n { c.mode = 0 }
+            i = stop
+            continue
+        }
+        let ch = l.byte(i)
+        if c.mode == 2 {
+            if ch == 62 { sp(mut out, i, i + 1, .Punctuation); c.mode = 0; i += 1 } else if ch == 34 || ch == 39 {
+                let e = quote_end(l, i)
+                sp(mut out, i, e, .StringLit)
+                i = e
+            } else if is_alpha(ch.to_u32()) || ch == 64 || ch == 58 {
+                let e = umax(ident_end(l, i + 1), i + 1)
+                sp(mut out, i, e, .Property)
+                i = e
+            } else { i = nx(l, i) }
+            continue
+        }
+        if has_at(l, i, "<!--") { c.mode = 1; continue }
+        if ch == 60 && i + 1 < n && (is_alpha(l.byte(i + 1).to_u32()) || l.byte(i + 1) == 47 || l.byte(i + 1) == 33 || l.byte(i + 1) == 63) {
+            let a = if is_alpha(l.byte(i + 1).to_u32()) { i + 1 } else { i + 2 }
+            sp(mut out, i, a, .Punctuation)
+            let e = ident_end(l, a)
+            sp(mut out, a, e, .Keyword)
+            c.mode = 2
+            i = e
+        } else if ch == 38 {
+            let e = find_at(l, ";", i)
+            if e < n && e - i < 10 { sp(mut out, i, e + 1, .Constant); i = e + 1 } else { i += 1 }
+        } else { i = nx(l, i) }
+    }
+}
+
+fn lex_css(mut c: CodeLex, l: str, mut out: Vec<syntax.Span>) {
+    let i = 0u64
+    let n = l.len()
+    let in_val = false
+    let selector = l.contains("{") && !l.trim_end().ends_with(";")
+    while i < n {
+        if (c.mode & 2) != 0 {
+            let e = find_at(l, "*/", i)
+            let stop = umin(e + 2, n)
+            sp(mut out, i, stop, .Comment)
+            if e < n { c.mode = c.mode & 1 }
+            i = stop
+            continue
+        }
+        let ch = l.byte(i)
+        let d = ch.to_u32()
+        if has_at(l, i, "/*") { c.mode = c.mode | 2; continue }
+        if ch == 34 || ch == 39 { let e = quote_end(l, i); sp(mut out, i, e, .StringLit); i = e; continue }
+        if ch == 123 { c.mode = 1; selector = false; sp(mut out, i, i + 1, .Punctuation); i += 1; continue }
+        if ch == 125 { c.mode = 0; in_val = false; sp(mut out, i, i + 1, .Punctuation); i += 1; continue }
+        if ch == 59 { in_val = false; sp(mut out, i, i + 1, .Punctuation); i += 1; continue }
+        if ch == 58 && !selector && (c.mode & 1) != 0 { in_val = true; sp(mut out, i, i + 1, .Operator); i += 1; continue }
+        if ch == 64 || ch == 33 || ch == 35 || ch == 36 || (ch == 46 && !in_val) || is_word(d) || ch == 45 {
+            let e = i + 1
+            while e < n && (is_word(l.byte(e).to_u32()) || l.byte(e) == 45 || (in_val && (l.byte(e) == 46 || l.byte(e) == 37))) { e += 1 }
+            let tone: syntax.Tone = if ch == 64 || ch == 33 { .Keyword } else if ch == 36 { .Parameter } else if in_val {
+                if ch == 35 || is_digit(d) || ch == 45 { .Number } else if bat(l, e) == 40 { .Function } else { .Constant }
+            } else if selector || (c.mode & 1) == 0 { .Type } else { .Property }
+            sp(mut out, i, e, tone)
+            i = e
+            continue
+        }
+        i = nx(l, i)
+    }
+}
+
+fn lex_mermaid(l: str, mut out: Vec<syntax.Span>) {
+    let i = 0u64
+    let n = l.len()
+    let words = " graph flowchart sequenceDiagram classDiagram stateDiagram stateDiagram-v2 erDiagram gantt pie mindmap timeline journey gitGraph quadrantChart xychart-beta subgraph end participant actor as loop alt else opt par and critical break rect note over left right of activate deactivate autonumber title section class classDef style linkStyle click direction state dateFormat axisFormat commit branch checkout merge showData TD TB BT LR RL "
+    while i < n {
+        let ch = l.byte(i)
+        if has_at(l, i, "%%") { sp(mut out, i, n, .Comment); return }
+        if ch == 34 { let e = quote_end(l, i); sp(mut out, i, e, .StringLit); i = e; continue }
+        if ch == 45 || ch == 61 || ch == 60 || (ch == 62 && i > 0) {
+            let e = i + 1
+            while e < n && (l.byte(e) == 45 || l.byte(e) == 61 || l.byte(e) == 62 || l.byte(e) == 46 || l.byte(e) == 60) { e += 1 }
+            sp(mut out, i, e, .Operator)
+            i = e
+            continue
+        }
+        if ch == 124 {
+            let e = umin(find_at(l, "|", i + 1) + 1, n)
+            sp(mut out, i, e, .StringLit)
+            i = e
+            continue
+        }
+        if is_digit(ch.to_u32()) {
+            let e = i
+            while e < n && (is_digit(l.byte(e).to_u32()) || l.byte(e) == 46) { e += 1 }
+            sp(mut out, i, e, .Number)
+            i = e
+            continue
+        }
+        if is_alpha(ch.to_u32()) {
+            let e = i
+            while e < n && is_word(l.byte(e).to_u32()) { e += 1 }
+            if has_at(l, e, "-v2") { e += 3 }
+            if has_at(l, e, "-beta") { e += 5 }
+            if words.contains(" ${sub(l, i, e)} ") { sp(mut out, i, e, .Keyword) } else { sp(mut out, i, e, .Function) }
+            i = e
+            continue
+        }
+        i = nx(l, i)
+    }
+}
+
+fn lex_code(mut c: CodeLex, l: str, mut out: Vec<syntax.Span>) {
+    if l.len() > 4000 { return }
+    match c.kind {
+        1 => lex_markup(mut c, l, mut out),
+        2 => lex_css(mut c, l, mut out),
+        3 => lex_mermaid(l, mut out),
+        4 => lex_md_line(l, mut out),
+        _ => syntax.lex_line(mut c.lx, l, mut out),
+    }
+}
+
+// ---------- Markdown source ----------
+
+fn lex_md_inline(l: str, from: u64, mut out: Vec<syntax.Span>) {
+    let i = from
+    let n = l.len()
+    while i < n {
+        let ch = l.byte(i)
+        if ch == 92 { i = nx(l, umin(i + 1, n)); continue }
+        if ch == 96 {
+            let a = i
+            while bat(l, a) == 96 { a += 1 }
+            let e = find_at(l, sub(l, i, a), a)
+            if e < n { sp(mut out, i, e + (a - i), .StringLit); i = e + (a - i) } else { i = a }
+            continue
+        }
+        if ch == 91 || (ch == 33 && bat(l, i + 1) == 91) {
+            let e = find_at(l, "]", i)
+            if e < n {
+                if bat(l, e + 1) == 40 || bat(l, e + 1) == 91 {
+                    let closer = if bat(l, e + 1) == 40 { ")" } else { "]" }
+                    let m = find_at(l, closer, e + 2)
+                    if m < n {
+                        sp(mut out, i, e + 1, .Function)
+                        sp(mut out, e + 1, m + 1, .Property)
+                        i = m + 1
+                        continue
+                    }
+                } else if bat(l, i + 1) == 94 || bat(l, i + 1) == 33 || bat(l, e + 1) == 58 {
+                    sp(mut out, i, e + 1, .Constant)
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        if (ch == 42 || ch == 95 || ch == 126 || ch == 61) && i + 1 < n && bat(l, i + 1) != 32 {
+            let dbl = bat(l, i + 1) == ch
+            let edge = i == 0 || !is_word(l.byte(i - 1).to_u32())
+            if (dbl || ch == 42 || (ch == 95 && edge)) && (ch != 95 || edge) {
+                let w = if dbl { 2u64 } else { 1u64 }
+                let e = find_at(l, sub(l, i, i + w), i + w)
+                if e < n && e > i + w && bat(l, e - 1) != 32 {
+                    let tone: syntax.Tone = if ch == 126 { .Deletion } else if ch == 61 { .Constant } else if dbl { .Type } else { .Parameter }
+                    sp(mut out, i, e + w, tone)
+                    i = e + w
+                    continue
+                }
+                i += w
+                continue
+            }
+        }
+        if has_at(l, i, "<!--") {
+            let e = umin(find_at(l, "-->", i) + 3, n)
+            sp(mut out, i, e, .Comment)
+            i = e
+            continue
+        }
+        if ch == 60 && (is_alpha(bat(l, i + 1).to_u32()) || bat(l, i + 1) == 47) {
+            let e = find_at(l, ">", i)
+            if e < n { sp(mut out, i, e + 1, .Keyword); i = e + 1; continue }
+        }
+        if ch == 104 && has_at(l, i, "http") && (has_at(l, i, "http://") || has_at(l, i, "https://")) {
+            let e = i
+            while e < n && l.byte(e) != 32 && l.byte(e) != 41 && l.byte(e) != 62 { e += 1 }
+            sp(mut out, i, e, .Property)
+            i = e
+            continue
+        }
+        if ch == 124 { sp(mut out, i, i + 1, .Punctuation) }
+        i = nx(l, i)
+    }
+}
+
+fn lex_md_line(l: str, mut out: Vec<syntax.Span>) {
+    let i = indent_end(l)
+    let n = l.len()
+    if i >= n { return }
+    let ch = l.byte(i)
+    if ch == 35 {
+        let e = i
+        while bat(l, e) == 35 { e += 1 }
+        if e - i <= 6 && (e == n || l.byte(e) == 32) { sp(mut out, i, n, .Keyword); return }
+    }
+    if ch == 45 || ch == 42 || ch == 95 || ch == 61 {
+        let t = tail(l, i).replace(" ", "")
+        if t.len() >= 3 && t.replace(sub(l, i, i + 1), "").len() == 0 { sp(mut out, i, n, .Punctuation); return }
+    }
+    if ch == 62 {
+        let e = i
+        while bat(l, e) == 62 || bat(l, e) == 32 { e += 1 }
+        sp(mut out, i, e, .Operator)
+        if has_at(l, e, "[!") { sp(mut out, e, n, .Constant) } else { sp(mut out, e, n, .Comment) }
+        return
+    }
+    if (ch == 45 || ch == 42 || ch == 43) && bat(l, i + 1) == 32 {
+        sp(mut out, i, i + 1, .Number)
+        i += 2
+    } else if is_digit(ch.to_u32()) {
+        let e = i
+        while is_digit(bat(l, e).to_u32()) { e += 1 }
+        if (bat(l, e) == 46 || bat(l, e) == 41) && bat(l, e + 1) == 32 {
+            sp(mut out, i, e + 1, .Number)
+            i = e + 2
+        }
+    }
+    if has_at(l, i, "[ ]") || has_at(l, i, "[x]") || has_at(l, i, "[X]") {
+        sp(mut out, i, i + 3, .Constant)
+        i += 3
+    }
+    lex_md_inline(l, i, mut out)
+}
+
+/// Highlighting state between lines of Markdown source.
+pub struct MdLex {
+    /// 0 start of file, 1 body, 2 front matter, 3 fence, 4 comment.
+    mode: u64 = 0,
+    fence: u8 = 0,
+    run: u64 = 0,
+    code: CodeLex = CodeLex {},
+}
+
+fn lex_md(mut m: MdLex, l: str, mut out: Vec<syntax.Span>) {
+    if l.len() > 4000 { return }
+    if m.mode == 0 {
+        if l.trim_end() == "---" {
+            m.mode = 2
+            m.code = code_lex("yaml")
+            sp(mut out, 0, l.len(), .Punctuation)
+            return
+        }
+        m.mode = 1
+    }
+    if m.mode == 2 {
+        if l.trim_end() == "---" || l.trim_end() == "..." {
+            m.mode = 1
+            sp(mut out, 0, l.len(), .Punctuation)
+        } else { lex_code(mut m.code, l, mut out) }
+        return
+    }
+    if m.mode == 3 {
+        if fence_closes(l, m.fence, m.run) {
+            m.mode = 1
+            sp(mut out, 0, l.len(), .Punctuation)
+        } else {
+            lex_code(mut m.code, l, mut out)
+            if out.len() == 0 { sp(mut out, 0, l.len(), .StringLit) }
+        }
+        return
+    }
+    if m.mode == 4 {
+        sp(mut out, 0, l.len(), .Comment)
+        if l.contains("-->") { m.mode = 1 }
+        return
+    }
+    let run = fence_run(l)
+    if run > 0 {
+        m.mode = 3
+        m.fence = fence_char(l)
+        m.run = run
+        let i = 0u64
+        while i < l.len() && l.byte(i) != m.fence { i += 1 }
+        m.code = code_lex(code_lang(tail(l, i + run)))
+        sp(mut out, 0, l.len(), .Punctuation)
+        return
+    }
+    if l.trim().starts_with("<!--") && !l.contains("-->") {
+        m.mode = 4
+        sp(mut out, 0, l.len(), .Comment)
+        return
+    }
+    lex_md_line(l, mut out)
+}

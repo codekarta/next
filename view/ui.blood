@@ -1,0 +1,700 @@
+namespace view
+
+@derive(std.Eq)
+pub enum Msg {
+    Quit,
+    Edit,
+    ToggleMarkdown,
+    Stay,
+}
+
+@derive(std.Eq, Copy)
+pub enum Mode {
+    Page,
+    Markdown,
+    Edit,
+    Image,
+}
+
+@derive(std.Eq, Copy)
+pub enum After {
+    Stay,
+    Quit,
+    Edit,
+}
+
+pub struct State {
+    pub path: str,
+    pub title: str,
+    pub mode: Mode,
+    pub lines: Vec<str>,
+    pub offset: u64,
+    pub view_rows: u64,
+    pub view_cols: u64,
+    pub markdown_preview: bool,
+    pub editor: Editor,
+    pub saved: str,
+    pub picture: Option<image.Image>,
+    pub after: After,
+    pub pdf_text: bool,
+    pub md: MdView = MdView {},
+}
+
+pub fn State.page(move path: str, move title: str, move lines: Vec<str>) -> State {
+    State {
+        path,
+        title,
+        mode: .Page,
+        lines,
+        offset: 0,
+        view_rows: 1,
+        view_cols: 80,
+        markdown_preview: true,
+        editor: Editor.open("", ""),
+        saved: "",
+        picture: .None,
+        after: .Stay,
+        pdf_text: false,
+    }
+}
+
+pub fn State.markdown(move path: str, preview: str, move source: str) -> State {
+    let s = State.page(move path, "Markdown preview", preview_lines(preview))
+    s.mode = .Markdown
+    s.markdown_preview = true
+    s.saved = source
+    s
+}
+
+pub fn State.edit(move path: str, move text: str) -> State {
+    let editor = Editor.open(path.clone(), text.clone())
+    State {
+        path: path.clone(),
+        title: "Edit  ${file_name(path)}",
+        mode: .Edit,
+        lines: [],
+        offset: 0,
+        view_rows: 1,
+        view_cols: 80,
+        markdown_preview: false,
+        editor,
+        saved: text,
+        picture: .None,
+        after: .Stay,
+        pdf_text: false,
+    }
+}
+
+pub fn State.image(move path: str, move picture: image.Image) -> State {
+    let s = State.page(path.clone(), "Image  ${file_name(path)}", [])
+    s.mode = .Image
+    s.picture = .Some(move picture)
+    s
+}
+
+fn key_event(ev: terminal.Event) -> Option<tui.KeyEvent> {
+    if ev is .Key { code, mods, kind, .. } {
+        .Some(tui.KeyEvent { code, mods, kind })
+    } else {
+        .None
+    }
+}
+
+fn clamp_offset(mut s: State) {
+    let body = if s.view_rows > 0 { s.view_rows } else { 1 }
+    let max_off = if s.lines.len() > body { s.lines.len() - body } else { 0 }
+    if s.offset > max_off { s.offset = max_off }
+}
+
+fn reload_markdown(mut s: State) needs { std.sys.Fs } {
+    let text = if s.markdown_preview {
+        try { markdown_preview(s.path, s.view_cols)? } catch { _ => "(could not render Markdown)" }
+    } else {
+        try { markdown_source(s.path)? } catch { _ => "(could not read Markdown)" }
+    }
+    s.lines = if s.markdown_preview { preview_lines(text) } else { wrap_lines(text, s.view_cols) }
+    s.title = if s.markdown_preview { "Markdown preview  ${file_name(s.path)}" } else { "Markdown source  ${file_name(s.path)}" }
+    clamp_offset(mut s)
+}
+
+fn folder_of(path: str, cwd: str, home: str) -> str {
+    let full = if path.starts_with("/") || cwd.len() == 0 { path.clone() } else { std.path.normalize(std.path.join(cwd, path)) }
+    let dir = std.path.parent(full) ?? ""
+    if home.len() > 1 && (dir == home || dir.starts_with("${home}/")) { return "~${tail(dir, home.len())}" }
+    dir
+}
+
+/// The folder that should hold `path`, when that folder is missing.
+fn missing_folder(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() == 0 { return "" }
+    let ok = try { (std.sys.Fs.stat(dir)?).kind is .Dir | .Symlink } catch { std.sys.IoError { .. } => false }
+    if ok { "" } else { dir }
+}
+
+/// Prepares the editor for `path`. A path that does not exist opens an empty buffer,
+/// and the file is created only when it is saved.
+fn editor_state(path: str, move text: str) -> State needs { std.sys.Fs } {
+    let s = State.edit(path.clone(), move text)
+    md_attach(mut s)
+    if !(std.sys.Fs.exists(path) ?? true) {
+        s.editor.new_file = true
+        let gone = missing_folder(path)
+        if gone.len() > 0 {
+            oops(mut s.editor, "New file, but folder ${gone} does not exist")
+        } else {
+            say(mut s.editor, "New file. Press i to type, :w to save")
+        }
+    }
+    s
+}
+
+/// Writes `text`, giving a newly created file the usual 0644 permissions.
+fn write_editor_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let created = !(std.sys.Fs.exists(path)?)
+    if created {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        std.sys.Fs.close_quiet(move fd)
+    }
+    try { std.sys.write_text(path, text)? } catch { err => {
+        if created { let _ = try std.sys.Fs.remove(path) }
+        fail err
+    } }
+}
+
+fn save_editor(mut s: State) -> tui.Action needs { std.sys.Fs } {
+    let text = editor_file_text(s.editor)
+    let other = s.editor.save_as.clone()
+    s.editor.save_as = ""
+    let quit = s.editor.quit_after_save
+    s.editor.quit_after_save = false
+    let target = if other.len() > 0 { other.clone() } else { s.path.clone() }
+    if other.len() > 0 && (std.sys.Fs.exists(target) ?? true) {
+        oops(mut s.editor, "File exists: ${target}")
+        return .Redraw
+    }
+    try { write_editor_file(target, text)? } catch {
+        std.sys.IoError { .. } => {
+            let gone = missing_folder(target)
+            oops(mut s.editor, if gone.len() > 0 { "Could not save: folder ${gone} does not exist" } else { "Could not save ${file_name(target)}" })
+            return .Redraw
+        }
+    }
+    if other.len() > 0 {
+        say(mut s.editor, "Wrote ${file_name(target)}")
+    } else {
+        editor_mark_saved(mut s.editor)
+        s.saved = text
+    }
+    if quit {
+        s.after = .Quit
+        return .Quit
+    }
+    .Redraw
+}
+
+fn editor_act(mut s: State, act: EdAction) -> tui.Action needs { std.sys.Fs } {
+    match act {
+        .None => .None,
+        .Redraw => .Redraw,
+        .Save => save_editor(mut s),
+        .Quit => {
+            if s.editor.dirty && !s.editor.force_quit {
+                open_confirm(mut s.editor)
+                return .Redraw
+            }
+            s.after = .Quit
+            .Quit
+        },
+        .Reload => {
+            let text = try { open_editor(s.path)? } catch { _ => {
+                oops(mut s.editor, "Could not reload ${file_name(s.path)}")
+                return .Redraw
+            } }
+            load_buffer(mut s.editor, text)
+            keep_visible(mut s.editor)
+            s.saved = text
+            say(mut s.editor, "Reloaded ${file_name(s.path)}")
+            .Redraw
+        },
+    }
+}
+
+fn editor_event(mut s: State, ev: terminal.Event, rx: [u8], now: u64, token: str) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { kind, button, col, row, mods, .. } {
+        s.editor.action = .None
+        if !editor_mouse(mut s.editor, kind, button, col.to_u64(), row.to_u64(), mods, now) { return .None }
+        let act = s.editor.action
+        s.editor.action = .None
+        return editor_act(mut s, if act is .None { .Redraw } else { act })
+    }
+    if ev is .Paste { span } {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end > rx.len() { return .None }
+        let text = std.text.from_utf8_lossy(rx[start..end])
+        let k = wire_key(token, text)
+        if k != 0 {
+            let act = feed(mut s.editor, k)
+            return editor_act(mut s, act)
+        }
+        if s.editor.confirm_sub { return .None }
+        paste_event(mut s.editor, text)
+        return .Redraw
+    }
+    let act = editor_handle(mut s.editor, ev)
+    editor_act(mut s, act)
+}
+
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs } {
+    if s.mode is .Edit {
+        draw_editor(mut s.editor, mut v)
+        return
+    }
+    s.view_cols = v.width().to_u64()
+    let chrome = 2u16
+    let rows = v.height()
+    s.view_rows = if rows > chrome { (rows - chrome).to_u64() } else { 1 }
+    clamp_offset(mut s)
+    let th = v.theme()
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { mut v =>
+        v.row_keyed("title", width: .Fill, height: .fixed(1), padding: .x(1), background: th.raised, focusable: true) { mut v =>
+            v.text(s.title, foreground: th.accent.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            if s.mode is .Markdown {
+                v.text("p toggle   e edit   q close", foreground: th.quiet.foreground)
+            } else if s.mode is .Image {
+                v.text("q to close", foreground: th.quiet.foreground)
+            } else if s.pdf_text {
+                v.text("t pages   j/k scroll   q close", foreground: th.quiet.foreground)
+            } else {
+                v.text("j/k scroll   q close", foreground: th.quiet.foreground)
+            }
+        }
+        if s.mode is .Image {
+            match s.picture {
+                .Some(picture) => draw_image(picture, mut v, s.view_cols, s.view_rows),
+                .None => v.text("This image could not be opened", foreground: th.quiet.foreground),
+            }
+        } else {
+            let body = s.view_rows
+            let start = s.offset
+            let end = if start + body < s.lines.len() { start + body } else { s.lines.len() }
+            v.col_keyed("body", width: .Fill, height: .Fill, padding: .x(1)) { mut v =>
+                for i in start..end {
+                    v.text_untrusted(s.lines[i], foreground: th.text.foreground, wrap: true)
+                }
+            }
+            v.row_keyed("status", width: .Fill, height: .fixed(1), padding: .x(1), background: th.sunken) { mut v =>
+                let shown_end = if end == 0 { 0 } else { end }
+                v.text("${s.offset + 1}-${shown_end} / ${s.lines.len()}", foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+fn draw_image(picture: image.Image, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let (fit_cols, fit_rows) = fit_cells(picture, cols, rows, 1, 2, 0)
+    let pixel_rows = fit_rows * 2
+    let sized = try { resample_image(picture, fit_cols.to_u32(), pixel_rows.to_u32())? } catch {
+        _ => {
+            v.text("This image could not be resized")
+            return
+        }
+    }
+    let y = 0u32
+    v.col_keyed("image", width: .Fill, height: .Fill) { mut v =>
+        while y + 1 < sized.h {
+            v.row_keyed("r${y}", width: .Fill, height: .fixed(1)) { mut v =>
+                for cell in half_block_row(sized, y) {
+                    let (tr, tg, tb, br, bg, bb) = cell
+                    v.text("▀", foreground: ui.tokens.PackedColor.rgb(tr, tg, tb), background: ui.tokens.PackedColor.rgb(br, bg, bb))
+                }
+            }
+            y += 2
+        }
+    }
+}
+
+pub fn on_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
+    match move msg {
+        .Quit => {
+            s.after = .Quit
+            .Quit
+        },
+        .Edit => {
+            s.after = .Edit
+            .Quit
+        },
+        .ToggleMarkdown => {
+            s.markdown_preview = !s.markdown_preview
+            reload_markdown(mut s)
+            .Redraw
+        },
+        .Stay => .None,
+    }
+}
+
+fn page_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        s.after = .Quit
+        return .Quit
+    }
+    let body = if s.view_rows > 0 { s.view_rows } else { 1 }
+    if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+        s.offset += 1
+        clamp_offset(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+        if s.offset > 0 { s.offset -= 1 }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(' ', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        s.offset += body
+        clamp_offset(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        s.offset = if s.offset > body { s.offset - body } else { 0 }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('g', 0), ev) {
+        s.offset = 0
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('G', 0), ev) {
+        s.offset = s.lines.len()
+        clamp_offset(mut s)
+        return .Redraw
+    }
+    .None
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event, _rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    if s.mode is .Edit { return editor_event(mut s, ev, _rx, 0, "") }
+    if s.mode is .Image {
+        if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            s.after = .Quit
+            return .Quit
+        }
+        return .None
+    }
+    if s.mode is .Markdown {
+        if tui.matches_chord(tui.chord('p', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+            s.markdown_preview = !s.markdown_preview
+            reload_markdown(mut s)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('e', 0), ev) {
+            s.after = .Edit
+            return .Quit
+        }
+        return page_key(mut s, ev)
+    }
+    if s.mode is .Page {
+        if s.pdf_text && tui.matches_chord(tui.chord('t', 0), ev) {
+            s.after = .Edit
+            return .Quit
+        }
+        return page_key(mut s, ev)
+    }
+    .None
+}
+
+fn image_quit(buf: [u8], n: u64) -> bool {
+    if n == 0 { return false }
+    if n == 1 && (buf[0] == 'q' || buf[0] == 'Q' || buf[0] == 0x1b || buf[0] == '\r' || buf[0] == '\n') { return true }
+    for i in 0..n {
+        if buf[i] == 'q' || buf[i] == 'Q' { return true }
+    }
+    false
+}
+
+fn paint_image(mut host: terminal.Host, path: str, picture: image.Image) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let size = host.size()
+    let cols = if size.ws_col == 0 { 80u64 } else { size.ws_col.to_u64() }
+    let rows = if size.ws_row < 3 { 24u64 } else { (size.ws_row - 2).to_u64() }
+    let native = native_images()
+    let (cell_w, cell_h) = if native {
+        cell_pixels(cols, size.ws_row.to_u64(), size.ws_xpixel.to_u64(), size.ws_ypixel.to_u64())
+    } else {
+        (1u64, 2u64)
+    }
+    let (fit_cols, fit_rows) = fit_cells(picture, cols, rows, cell_w, cell_h, 0)
+    let drawn = if native {
+        let (pixel_w, pixel_h) = kitty_pixels(picture, fit_cols, fit_rows, cell_w, cell_h)
+        try { kitty_escape(picture, pixel_w, pixel_h, fit_cols)? } catch {
+            _ => try { half_block_escape(picture, fit_cols, fit_rows * 2, 0)? } catch { _ => "" }
+        }
+    } else {
+        try { half_block_escape(picture, fit_cols, fit_rows * 2, 0)? } catch { _ => "" }
+    }
+    let frame = "\u{1b}[?25l\u{1b}[2J\u{1b}[HImage  ${file_name(path)}    q to close\r\n${drawn}"
+    let _ = host.write(std.bytes.of_str(frame))
+}
+
+/// The cells below the one-row header and the pixel size of that area.
+@derive(Copy)
+pub struct PdfArea {
+    pub cols: u64,
+    pub rows: u64,
+    pub px_w: u64,
+    pub px_h: u64,
+}
+
+pub fn pdf_area(size: terminal.Winsize, native: bool) -> PdfArea {
+    let cols = if size.ws_col == 0 { 80u64 } else { size.ws_col.to_u64() }
+    let total = if size.ws_row == 0 { 24u64 } else { size.ws_row.to_u64() }
+    let rows = if total > 1 { total - 1 } else { 1 }
+    if !native { return PdfArea { cols, rows, px_w: cols, px_h: rows * 2 } }
+    let xp = size.ws_xpixel.to_u64()
+    let yp = size.ws_ypixel.to_u64()
+    if xp >= cols && yp >= total {
+        PdfArea { cols, rows, px_w: xp, px_h: yp * rows / total }
+    } else {
+        PdfArea { cols, rows, px_w: cols * 16, px_h: rows * 32 }
+    }
+}
+
+/// Where a page sits inside `area`. `by_height` names the axis the page fills.
+@derive(Copy)
+pub struct PdfFit {
+    pub cols: u64,
+    pub rows: u64,
+    pub left: u64,
+    pub top: u64,
+    pub by_height: bool,
+}
+
+pub fn pdf_fit(area: PdfArea, w: u64, h: u64) -> PdfFit {
+    let iw = if w < 1 { 1 } else { w }
+    let ih = if h < 1 { 1 } else { h }
+    let by_height = iw * area.px_h <= ih * area.px_w
+    let cols = if by_height { std.num.clamp((area.cols * iw * area.px_h + ih * area.px_w / 2) / (ih * area.px_w), 1, area.cols) } else { area.cols }
+    let rows = if by_height { area.rows } else { std.num.clamp((area.rows * ih * area.px_w + iw * area.px_h / 2) / (iw * area.px_h), 1, area.rows) }
+    PdfFit { cols, rows, left: (area.cols - cols) / 2, top: (area.rows - rows) / 2, by_height }
+}
+
+fn clip_cells(text: str, limit: u64) -> str {
+    let count = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if count == limit { return text[0..i].clone() }
+        i = char_end(text, i)
+        count += 1
+    }
+    text.clone()
+}
+
+pub fn pdf_header(path: str, page: u64, pages: u64, cols: u64) -> str {
+    let count = "${page + 1}/${pages}"
+    let keys = "    n/p page   t text   q close"
+    let name = file_name(path)
+    let fixed = 5 + 2 + count.len() + keys.len()
+    if cols >= fixed + 8 {
+        return "PDF  ${clip_cells(name, cols - fixed)}  ${count}${keys}"
+    }
+    clip_cells("${count}  ${name}", cols)
+}
+
+fn pdf_blocks(picture: image.Image, fit: PdfFit) -> str fails { Fail } {
+    let sized = resample_image(picture, fit.cols.to_u32(), (fit.rows * 2).to_u32())?
+    let out = ""
+    for row in 0..fit.rows {
+        out.push("\u{1b}[${fit.top + row + 2};${fit.left + 1}H")
+        for cell in half_block_row(sized, (row * 2).to_u32()) {
+            let (tr, tg, tb, br, bg, bb) = cell
+            out.push("\u{1b}[38;2;${tr};${tg};${tb}m\u{1b}[48;2;${br};${bg};${bb}m▀")
+        }
+    }
+    out.push("\u{1b}[0m")
+    out
+}
+
+fn pdf_blocks_or_note(picture: image.Image, fit: PdfFit) -> str {
+    try { pdf_blocks(picture, fit)? } catch { _ => "\u{1b}[2;1HThis page could not be drawn" }
+}
+
+pub fn pdf_frame(area: PdfArea, native: bool, header: str, picture: image.Image) -> str {
+    let fit = pdf_fit(area, picture.w.to_u64(), picture.h.to_u64())
+    let drawn = if native {
+        let at = "\u{1b}[${fit.top + 2};${fit.left + 1}H"
+        let (c, r) = if fit.by_height { (0u64, fit.rows) } else { (fit.cols, 0u64) }
+        match try kitty_fixed_escape(picture, c, r) {
+            .Ok(img) => "${at}${img}",
+            .Err(_) => pdf_blocks_or_note(picture, fit),
+        }
+    } else {
+        pdf_blocks_or_note(picture, fit)
+    }
+    // Synchronized output keeps the cleared screen hidden while the next page arrives.
+    "\u{1b}[?2026h\u{1b}[?25l\u{1b}[2J\u{1b}[H${header}${drawn}\u{1b}[?2026l"
+}
+
+fn paint_pdf(mut host: terminal.Host, path: str, picture: image.Image, page: u64, pages: u64) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let native = native_images()
+    let area = pdf_area(host.size(), native)
+    let _ = host.write(std.bytes.of_str(pdf_frame(area, native, pdf_header(path, page, pages, area.cols), picture)))
+}
+
+fn pdf_cmd(ev: terminal.Event) -> u8 {
+    let .Key { code, mods, kind, .. } = ev else { return 0 }
+    if kind == terminal.KEY_RELEASE { return 0 }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return 0 }
+    if code == 'q' || code == 'Q' || code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER { return 1 }
+    if code == 't' || code == 'T' { return 2 }
+    if code == 'n' || code == 'N' || code == 'l' || code == 'j' || code == ' ' { return 3 }
+    if code == terminal.KEY_RIGHT || code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN { return 3 }
+    if code == 'p' || code == 'P' || code == 'h' || code == 'k' { return 4 }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP { return 4 }
+    if code == 'g' || code == terminal.KEY_HOME { return 5 }
+    if code == 'G' || code == terminal.KEY_END { return 6 }
+    0
+}
+
+fn pdf_target(cmd: u8, page: u64, pages: u64) -> u64 {
+    if cmd == 3 && page + 1 < pages { return page + 1 }
+    if cmd == 4 && page > 0 { return page - 1 }
+    if cmd == 5 { return 0 }
+    if cmd == 6 && pages > 0 { return pages - 1 }
+    page
+}
+
+// Applies one batch of input. Returns the exit code (0 close, 2 text) or -1 to stay.
+// Mouse motion, focus changes, and terminal replies leave `page` and `resized` alone.
+fn pdf_input(mut keys: terminal.InputStream, mut rx: std.bytes.Bytes, report: bool, now: u64, pages: u64, mut page: u64, mut resized: bool, mut resumed: bool) -> i32 {
+    loop {
+        let ev = if report { terminal.decode_host_report(mut keys, rx.view_of(), now) } else { terminal.decode(mut keys, rx.view_of(), now) }
+        if ev is terminal.Event.None { break }
+        if ev is .Resize { .. } {
+            resized = true
+            if keys.cursor.resumed { resumed = true }
+            continue
+        }
+        let cmd = pdf_cmd(ev)
+        if cmd == 1 { return 0 }
+        if cmd == 2 { return 2 }
+        page = pdf_target(cmd, page, pages)
+    }
+    terminal.compact_input(mut keys, mut rx)
+    -1
+}
+
+pub fn run_pdf(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, PdfDraw } {
+    let pages = try { pdf_page_count(path)? } catch { _ => return 1 }
+    let host = terminal.Host.open()
+    defer terminal.Host.close(move host)
+    if !host.is_tty() { return 1 }
+    let page = 0u64
+    let native = native_images()
+    let size = host.size()
+    let area = pdf_area(size, native)
+    let picture = try { pdf_render_page(path, page, area.px_w, area.px_h)? } catch { _ => return 1 }
+    paint_pdf(mut host, path, picture, page, pages)
+    let buf = Vec.filled<u8>(1024, 0)
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let deadline = keys.wait_deadline(0)
+        host.sync_input_deadline(deadline)
+        let n = host.read(deadline, mut buf)
+        if n < 0 { return 1 }
+        rx.push_bytes(buf.view_of()[0..n.to_u64()])
+        let next = page
+        let resized = false
+        let resumed = false
+        let exit = pdf_input(mut keys, mut rx, host.last_read_was_report(), host.now(), pages, mut next, mut resized, mut resumed)
+        if exit >= 0 { return exit }
+        let now_size = if resized { host.size() } else { size }
+        if next == page && now_size == size && !resumed { continue }
+        let next_area = pdf_area(now_size, native)
+        match try pdf_render_page(path, next, next_area.px_w, next_area.px_h) {
+            .Ok(drawn) => {
+                picture = move drawn
+                page = next
+            },
+            .Err(_) => if now_size == size && !resumed { continue },
+        }
+        size = now_size
+        paint_pdf(mut host, path, picture, page, pages)
+    }
+}
+
+pub fn run_image(path: str, picture: image.Image) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env } {
+    let host = terminal.Host.open()
+    defer terminal.Host.close(move host)
+    if !host.is_tty() { return 1 }
+    paint_image(mut host, path, picture)
+    let buf = Vec.filled<u8>(64, 0)
+    loop {
+        let n = host.read(0, mut buf)
+        if n < 0 { return 1 }
+        if host.last_read_was_report() {
+            paint_image(mut host, path, picture)
+            continue
+        }
+        if image_quit(buf.view_of(), n.to_u64()) { return 0 }
+    }
+}
+
+pub fn run_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs } {
+    let config = tui.RunConfig { title: s.title.clone() }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let _ = tui.run(
+        mut rt, mut s, config, wake, inbox,
+        { mut st, mut v => draw(mut st, mut v) },
+        { mut st, move msg => on_msg(mut st, move msg) },
+        { mut st, ev, rx => on_event(mut st, ev, rx) },
+    )
+    if s.after is .Edit { 2 } else { 0 }
+}
+
+fn live_event(mut s: State, ev: terminal.Event, rx: [u8], host: ClipHost, token: str) -> tui.Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, EdClip, MdFont } {
+    let now = 0u64
+    let k = 0u32
+    if ev is .Key { code, mods, kind, .. } {
+        if kind != terminal.KEY_RELEASE { k = encode_key(code, mods) }
+    } else if ev is .Mouse { kind, .. } {
+        now = std.sys.Clock.now()
+        if kind == terminal.MOUSE_PRESS && (s.editor.panel is .Menu || s.editor.panel is .Palette) { k = modk(118) }
+    } else if ev is .Paste { span } {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end <= rx.len() && end - start < 80 { k = wire_key(token, std.text.from_utf8_lossy(rx[start..end])) }
+    }
+    if k != 0 && wants_clip(s.editor, k) { clip_load(mut s.editor, host) }
+    let act = md_event(mut s, ev, rx, now, token)
+    clip_flush(mut s.editor, host)
+    act
+}
+
+pub fn run_editor_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, EdClip, MdFont } {
+    let config = tui.RunConfig { title: s.title.clone() }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let host = clip_host()
+    let token = editor_token()
+    s.editor.ui.nerd = native_images()
+    s.editor.ui.folder = folder_of(s.path, std.sys.Env.var("PWD") ?? "", std.sys.Env.var("HOME") ?? "")
+    md_setup(mut s)
+    if token.len() > 0 { write_tty(editor_wire("ready", token)) }
+    let _ = tui.run(
+        mut rt, mut s, config, wake, inbox,
+        { mut st, mut v => live_draw(mut st, mut v) },
+        { mut st, move msg => on_msg(mut st, move msg) },
+        { mut st, ev, rx => live_event(mut st, ev, rx, host, token) },
+    )
+    media_clear(mut s.md.media)
+    md_flush(mut s.md)
+    if token.len() > 0 { write_tty(editor_wire("bye", token)) }
+    0
+}

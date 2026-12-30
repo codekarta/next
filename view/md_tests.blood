@@ -1,0 +1,271 @@
+namespace view
+
+fn md_sample() -> str {
+    "---
+title: Sample Doc
+tags: [a, b]
+---
+
+# Main Title
+
+Some **bold**, *italic*, ~~gone~~, `code`, ==mark== and a [link](#second-part) with a note[^1] and $$x^2$$.
+
+## Second Part
+
+- one
+  - nested
+- two
+
+1. first
+2. second
+
+- [ ] todo
+- [x] done
+
+> quoted text
+
+> [!WARNING]
+> careful now
+
+| Name | Qty |
+|:-----|----:|
+| pear | 3 |
+| plum | 12 |
+
+```rust
+fn main() { let x = 1; }
+```
+
+$$$$
+\\frac{a}{b}
+$$$$
+
+---
+
+[^1]: The footnote.
+"
+}
+
+fn md_page(src: str, w: u64) -> MdPage needs { std.sys.Fs, MdFont } {
+    let m = MdMedia {}
+    md_layout(md_parse(src), mut m, editor_pal(tui.Theme.dark(.Truecolor)), w, false, true)
+}
+
+fn page_text(pg: MdPage) -> str {
+    let out = ""
+    for r in pg.rows { out.push("${row_text(r).trim_end()}\n") }
+    out
+}
+
+fn md_state(text: str) -> State needs { std.sys.Fs } { editor_state("/nonexistent-dir/doc.md", text.clone()) }
+
+fn md_screen(mut s: State, w: u16, h: u16) -> str needs { std.sys.Fs, MdFont } {
+    let app = tui.TestApp.new<Msg>(w, h)
+    let _ = app.draw { mut v => draw_md(mut s, mut v) }
+    app.text()
+}
+
+fn md_press(mut s: State, seq: str) -> tui.Action needs { std.sys.Fs, MdFont } {
+    let act: tui.Action = .None
+    for k in parse_keys(seq) {
+        let ev = if k >= K_CTRL && k < K_ALT { terminal.Event.Key { code: k - K_CTRL, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS } } else { press(k) }
+        act = md_event(mut s, ev, [], 0, "")
+    }
+    act
+}
+
+fn long_doc() -> str {
+    let out = ""
+    for i in 0..40 { out.push("## Part ${i}\n\nText for part ${i} with [jump](#part-30).\n\n") }
+    out
+}
+
+test "markdown layout covers the common elements" {
+    provide { std.sys.SystemFs, MdFont } {
+        let pg = md_page(md_sample(), 70)
+        let t = page_text(pg)
+        for want in ["Sample Doc", "Main Title", "bold", "• one", "◦ nested", "1. first", "☐ todo", "☑ done", "┃ quoted text", "Warning", "careful now", "│ pear │", "fn main()", "rust", "The footnote.", "[1]"] {
+            assert t.contains(want)
+        }
+        assert !t.contains("**") && !t.contains("[!WARNING]") && !t.contains("```")
+        assert pg.heads.len() == 2 && pg.heads[1].slug == "second-part" && pg.heads[1].src == 9
+        assert pg.codes.len() == 1
+        for w in [8u64, 12, 20, 33, 200] {
+            let small = md_page(md_sample(), w)
+            for r in small.rows { assert r.l.w <= w }
+        }
+        assert page_text(md_page("---\n", 150)).contains(rep("─", 150))
+    }
+}
+
+test "markdown layout styles text and code" {
+    provide { std.sys.SystemFs, MdFont } {
+        let pg = md_page("**b** *i* ~~s~~ [l](https://x.org)\n\n```rust\nfn main() {}\n```\n", 60)
+        let seen = 0u64
+        for r in pg.rows {
+            for s in r.l.segs {
+                if s.text == "b" && s.style.bold { seen += 1 }
+                if s.text == "i" && s.style.italic { seen += 1 }
+                if s.text == "s" && s.style.strike { seen += 1 }
+                if s.text == "l" && s.style.underline { seen += 1 }
+                if s.text == "fn" { seen += 1 }
+            }
+        }
+        assert seen == 5
+        let spans = Vec.new<syntax.Span>()
+        let mx = MdLex {}
+        lex_md(mut mx, "# Title", mut spans)
+        assert spans.len() > 0
+        assert math_text("\\alpha + \\beta").contains("α")
+    }
+}
+
+test "mermaid diagrams render as text and graphics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, MdFont } {
+        let kinds: Vec<str> = [
+            "graph TD\nA[Start] --> B[Finish]",
+            "sequenceDiagram\nAlice->>Bob: Hello\nBob-->>Alice: Hi",
+            "stateDiagram-v2\n[*] --> Idle\nIdle --> Busy",
+            "classDiagram\nAnimal <|-- Duck",
+            "pie title Pets\n\"Dogs\" : 3\n\"Cats\" : 2",
+            "mindmap\n  root((Root))\n    Child",
+            "erDiagram\nCUSTOMER ||--o{ ORDER : places",
+            "gitGraph\ncommit\nbranch dev\ncommit\ncheckout main\nmerge dev",
+            "timeline\ntitle History\n2002 : LinkedIn\n2004 : Facebook",
+            "gantt\ntitle Plan\nsection A\nTask :a1, 2024-01-01, 10d\nNext :after a1, 5d",
+            "journey\ntitle Day\nsection Work\nTea: 5: Me",
+            "xychart-beta\nx-axis [a, b]\nbar [1, 5]",
+        ]
+        let p = editor_pal(tui.Theme.dark(.Truecolor))
+        let m = MdMedia { gfx: true, cw: 8, ch: 16 }
+        load_fonts(mut m)
+        for k in kinds {
+            let src = "```mermaid\n${k}\n```\n"
+            let t = page_text(md_page(src, 80))
+            assert !t.contains("Mermaid") && !t.contains("mermaid")
+            let pg = md_layout(md_parse(src), mut m, p, 80, true, true)
+            let t2 = page_text(pg)
+            assert !t2.contains("Mermaid")
+            if pg.rows[0].pic > 0 { assert send_pic(mut m, pg.rows[0].pic - 1, p) }
+        }
+        if m.fonts {
+            assert m.outbox.contains("a=T,U=1")
+            let pg = md_layout(md_parse("# Big heading\n"), mut m, p, 80, true, true)
+            assert pg.rows.len() >= 2 && pg.rows[0].pic > 0 && pg.rows[0].alt == "Big heading"
+        }
+        let odd = page_text(md_page("```mermaid\nrequirementDiagram\nrequirement r {\n}\n```\n", 80))
+        assert odd.contains("not supported") && odd.contains("requirement r")
+    }
+}
+
+test "markdown opens in a live split" {
+    provide { std.sys.SystemFs, MdFont } {
+        let s = md_state("# Hello\n\n**world**\n")
+        let t = md_screen(mut s, 120, 20)
+        assert s.md.mode == V_SPLIT && s.md.x == 61 && s.editor.ui.cols == 60
+        assert t.contains("**world**") && t.contains("Preview") && t.contains("NORMAL")
+        let _ = md_press(mut s, "Gofresh<Esc>")
+        let _ = md_screen(mut s, 120, 20)
+        assert page_text(s.md.page).contains("fresh")
+        let _ = md_press(mut s, "<C-k>")
+        let full = md_screen(mut s, 120, 20)
+        assert s.md.mode == V_FULL && s.md.w == 120 && !full.contains("**world**") && full.contains("world")
+        let _ = md_press(mut s, "e")
+        assert s.md.mode == V_SPLIT && !s.md.focus
+        let _ = md_press(mut s, " s")
+        let only = md_screen(mut s, 120, 20)
+        assert s.md.mode == V_EDIT && s.editor.ui.cols == 120 && only.contains("Preview")
+        let _ = md_press(mut s, " s")
+        let _ = md_screen(mut s, 120, 20)
+        let _ = md_press(mut s, "<C-w>")
+        assert s.md.focus
+        let _ = md_press(mut s, "<Esc>")
+        assert !s.md.focus
+        let _ = md_screen(mut s, 40, 10)
+        assert s.md.w == 0 && s.editor.ui.cols == 40
+        let _ = md_screen(mut s, 50, 4)
+        let _ = md_press(mut s, "<C-k>")
+        let _ = md_screen(mut s, 20, 5)
+        // Closing with unsaved changes asks first.
+        let _ = md_press(mut s, "q")
+        assert s.editor.panel is .Confirm && s.md.mode == V_SPLIT
+        assert !md_state_plain().md.on
+    }
+}
+
+fn md_state_plain() -> State needs { std.sys.Fs } { editor_state("/nonexistent-dir/doc.txt", "x") }
+
+test "markdown viewer scrolls, searches, and follows links" {
+    provide { std.sys.SystemFs, MdFont } {
+        let s = md_state(long_doc())
+        let _ = md_screen(mut s, 120, 24)
+        let _ = md_press(mut s, "G")
+        let _ = md_screen(mut s, 120, 24)
+        assert s.md.top > 50
+        let _ = md_press(mut s, "gg<C-k>")
+        let _ = md_screen(mut s, 120, 24)
+        assert s.md.top == 0
+        let _ = md_press(mut s, "/part 12<CR>")
+        assert s.md.hits.len() == 2 && s.md.top > 0
+        let _ = md_press(mut s, "n")
+        assert s.md.hit == 1
+        let _ = md_press(mut s, "<Esc>g")
+        let _ = md_press(mut s, "<Tab><CR>")
+        assert s.md.page.heads[30].row == s.md.top
+        let _ = md_press(mut s, "<BS>")
+        assert s.md.top == 0
+        let _ = md_press(mut s, "ojj<CR>")
+        assert s.md.top == s.md.page.heads[2].row
+        let _ = md_press(mut s, "]")
+        assert s.md.top == s.md.page.heads[3].row
+        let _ = md_press(mut s, "e")
+        assert s.editor.row == 12
+        let _ = md_screen(mut s, 120, 24)
+        let before_top = s.md.top
+        let _ = md_event(mut s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 90, row: 5, mods: 0 }, [], 0, "")
+        assert s.md.top == before_top + 3
+        let _ = md_press(mut s, "<C-k>")
+        assert md_press(mut s, "q") is .Quit
+    }
+}
+
+test "markdown viewer places pictures in the grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, MdFont } {
+        let tmp = std.r#test.TempDir.with_prefix("view-md-test")?
+        let dir = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let img = image.Image { w: 64, h: 64, pixels: canvas(64, 64, 0x336699) }
+            std.sys.Fs.write(std.path.join(dir, "a b.png"), image.png_encode(img)?)?
+            let path = std.path.join(dir, "doc.md")
+            let other = std.path.join(dir, "other.md")
+            std.sys.write_text(other, "# Other\n")?
+            let text = "# Heading\n\n![pic](a%20b.png)\n\n[next](other.md#other)\n"
+            let s = editor_state(path, text.clone())
+            let _ = md_screen(mut s, 120, 24)
+            assert page_text(s.md.page).contains("pic")
+            assert md_screen(mut s, 120, 24).contains("▀")
+            s.md.media.gfx = true
+            media_clear(mut s.md.media)
+            load_fonts(mut s.md.media)
+            s.md.made = 0
+            let app = tui.TestApp.new<Msg>(120, 24)
+            let _ = app.draw { mut v => draw_md(mut s, mut v) }
+            assert app.ansi_str().contains(placeholder_row(1, 1))
+            assert s.md.media.outbox.contains("a=T,U=1")
+            let ask = PeekAsk { dir: dir.clone(), cols: 60, rows: 20, page: 0, cell_w: 8, cell_h: 16, image_id: 0x0a0b40, path: path.clone() }
+            std.sys.write_text(path, text)?
+            let side = std.text.from_utf8_lossy(peek_markdown(ask, text.len())?)
+            assert side.starts_with("rich ") && side.contains(",16,") && side.contains("a=T,U=1")
+            let hdr = head(side, find_at(side, "\n", 0)).split(" ")
+            assert hdr[2] == "720897" && parse_index(hdr[3], 0) > 0
+            let _ = md_press(mut s, "<C-k>")
+            let _ = md_screen(mut s, 120, 24)
+            let _ = md_press(mut s, "<Tab><Tab>")
+            assert md_press(mut s, "<CR>") is .Quit
+            assert s.md.next == "${other}\nother" && s.md.next_full
+            true
+        } catch { _ => false }
+        assert ok
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

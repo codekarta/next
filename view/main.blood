@@ -1,0 +1,176 @@
+namespace view
+
+fn usage() -> str {
+    "Usage: view <file>\nOpen a file inside this terminal.\n"
+}
+
+fn fail_text(err: Fail) -> str {
+    match err {
+        .Io { err } => "${err}",
+        .Message { text } => text.clone(),
+    }
+}
+
+fn show_error(text: str) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs } {
+    let s = State.page("", "Could not open", preview_lines("${text}\n\nPress q to return."))
+    let _ = run_ui(mut s)
+}
+
+fn open_editor(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { err => fail Fail.Io { err } }
+    if !exists { return "" }
+    let data = try { std.sys.Fs.read(path)? } catch { err => fail Fail.Io { err } }
+    if !looks_like_text(data.view_of()) { fail Fail.Message { text: "This file is not text" } }
+    bytes_text(data.view_of())
+}
+
+fn run_editor(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, EdClip, MdFont } {
+    run_editor_at(path, false, "")
+}
+
+/// Runs the editor. Markdown files get a live preview, and following a link
+/// opens its target; closing that target returns here.
+fn run_editor_at(path: str, full: bool, anchor: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, EdClip, MdFont } {
+    let text = try { open_editor(path)? } catch { err => {
+        show_error(fail_text(err))
+        return 1
+    } }
+    let s = editor_state(path, move text)
+    if s.md.on {
+        s.md.anchor = anchor.clone()
+        if full { md_set_mode(mut s, V_FULL) }
+    }
+    loop {
+        let code = run_editor_ui(mut s)
+        if s.md.next.len() == 0 { return code }
+        let (next, frag) = split_once(s.md.next, "\n")
+        s.md.next = ""
+        s.after = .Stay
+        s.md.made = 0
+        if is_markdown_suffix(suffix_of(next)) { let _ = run_editor_at(next, s.md.next_full, frag) } else { let _ = open_path(next) }
+    }
+}
+
+fn show_pdf_text(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs } {
+    let previewed = try { extract_document(path)? } catch { err => {
+        show_error(fail_text(err))
+        return 1
+    } }
+    match previewed {
+        .Some((title, text)) => {
+            let s = State.page(path.clone(), move title, preview_lines(text))
+            s.pdf_text = true
+            run_ui(mut s)
+        },
+        .None => {
+            show_error("Could not read this PDF")
+            1
+        },
+    }
+}
+
+fn open_pdf(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, PdfDraw, EdClip } {
+    if pdf_draw_ready() {
+        loop {
+            let drawn = run_pdf(path)
+            if drawn == 2 {
+                if show_pdf_text(path) != 2 { return 0 }
+                continue
+            }
+            if drawn == 0 { return 0 }
+            break
+        }
+    }
+    let code = show_pdf_text(path)
+    if code == 2 { 0 } else { code }
+}
+
+fn open_path(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, EdClip, MdFont } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return run_editor(path) }
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => {
+        show_error("Could not open ${path}")
+        return 1
+    } }
+    if !(stat.kind is .File) {
+        show_error("Select a regular file")
+        return 1
+    }
+    let suffix = suffix_of(path)
+    // An empty text file has nothing to preview, so it goes straight to the editor.
+    if stat.len == 0 && (is_markdown_suffix(suffix) || is_json_suffix(suffix) || is_csv_suffix(suffix)) { return run_editor(path) }
+    if is_image_suffix(suffix) || suffix.len() == 0 {
+        let picture = try { Option<image.Image>.Some(load_image(path)?) } catch { err => {
+            if is_image_suffix(suffix) {
+                show_error(fail_text(err))
+                return 1
+            }
+            Option<image.Image>.None
+        } }
+        match picture {
+            .Some(img) => return run_image(path, img),
+            .None => (),
+        }
+    } else {
+        let picture = try { Option<image.Image>.Some(load_image(path)?) } catch { _ => Option<image.Image>.None }
+        match picture {
+            .Some(img) => return run_image(path, img),
+            .None => (),
+        }
+    }
+    if is_markdown_suffix(suffix) { return run_editor(path) }
+    if suffix == ".pdf" { return open_pdf(path) }
+    if is_sheet_suffix(suffix) || is_csv_suffix(suffix) { return open_sheets(path) }
+    if office_format(suffix).len() > 0 { return open_office(path) }
+    let previewed = try { extract_document(path)? } catch { err => {
+        show_error(fail_text(err))
+        return 1
+    } }
+    match previewed {
+        .Some((title, text)) => {
+            let s = State.page(path.clone(), move title, preview_lines(text))
+            return run_ui(mut s)
+        },
+        .None => (),
+    }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        show_error("Could not read ${path}")
+        return 1
+    } }
+    if looks_like_text(data.view_of()) { return run_editor(path) }
+    let s = State.page(path.clone(), "Binary  ${file_name(path)}", preview_lines(hex_dump(path, data.view_of(), stat.len)))
+    run_ui(mut s)
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup } {
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, PdfDraw, EdClip, MdFont } {
+        match std.sys.Env.arg(0) {
+            .Some(flag) => if flag == "-h" || flag == "--help" {
+                try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            },
+            .None => {
+                std.sys.Stdio.eprintln(usage())
+                return 2
+            },
+        }
+        if (std.sys.Env.arg(0) ?? "") == "--peek" { return run_peek() }
+        if !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("view needs a terminal")
+            return 2
+        }
+        let path = match std.sys.Env.arg(0) {
+            .Some(value) => value,
+            .None => {
+                std.sys.Stdio.eprintln(usage())
+                return 2
+            },
+        }
+        let code = open_path(path)
+        if code == 0 { 0 } else { 1 }
+    }
+}
+
+test "usage mentions a file" {
+    assert usage().contains("file")
+}

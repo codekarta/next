@@ -1,0 +1,307 @@
+namespace view
+
+// Prepares a read-only preview for the side pane of `files`:
+//   view --peek <dir> <cols> <rows> <page> <cell_w> <cell_h> <image_id> <path>
+// The result is written to <dir>/out as one header line and a body:
+//   text <page> <pages> <label>      then lines of text
+//   table <page> <pages> <label>     then lines that should not wrap
+//   note 0 1                         then an explanation
+//   blocks <cols> <rows> <page> <pages> <label>   then 6 bytes per cell
+//   rich <rows> <first_id> <ids> <bg>  then styled rows and escape sequences
+//   kitty <cols> <rows> <page> <pages> <label>    then the escape sequence
+// A zero <image_id> asks for blocks. Converted Office pages stay in <dir> for reuse.
+
+const PEEK_TEXT: u64 = 200_000
+const PEEK_MAX_FILE: u64 = 200_000_000
+const PEEK_ROWS: u64 = 2000
+const PEEK_COLS: u64 = 40
+
+struct PeekAsk {
+    dir: str,
+    cols: u64,
+    rows: u64,
+    page: u64,
+    cell_w: u64,
+    cell_h: u64,
+    image_id: u64,
+    path: str,
+}
+
+fn peek_bytes(head: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len() + 1)
+    out.push_str(head)
+    out.push_byte('\n')
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn peek_note(text: str) -> Vec<u8> { peek_bytes("note 0 1 ", std.bytes.of_str(text)) }
+
+fn peek_text(kind: str, text: str, page: u64, pages: u64, label: str) -> Vec<u8> {
+    let cut = text.len() > PEEK_TEXT
+    let body = if cut { text[0..text.floor_char_boundary(PEEK_TEXT)].clone() } else { text.clone() }
+    let clean = ""
+    for line in body.lines() {
+        clean.push(one_line(line.replace("\t", "    ")))
+        clean.push("\n")
+    }
+    if cut { clean.push("\n[Open the file to see the rest]\n") }
+    if clean.len() == 0 { return peek_note("This file is empty") }
+    peek_bytes("${kind} ${page} ${pages} ${one_line(label)}", std.bytes.of_str(clean))
+}
+
+fn peek_picture(ask: PeekAsk, img: image.Image, page: u64, pages: u64, label: str) -> Vec<u8> fails { Fail } {
+    let native = ask.image_id > 0
+    let cw = if native { ask.cell_w } else { 1 }
+    let ch = if native { ask.cell_h } else { 2 }
+    let area = PdfArea { cols: ask.cols, rows: ask.rows, px_w: ask.cols * cw, px_h: ask.rows * ch }
+    let fit = pdf_fit(area, img.w.to_u64(), img.h.to_u64())
+    if native {
+        let (w, h) = kitty_pixels(img, fit.cols, fit.rows, cw, ch)
+        let png = if w == img.w && h == img.h {
+            try { image.png_encode(img)? } catch { _ => fail message("This image could not be shown") }
+        } else {
+            let sized = resample_image(img, w, h)?
+            try { image.png_encode(sized)? } catch { _ => fail message("This image could not be shown") }
+        }
+        let encoded = ""
+        std.enc.push_base64(mut encoded, png.view_of(), png.len(), .Standard)
+        let out = ""
+        let at = 0u64
+        while at < encoded.len() {
+            let end = std.num.min(at + 4096, encoded.len())
+            let more = if end < encoded.len() { 1u64 } else { 0u64 }
+            if at == 0 {
+                out.push("\u{1b}_Ga=T,U=1,f=100,q=2,i=${ask.image_id},c=${fit.cols},r=${fit.rows},m=${more};")
+            } else {
+                out.push("\u{1b}_Gm=${more},q=2;")
+            }
+            out.push(encoded[at..end])
+            out.push("\u{1b}\\")
+            at = end
+        }
+        return peek_bytes("kitty ${fit.cols} ${fit.rows} ${page} ${pages} ${label}", std.bytes.of_str(out))
+    }
+    let sized = resample_image(img, fit.cols.to_u32(), (fit.rows * 2).to_u32())?
+    let body = std.bytes.Bytes.with_capacity(fit.cols * fit.rows * 6)
+    for row in 0..fit.rows {
+        for cell in half_block_row(sized, (row * 2).to_u32()) {
+            let (tr, tg, tb, br, bg, bb) = cell
+            body.push_bytes([tr, tg, tb, br, bg, bb])
+        }
+    }
+    peek_bytes("blocks ${fit.cols} ${fit.rows} ${page} ${pages} ${label}", body.view_of())
+}
+
+fn peek_pdf(ask: PeekAsk, pdf: str, unit: str) -> Vec<u8> needs { PdfDraw } fails { Fail } {
+    let pages = pdf_page_count(pdf)?
+    let page = std.num.min(ask.page, pages - 1)
+    // Blocks look better when scaled down from a larger render.
+    let cw = if ask.image_id > 0 { ask.cell_w } else { 4 }
+    let ch = if ask.image_id > 0 { ask.cell_h } else { 8 }
+    let (w, h) = pdf_render_box(ask.cols * cw, ask.rows * ch)
+    let scale = if w > 1400 || h > 1400 { std.num.max(w, h) } else { 1400 }
+    let img = pdf_render_page(pdf, page, w * 1400 / scale, h * 1400 / scale)?
+    peek_picture(ask, img, page, pages, "${unit} ${page + 1} of ${pages}")?
+}
+
+fn peek_sheet(ask: PeekAsk) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let sheets = load_sheets(ask.path)?
+    let page = std.num.min(ask.page, sheets.len() - 1)
+    let s = sheets[page]
+    if s.height == 0 { return peek_text("table", "This sheet is empty", page, sheets.len(), s.name) }
+    let cols = std.num.min(s.width, PEEK_COLS)
+    let widths: Vec<u64> = Vec.new()
+    for c in 0..cols { widths.push(std.num.min(s.widths[c], 24)) }
+    let out = ""
+    let head: Vec<str> = Vec.new()
+    for c in 0..cols { head.push(fit_line(col_name(c), widths[c], false)) }
+    out.push(std.text.join(head, " │ "))
+    out.push("\n")
+    let end = std.num.min(s.height, PEEK_ROWS)
+    for r in 0..end {
+        let slot = row_slot(s, r)
+        let cells: Vec<str> = Vec.new()
+        for c in 0..cols {
+            let text = if slot < s.rows.len() {
+                let at = cell_slot(s.rows[slot], c)
+                if at < s.rows[slot].cells.len() {
+                    fit_line(s.rows[slot].cells[at].text, widths[c], s.rows[slot].cells[at].numeric)
+                } else { std.text.repeat(" ", widths[c]) }
+            } else { std.text.repeat(" ", widths[c]) }
+            cells.push(text)
+        }
+        out.push(std.text.join(cells, " │ "))
+        out.push("\n")
+        if out.len() > PEEK_TEXT { break }
+    }
+    let label = if sheets.len() > 1 { "${s.name} (${page + 1} of ${sheets.len()})" } else { "${s.height} × ${s.width}" }
+    peek_text("table", out, page, sheets.len(), label)
+}
+
+fn peek_head(path: str, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => fail Fail.Io { err } }
+    let data = try { std.sys.Fs.read_exact_at(fd, 0, len)? } catch { _ => [] }
+    let _ = try std.sys.Fs.close(move fd)
+    data
+}
+
+fn peek_plain(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    if size == 0 { return peek_note("This file is empty") }
+    let n = std.num.min(size, PEEK_TEXT + 8)
+    let data = peek_head(ask.path, n)?
+    // A cut through a multi-byte character should not make text look binary.
+    let probe = std.num.min(data.len(), 60_000)
+    let end = probe
+    if probe < data.len() || n < size {
+        while end > 0 && probe - end < 4 && (data[end - 1] & 0xc0u8) == 0x80u8 { end -= 1 }
+        if end > 0 && data[end - 1] >= 0xc0u8 { end -= 1 }
+    }
+    if !looks_like_text(data.view_of()[0..end]) { return peek_note("No preview for this file") }
+    peek_text("text", bytes_text(data.view_of()), 0, 1, "")
+}
+
+fn peek_seg(mut out: str, text: str, o: tui.Style, base: u32) {
+    let t = text.replace("\u{1f}", "")
+    if t.len() == 0 { return }
+    let f = 0u64
+    if o.bold { f += 1 }
+    if o.italic { f += 2 }
+    if o.underline { f += 4 }
+    if o.strike { f += 8 }
+    let bg = if o.background.is_default() { base } else { rgb_of(o.background) }
+    let fg = if o.foreground.is_default() { base } else { rgb_of(o.foreground) }
+    out.push("\u{1f}${fg},${if bg == base { 0x1000000u32 } else { bg }},${f},${t}")
+}
+
+/// Styled Markdown. Each row is a list of segments that start with 0x1f and
+/// `fg,bg,flags,`. Pictures follow the rows as escape sequences.
+fn peek_markdown(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, MdFont } fails { Fail } {
+    if size == 0 { return peek_note("This file is empty") }
+    let data = peek_head(ask.path, umin(size, PEEK_TEXT))?
+    let src = std.text.from_utf8_lossy(data.view_of()).replace("\r\n", "\n")
+    let p = editor_pal(tui.Theme.dark(.Truecolor))
+    let base = rgb_of(p.bg)
+    let m = MdMedia { dir: std.path.parent(ask.path) ?? "", bg: base, cw: ask.cell_w, ch: ask.cell_h, limit: 24 }
+    // A remote file was downloaded alone, so its images are not on this machine.
+    if m.dir == std.path.join(ask.dir, "remote") { m.images = false }
+    if ask.image_id > 0 {
+        m.gfx = true
+        m.id_base = if ask.image_id % 2 == 0 { 0x0b0000 } else { 0x0b8000 }
+        m.next_id = m.id_base
+        load_fonts(mut m)
+    }
+    let pg = md_layout(md_parse(src), mut m, p, ask.cols, m.gfx, false)
+    if pg.rows.len() == 0 { return peek_note("This file is empty") }
+    let out = ""
+    let count = umin(pg.rows.len(), 5000)
+    let sent = 0u64
+    let first = m.id_base + 1
+    for i in 0..count {
+        let r = pg.rows[i]
+        if r.pic > 0 && m.gfx {
+            let k = r.pic - 1
+            if !m.pics[k].sent && m.outbox.len() < 12_000_000 && send_pic(mut m, k, p) { sent = umax(sent, m.pics[k].id) }
+            if m.pics[k].sent {
+                let at = 0u64
+                for s in r.l.segs {
+                    if at >= r.px { break }
+                    peek_seg(mut out, s.text, s.style, base)
+                    at += width_of(s.text)
+                }
+                out.push("\u{1f}${m.pics[k].id},${r.prow},16,${m.pics[k].cols}\n")
+                continue
+            }
+            if r.alt.len() > 0 { peek_seg(mut out, fit(r.alt, ask.cols), stb(p.blue, p.bg), base) }
+            out.push("\n")
+            continue
+        }
+        let l = if r.pic > 0 { pic_line(r, m, p, p.fg, false) } else { cut_line(r.l, ask.cols) }
+        for s in l.segs { peek_seg(mut out, s.text, s.style, base) }
+        out.push("\n")
+    }
+    if size > PEEK_TEXT || count < pg.rows.len() {
+        out.push("\n")
+        peek_seg(mut out, "[Open the file to see the rest]", st(p.dim, p.bg), base)
+        out.push("\n")
+        count += 2
+    }
+    let n = if sent >= first { sent - first + 1 } else { 0 }
+    out.push(m.outbox)
+    peek_bytes("rich ${count} ${first} ${n} ${base}", std.bytes.of_str(out))
+}
+
+fn peek_build(ask: PeekAsk) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, MdFont } fails { Fail } {
+    let stat = try { std.sys.Fs.stat(ask.path)? } catch { err => fail Fail.Io { err } }
+    if !(stat.kind is .File) { return peek_note("No preview for this item") }
+    let suffix = suffix_of(ask.path)
+    let format = office_format(suffix)
+    let known = is_image_suffix(suffix) || is_markdown_suffix(suffix) || suffix == ".pdf" || format.len() > 0
+        || is_office_suffix(suffix) || is_csv_suffix(suffix) || is_json_suffix(suffix) || is_sqlite_suffix(suffix)
+        || is_zip_suffix(suffix) || is_tar_suffix(suffix) || suffix == ".xls" || suffix == ".ppt"
+    if !known { return peek_plain(ask, stat.len)? }
+    if stat.len > PEEK_MAX_FILE { return peek_note("This file is too large to preview") }
+    if is_image_suffix(suffix) {
+        let img = load_image(ask.path)?
+        return peek_picture(ask, img, 0, 1, "${img.w} × ${img.h}")?
+    }
+    if is_markdown_suffix(suffix) {
+        return peek_markdown(ask, stat.len)?
+    }
+    if is_sheet_suffix(suffix) || is_csv_suffix(suffix) { return peek_sheet(ask)? }
+    if suffix == ".pdf" && pdf_draw_ready() {
+        match try peek_pdf(ask, ask.path, "Page") {
+            .Ok(out) => return out,
+            .Err(_) => (),
+        }
+    }
+    if format.len() > 0 {
+        let tool = office_tool()
+        if tool.len() > 0 {
+            let cached = std.path.join(ask.dir, "pages.pdf")
+            let pdf = if file_there(cached) { cached } else {
+                // Convert aside so a cancelled run never leaves half a PDF in the cache.
+                let work = std.path.join(ask.dir, "work")
+                let _ = try std.sys.Fs.remove_tree(work)
+                let _ = try std.sys.Fs.make_dir_all(work)
+                let made = try { convert_office(tool, ask.path, work)? } catch { _ => "" }
+                let kept = if made.len() > 0 { try { std.sys.Fs.rename(made, cached)?; cached.clone() } catch { _ => "" } } else { "" }
+                let _ = try std.sys.Fs.remove_tree(work)
+                kept
+            }
+            if pdf.len() > 0 {
+                match try peek_pdf(ask, pdf, if format == ".pptx" { "Slide" } else { "Page" }) {
+                    .Ok(out) => return out,
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    match extract_document(ask.path)? {
+        .Some((_, text)) => peek_text("text", text, 0, 1, ""),
+        .None => peek_plain(ask, stat.len)?,
+    }
+}
+
+fn peek_arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+
+fn run_peek() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, MdFont } {
+    let ask = PeekAsk {
+        dir: peek_arg(1),
+        cols: std.num.clamp(parse_index(peek_arg(2), 40), 1, 290),
+        rows: std.num.clamp(parse_index(peek_arg(3), 20), 1, 290),
+        page: parse_index(peek_arg(4), 0),
+        cell_w: std.num.clamp(parse_index(peek_arg(5), 16), 1, 100),
+        cell_h: std.num.clamp(parse_index(peek_arg(6), 32), 1, 200),
+        image_id: parse_index(peek_arg(7), 0),
+        path: peek_arg(8),
+    }
+    if ask.dir.len() == 0 || ask.path.len() == 0 { return 2 }
+    let out = try { peek_build(ask)? } catch { err => peek_note(fail_text(err)) }
+    let part = std.path.join(ask.dir, "out.part")
+    try {
+        std.sys.Fs.write(part, out)?
+        std.sys.Fs.rename(part, std.path.join(ask.dir, "out"))?
+        0
+    } catch { _ => 1 }
+}

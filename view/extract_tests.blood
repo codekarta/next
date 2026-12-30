@@ -1,0 +1,242 @@
+namespace view
+
+fn solid_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels = Vec.filled<u8>((w.to_u64() * h.to_u64() * 4), 0)
+    for i in 0..(w.to_u64() * h.to_u64()) {
+        pixels[i * 4] = 220
+        pixels[i * 4 + 1] = 40
+        pixels[i * 4 + 2] = 40
+        pixels[i * 4 + 3] = 255
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+fn sample_pdf() -> Vec<u8> {
+    let stream = "BT /F1 12 Tf 20 100 Td (Hello PDF) Tj ET"
+    let body = ""
+    body.push("%PDF-1.4\n")
+    let o1 = body.len()
+    body.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = body.len()
+    body.push("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let o3 = body.len()
+    body.push("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+    let o4 = body.len()
+    body.push("4 0 obj\n<< /Length ${stream.len()} >>\nstream\n${stream}\nendstream\nendobj\n")
+    let o5 = body.len()
+    body.push("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let xref = body.len()
+    body.push("xref\n0 6\n0000000000 65535 f \n")
+    body.push("${pad10(o1)} 00000 n \n")
+    body.push("${pad10(o2)} 00000 n \n")
+    body.push("${pad10(o3)} 00000 n \n")
+    body.push("${pad10(o4)} 00000 n \n")
+    body.push("${pad10(o5)} 00000 n \n")
+    body.push("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n")
+    std.bytes.of_str(body)
+}
+
+fn sample_tounicode_pdf() -> Vec<u8> {
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<0001> <0048>\nendbfchar\nendcmap\n"
+    let stream = "BT /F1 12 Tf <0001> Tj ET"
+    let body = ""
+    body.push("%PDF-1.4\n")
+    let o1 = body.len()
+    body.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = body.len()
+    body.push("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let o3 = body.len()
+    body.push("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+    let o4 = body.len()
+    body.push("4 0 obj\n<< /Length ${stream.len()} >>\nstream\n${stream}\nendstream\nendobj\n")
+    let o5 = body.len()
+    body.push("5 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /Test /ToUnicode 6 0 R >>\nendobj\n")
+    let o6 = body.len()
+    body.push("6 0 obj\n<< /Length ${cmap.len()} >>\nstream\n${cmap}\nendstream\nendobj\n")
+    let xref = body.len()
+    body.push("xref\n0 7\n0000000000 65535 f \n")
+    body.push("${pad10(o1)} 00000 n \n")
+    body.push("${pad10(o2)} 00000 n \n")
+    body.push("${pad10(o3)} 00000 n \n")
+    body.push("${pad10(o4)} 00000 n \n")
+    body.push("${pad10(o5)} 00000 n \n")
+    body.push("${pad10(o6)} 00000 n \n")
+    body.push("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n")
+    std.bytes.of_str(body)
+}
+
+fn pad10(n: u64) -> str {
+    let raw = "${n}"
+    let out = ""
+    while out.len() + raw.len() < 10 { out.push("0") }
+    out.push(raw)
+    out
+}
+
+fn sample_xlsx() -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    zip.Archive.put(mut archive, "[Content_Types].xml", std.bytes.of_str("<Types></Types>").view_of(), .Stored)?
+    zip.Archive.put(mut archive, "xl/sharedStrings.xml", std.bytes.of_str("<sst><si><t>Name</t></si><si><t>Ada</t></si></sst>").view_of(), .Stored)?
+    zip.Archive.put(mut archive, "xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c><c r=\"B2\"><v>42</v></c></row></sheetData></worksheet>").view_of(), .Stored)?
+    zip.Archive.to_bytes(archive)
+}
+
+test "markdown preview lines survive rendered bullets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-md")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "SKILL.md")
+        let text = try {
+            std.sys.write_text(path, "# Skill\n\n- Open files\n- Keep going\n")?
+            let preview = markdown_preview(path, 80)?
+            let lines = preview_lines(preview)
+            std.text.join(lines, "\n")
+        } catch {
+            Fail.Io { .. } => "io",
+            Fail.Message { text } => text.clone(),
+            std.sys.IoError { .. } => "write",
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert text.contains("Skill")
+        assert text.contains("Open files")
+    }
+}
+
+test "png bytes decode" {
+    let png = solid_png(8, 4)?
+    let img = image.decode(png.view_of(), image.Caps.default())?
+    assert img.w == 8
+    assert img.h == 4
+}
+
+test "tounicode pdf extract finds mapped text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-tounicode")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "mapped.pdf")
+        let text = try {
+            std.sys.Fs.write(path, sample_tounicode_pdf())?
+            match extract_document(path)? {
+                .Some((_, body)) => body,
+                .None => "missing",
+            }
+        } catch {
+            Fail.Io { .. } => "io",
+            Fail.Message { text } => text.clone(),
+            std.sys.IoError { .. } => "write",
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert text.contains("H")
+    }
+}
+
+test "pdf extract finds page text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-pdf")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "hello.pdf")
+        let text = try {
+            std.sys.Fs.write(path, sample_pdf())?
+            match extract_document(path)? {
+                .Some((_, body)) => body,
+                .None => "missing",
+            }
+        } catch {
+            Fail.Io { .. } => "io",
+            Fail.Message { text } => text.clone(),
+            std.sys.IoError { .. } => "write",
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert text.contains("Hello PDF")
+    }
+}
+
+test "xlsx extract finds sheet cells" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-xlsx")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "book.xlsx")
+        let text = try {
+            std.sys.Fs.write(path, sample_xlsx()?)?
+            match extract_document(path)? {
+                .Some((_, body)) => body,
+                .None => "missing",
+            }
+        } catch {
+            Fail.Io { .. } => "io",
+            Fail.Message { text } => text.clone(),
+            std.sys.IoError { .. } => "write",
+            _ => "zip",
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert text.contains("Ada")
+        assert text.contains("42")
+    }
+}
+
+test "png file loads through the viewer helper" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("view-png")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "dot.png")
+        let w = try {
+            std.sys.Fs.write(path, solid_png(6, 3)?)?
+            let img = load_image(path)?
+            img.w
+        } catch {
+            Fail.Io { .. } => 0,
+            Fail.Message { .. } => 0,
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 0,
+            std.sys.IoError { .. } => 0,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert w == 6
+    }
+}
+
+test "half block glyph is one cell wide" {
+    assert ui.tokens.str_width_with("▀", .Unicode) == 1
+    assert ui.tokens.str_width_with("▀", .Wcwidth) == 1
+}
+
+test "half block preview keeps a compact fitted image" {
+    let png = solid_png(16, 8)?
+    let img = image.decode(png.view_of(), image.Caps.default())?
+    let (cols, rows) = fit_cells(img, 40, 12, 1, 2, 0)
+    assert cols <= 40
+    assert rows <= 12
+    let drawn = half_block_escape(img, cols, rows * 2, 0)?
+    assert drawn.contains("▀")
+    assert !drawn.contains("▀ ▀")
+}
+
+test "native cell size uses reported terminal pixels" {
+    let (cw, ch) = cell_pixels(80, 24, 1600, 960)
+    assert cw == 20
+    assert ch == 40
+    let (fw, fh) = cell_pixels(80, 24, 0, 0)
+    assert fw == 16
+    assert fh == 32
+}
+
+test "kitty preview keeps display pixels instead of an 8x16 downsample" {
+    let pixels = Vec.filled<u8>(2000 * 1000 * 4, 255)
+    let img = image.Image { w: 2000, h: 1000, pixels }
+    let (cell_w, cell_h) = cell_pixels(80, 24, 1600, 768)
+    let (fit_cols, fit_rows) = fit_cells(img, 80, 22, cell_w, cell_h, 0)
+    let (pixel_w, pixel_h) = kitty_pixels(img, fit_cols, fit_rows, cell_w, cell_h)
+    assert pixel_w > fit_cols * 8
+    assert pixel_h > fit_rows * 8
+    assert pixel_w <= 1600
+    assert pixel_h <= 768
+}
+
+test "kitty preview keeps the original pixels when the image already fits" {
+    let png = solid_png(64, 32)?
+    let img = image.decode(png.view_of(), image.Caps.default())?
+    let (pixel_w, pixel_h) = kitty_pixels(img, 40, 10, 16, 32)
+    assert pixel_w == 64
+    assert pixel_h == 32
+    let drawn = kitty_escape(img, pixel_w, pixel_h, 4)?
+    assert drawn.contains("\u{1b}_G")
+}

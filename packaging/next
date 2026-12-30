@@ -1,0 +1,42 @@
+#!/bin/sh
+# The `next` command. Switches the current terminal to Next, or opens a window with --window.
+set -eu
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+root=$(cd "$(dirname "$self")" && pwd -P)
+
+usage="Usage: next [--window] [--norc] [--version]"
+mode=
+count=$#
+while [ "$count" -gt 0 ]; do
+  arg=$1
+  shift
+  count=$((count - 1))
+  case $arg in
+    --window|-w) mode=--window ;;
+    --norc) set -- "$@" --norc ;;
+    --version|-V) echo "next $(cat "$root/VERSION")"; exit 0 ;;
+    --help|-h)
+      echo "$usage"
+      echo "Switches the current terminal to Next. Type exit or press Ctrl+D to go back."
+      echo "  --window  open Next in its own window"
+      echo "  --norc    skip personal startup files"
+      exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+done
+zsh=$(command -v zsh) || { echo "Next needs zsh. Install it and try again." >&2; exit 1; }
+
+if [ -n "$mode" ]; then
+  [ "$PWD" != / ] || cd "$HOME"
+else
+  # Variables inherited from a Next window do not apply to this terminal.
+  unset TERMINAL_NATIVE TERMINAL_DRAG TERMINAL_EDITOR TERMINAL_OPEN_FILES
+fi
+exec "$zsh" "$root/start" ${mode:+"$mode"} "$@"

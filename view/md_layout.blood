@@ -1,0 +1,937 @@
+namespace view
+
+// Lays out a parsed Markdown document as rows of styled cells.
+
+/// Actions stored in `Seg.act` of laid-out rows.
+const L_LINK: u64 = 1_000_000
+const L_COPY: u64 = 50_000_000
+
+struct MdRow {
+    l: Line = Line {},
+    /// Source line this row came from.
+    src: u64 = 0,
+    /// Picture index plus one, and where its row sits.
+    pic: u64 = 0,
+    prow: u64 = 0,
+    px: u64 = 0,
+    /// Text used for searching when the row is a picture.
+    alt: str = "",
+}
+
+struct MdHead {
+    level: u64 = 1,
+    title: str = "",
+    slug: str = "",
+    row: u64 = 0,
+    src: u64 = 0,
+}
+
+struct MdPage {
+    rows: Vec<MdRow> = [],
+    heads: Vec<MdHead> = [],
+    links: Vec<str> = [],
+    /// Row of the first appearance of each link, plus one.
+    link_rows: Vec<u64> = [],
+    codes: Vec<str> = [],
+    notes: Map<str, u64> = Map.new<str, u64>(),
+    width: u64 = 0,
+}
+
+struct Box_ {
+    quote: bool = false,
+    pre: Line = Line {},
+    mark: Line = Line {},
+    fresh: bool = false,
+    dim: bool = false,
+    tight: bool = false,
+}
+
+struct Lay {
+    page: MdPage = MdPage {},
+    p: Pal = Pal {},
+    width: u64 = 80,
+    stack: Vec<Box_> = [],
+    gap: bool = false,
+    src: u64 = 0,
+    nerd: bool = false,
+    copy: bool = true,
+    slugs: Map<str, u64> = Map.new<str, u64>(),
+}
+
+fn tint(p: Pal, base: ui.tokens.PackedColor, over: ui.tokens.PackedColor, pct: u32) -> ui.tokens.PackedColor {
+    if !p.rich { return base }
+    hx(mix(rgb_of(base), rgb_of(over), pct))
+}
+
+fn code_bg(p: Pal) -> ui.tokens.PackedColor { if p.rich { tint(p, p.bg, p.fg, 6) } else { p.bg } }
+fn edge_c(p: Pal) -> ui.tokens.PackedColor { if p.rich { tint(p, p.bg, p.fg, 22) } else { p.dim } }
+
+fn put_seg(mut l: Line, text: str, style: tui.Style, act: u64) {
+    if text.len() == 0 { return }
+    let n = l.segs.len()
+    l.w += width_of(text)
+    if n > 0 && l.segs[n - 1].act == act && l.segs[n - 1].style == style {
+        l.segs[n - 1].text.push(text)
+        return
+    }
+    l.segs.push(Seg { text: text.clone(), style, act })
+}
+
+fn line_text(l: Line) -> str {
+    let out = ""
+    for s in l.segs { out.push(s.text) }
+    out
+}
+
+fn rep(s: str, n: u64) -> str { std.text.repeat(s, n) }
+
+/// Cuts a line to `w` cells.
+fn cut_line(l: Line, w: u64) -> Line {
+    if l.w <= w { return l.clone() }
+    let out = Line {}
+    for s in l.segs {
+        let sw = width_of(s.text)
+        if out.w + sw <= w { put_seg(mut out, s.text, s.style, s.act); continue }
+        let room = w - out.w
+        let i = 0u64
+        let used = 0u64
+        while i < s.text.len() {
+            let g = glyph_w(cp_at(s.text, i))
+            if used + g > room { break }
+            used += g
+            i = nx(s.text, i)
+        }
+        put_seg(mut out, head(s.text, i), s.style, s.act)
+        break
+    }
+    out
+}
+
+// ---------- containers ----------
+
+fn indent_of(y: Lay) -> u64 {
+    let w = 0u64
+    for b in y.stack { w += b.pre.w }
+    w
+}
+
+fn room_of(y: Lay) -> u64 { umax(sat(y.width, indent_of(y)), 4) }
+
+fn prefix_of(mut y: Lay, upto: u64, use_marks: bool) -> Line {
+    let l = Line {}
+    for i in 0..umin(upto, y.stack.len()) {
+        if y.stack[i].fresh && use_marks {
+            append(mut l, y.stack[i].mark)
+            y.stack[i].fresh = false
+        } else { append(mut l, y.stack[i].pre) }
+    }
+    l
+}
+
+fn emit_row(mut y: Lay, body: Line) {
+    let l = prefix_of(mut y, y.stack.len(), true)
+    for s in body.segs {
+        if s.act >= L_LINK && s.act < L_COPY {
+            let k = s.act - L_LINK
+            if k < y.page.link_rows.len() && y.page.link_rows[k] == 0 { y.page.link_rows[k] = y.page.rows.len() + 1 }
+        }
+    }
+    append(mut l, body)
+    y.page.rows.push(MdRow { l, src: y.src })
+}
+
+fn emit_gap(mut y: Lay, upto: u64) {
+    if y.page.rows.len() == 0 { return }
+    let l = prefix_of(mut y, upto, false)
+    y.page.rows.push(MdRow { l, src: y.src })
+}
+
+/// Opens the space before a block.
+fn space_before(mut y: Lay) {
+    if y.gap { emit_gap(mut y, y.stack.len()) }
+    y.gap = false
+}
+
+fn emit_pic(mut y: Lay, m: MdMedia, pic: u64, center: bool, act: u64, alt: str) {
+    let cols = m.pics[pic - 1].cols
+    let rows = m.pics[pic - 1].rows
+    let off = if center { sat(room_of(y), cols) / 2 } else { 0 }
+    if act >= L_LINK && act < L_COPY {
+        let k = act - L_LINK
+        if k < y.page.link_rows.len() && y.page.link_rows[k] == 0 { y.page.link_rows[k] = y.page.rows.len() + 1 }
+    }
+    for r in 0..rows {
+        let l = prefix_of(mut y, y.stack.len(), true)
+        put_seg(mut l, spaces(off), st(y.p.fg, y.p.bg), 0)
+        let px = l.w
+        put_seg(mut l, spaces(cols), st(y.p.fg, y.p.bg), act)
+        y.page.rows.push(MdRow { l, src: y.src, pic, prow: r, px, alt: if r == 0 { alt.clone() } else { "" } })
+    }
+}
+
+// ---------- inline ----------
+
+fn in_quote(y: Lay) -> bool {
+    for b in y.stack { if b.dim { return true } }
+    false
+}
+
+fn span_style(y: Lay, s: MdSpan, base: tui.Style) -> tui.Style {
+    let p = y.p
+    let o = base
+    let f = s.f
+    if (f & F_BOLD) != 0 { o.bold = true }
+    if (f & F_ITALIC) != 0 { o.italic = true }
+    if (f & F_STRIKE) != 0 { o.strike = true; o.foreground = p.dim }
+    if (f & F_UNDER) != 0 { o.underline = true }
+    if (f & F_DIM) != 0 { o.foreground = p.dim }
+    if (f & (F_SUP | F_SUB)) != 0 { o.foreground = p.dim }
+    if (f & F_CODE) != 0 {
+        o.foreground = p.orange
+        o.background = tint(p, p.bg, p.fg, 10)
+    }
+    if (f & F_KBD) != 0 {
+        o.foreground = p.fg
+        o.background = tint(p, p.bg, p.fg, 18)
+        o.bold = true
+        if !p.rich { o.reverse = true }
+    }
+    if (f & F_MARK) != 0 {
+        o.background = p.hit
+        if !p.rich { o.reverse = true }
+    }
+    if (f & F_MATH) != 0 { o.foreground = p.purple; o.italic = true }
+    if (f & F_IMG) != 0 { o.foreground = p.cyan; o.italic = true }
+    if s.link > 0 {
+        if (f & F_NOTE) != 0 { o.foreground = p.purple } else {
+            o.foreground = p.blue
+            o.underline = true
+        }
+    }
+    o
+}
+
+fn link_act(mut y: Lay, s: MdSpan) -> u64 {
+    if s.link > 0 { return L_LINK + s.link - 1 }
+    if (s.f & F_IMG) != 0 && s.img.len() > 0 {
+        y.page.links.push(s.img.clone())
+        y.page.link_rows.push(0)
+        return L_LINK + y.page.links.len() - 1
+    }
+    0
+}
+
+struct Tok {
+    text: str = "",
+    w: u64 = 0,
+    style: tui.Style = tui.Style {},
+    act: u64 = 0,
+    /// 0 word, 1 space, 2 break.
+    kind: u64 = 0,
+}
+
+fn tokenize(mut y: Lay, spans: Vec<MdSpan>, base: tui.Style) -> Vec<Tok> {
+    let out = Vec.new<Tok>()
+    for s in spans {
+        if (s.f & F_BREAK) != 0 { out.push(Tok { kind: 2 }); continue }
+        let style = span_style(y, s, base)
+        let act = link_act(mut y, s)
+        let text = safe(s.text.replace("\n", " "))
+        if (s.f & F_IMG) != 0 { text = "[${if y.nerd { chs(0xF02E9) } else { "▣" }} ${text}]" }
+        if (s.f & F_KBD) != 0 { text = " ${text} " }
+        let i = 0u64
+        while i < text.len() {
+            let c = cp_at(text, i)
+            let e = nx(text, i)
+            if c == 32 {
+                while e < text.len() && text.byte(e) == 32 { e += 1 }
+                out.push(Tok { text: sub(text, i, e), w: e - i, style, act, kind: 1 })
+            } else if glyph_w(c) == 2 {
+                // Wide characters may break anywhere.
+                while e < text.len() && glyph_w(cp_at(text, e)) == 0 { e = nx(text, e) }
+                out.push(Tok { text: sub(text, i, e), w: 2, style, act })
+            } else {
+                while e < text.len() && text.byte(e) != 32 && glyph_w(cp_at(text, e)) != 2 { e = nx(text, e) }
+                let t = sub(text, i, e)
+                let w = width_of(t)
+                out.push(Tok { text: t, w, style, act })
+            }
+            i = e
+        }
+    }
+    out
+}
+
+/// Wraps tokens into lines of at most `w` cells.
+fn wrap_toks(toks: Vec<Tok>, w0: u64) -> Vec<Line> {
+    let w = umax(w0, 2)
+    let out = Vec.new<Line>()
+    let l = Line {}
+    let i = 0u64
+    let held = Vec.new<Tok>()
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == 2 {
+            out.push(l)
+            l = Line {}
+            held = []
+            i += 1
+            continue
+        }
+        if t.kind == 1 {
+            if l.w > 0 { held.push(t.clone()) }
+            i += 1
+            continue
+        }
+        // A run of adjacent word tokens stays together.
+        let e = i
+        let run = 0u64
+        while e < toks.len() && toks[e].kind == 0 {
+            if e > i && (toks[e].w == 2 && toks[e].text.len() >= 3 && glyph_w(cp_at(toks[e].text, 0)) == 2) { break }
+            run += toks[e].w
+            e += 1
+            if toks[e - 1].w == 2 && glyph_w(cp_at(toks[e - 1].text, 0)) == 2 { break }
+        }
+        let sp_w = 0u64
+        for h in held { sp_w += h.w }
+        if l.w > 0 && l.w + sp_w + run > w {
+            out.push(l)
+            l = Line {}
+        } else {
+            for k in 0..held.len() {
+                let h = held[k]
+                let hs = h.style
+                let act = h.act
+                // Keep link styling across spaces only inside one link.
+                if act != t.act || l.segs.len() == 0 || l.segs[l.segs.len() - 1].act != act {
+                    act = 0
+                    hs.underline = false
+                }
+                put_seg(mut l, h.text, hs, act)
+            }
+        }
+        held = []
+        for k in i..e {
+            let tk = toks[k]
+            if l.w + tk.w <= w { put_seg(mut l, tk.text, tk.style, tk.act); continue }
+            let a = 0u64
+            let b = 0u64
+            let used = l.w
+            while b < tk.text.len() {
+                let g = glyph_w(cp_at(tk.text, b))
+                if used + g > w && used > 0 {
+                    put_seg(mut l, sub(tk.text, a, b), tk.style, tk.act)
+                    out.push(l)
+                    l = Line {}
+                    a = b
+                    used = 0
+                }
+                used += g
+                b = nx(tk.text, b)
+            }
+            put_seg(mut l, sub(tk.text, a, b), tk.style, tk.act)
+        }
+        i = e
+    }
+    if l.w > 0 { out.push(l) }
+    out
+}
+
+fn align_line(l: Line, w: u64, how: u64, bg: ui.tokens.PackedColor) -> Line {
+    let free = sat(w, l.w)
+    let left = if how == 1 { free } else if how == 2 { free / 2 } else { 0 }
+    let out = Line {}
+    put_seg(mut out, spaces(left), st(ui.tokens.PackedColor.default(), bg), 0)
+    append(mut out, l)
+    out
+}
+
+fn base_style(y: Lay) -> tui.Style {
+    if in_quote(y) { st(y.p.dim, y.p.bg) } else { st(y.p.fg, y.p.bg) }
+}
+
+fn emit_text_rows(mut y: Lay, text: str, style: tui.Style) {
+    let spans: Vec<MdSpan> = [MdSpan { text: text.clone() }]
+    let toks = tokenize(mut y, spans, style)
+    for l in wrap_toks(toks, room_of(y)) { emit_row(mut y, l) }
+}
+
+fn lay_para(mut y: Lay, mut m: MdMedia, b: MdBlock) needs { std.sys.Fs } {
+    let room = room_of(y)
+    let base = base_style(y)
+    let how = if b.n == 1 { 2u64 } else { 0u64 }
+    let pending = Vec.new<MdSpan>()
+    let lines = Vec.new<Line>()
+    let count = 0u64
+    let total = umax(b.end, b.line) - b.line + 1
+    let start_row = y.page.rows.len()
+    for i in 0..=b.spans.len() {
+        let pic = 0u64
+        if i < b.spans.len() {
+            if (b.spans[i].f & F_IMG) != 0 { pic = image_pic(mut m, b.spans[i].img, room) }
+            if pic == 0 { pending.push(b.spans[i].clone()); continue }
+        }
+        if pending.len() > 0 {
+            let toks = tokenize(mut y, pending, base)
+            lines = wrap_toks(toks, room)
+            for l in lines { emit_row(mut y, align_line(l, room, how, y.p.bg)) }
+            pending = []
+        }
+        if pic > 0 {
+            let act = link_act(mut y, b.spans[i])
+            emit_pic(mut y, m, pic, how == 2, act, b.spans[i].text)
+        }
+    }
+    count = y.page.rows.len() - start_row
+    if total > 1 && count > 1 {
+        for k in 0..count { y.page.rows[start_row + k].src = b.line + k * total / count }
+    }
+}
+
+// ---------- headings ----------
+
+fn slug_of(title: str) -> str {
+    let low = std.text.lower(title.trim())
+    let out = ""
+    let i = 0u64
+    while i < low.len() {
+        let c = cp_at(low, i)
+        let e = nx(low, i)
+        if c == 32 { out.push("-") } else if is_word(c) || c == 45 { out.push(low[i..e]) }
+        i = e
+    }
+    out
+}
+
+fn head_color(p: Pal, level: u64) -> ui.tokens.PackedColor {
+    match level {
+        1 => p.blue,
+        2 => p.purple,
+        3 => p.cyan,
+        4 => p.green,
+        5 => p.yellow,
+        _ => p.dim,
+    }
+}
+
+fn lay_head(mut y: Lay, mut m: MdMedia, b: MdBlock) needs { MdFont } {
+    let p = y.p
+    let title = safe(spans_text(b.spans).replace("\n", " ")).trim()
+    let slug = slug_of(title)
+    let seen = y.slugs.lookup(slug) ?? 0
+    y.slugs.insert(slug.clone(), seen + 1)
+    if seen > 0 { slug = "${slug}-${seen}" }
+    y.page.heads.push(MdHead { level: b.n, title: title.clone(), slug, row: y.page.rows.len(), src: b.line })
+    let room = room_of(y)
+    let c = head_color(p, b.n)
+    let act = 0u64
+    for s in b.spans { if s.link > 0 && act == 0 { act = L_LINK + s.link - 1 } }
+    let pic = head_pic(mut m, title, b.n, room, rgb_of(c))
+    if pic > 0 {
+        emit_pic(mut y, m, pic, false, act, title)
+        return
+    }
+    let base = stb(c, p.bg)
+    if b.n >= 5 { base.italic = true }
+    let toks = tokenize(mut y, b.spans, base)
+    let lead = if b.n >= 3 { "▍ " } else { "" }
+    let lw = width_of(lead)
+    let lines = wrap_toks(toks, sat(room, lw))
+    for k in 0..lines.len() {
+        let l = Line {}
+        if lw > 0 { put_seg(mut l, if k == 0 { lead } else { "  " }, st(c, p.bg), 0) }
+        append(mut l, lines[k])
+        emit_row(mut y, l)
+    }
+    if b.n <= 2 {
+        let l = Line {}
+        put_seg(mut l, rep(if b.n == 1 { "━" } else { "─" }, room), st(if b.n == 1 { tint(p, c, p.bg, 40) } else { edge_c(p) }, p.bg), 0)
+        emit_row(mut y, l)
+    }
+}
+
+// ---------- code ----------
+
+fn expand_tabs(s: str) -> str {
+    if !s.contains("\t") { return safe(s) }
+    let out = ""
+    let i = 0u64
+    let x = 0u64
+    while i < s.len() {
+        let c = cp_at(s, i)
+        let e = nx(s, i)
+        if c == 9 {
+            let n = 4 - x % 4
+            out.push(spaces(n))
+            x += n
+        } else {
+            out.push(s[i..e])
+            x += glyph_w(c)
+        }
+        i = e
+    }
+    safe(out)
+}
+
+/// Splits a styled line into pieces of `w` cells without dropping spaces.
+fn chop(l: Line, w0: u64) -> Vec<Line> {
+    let w = umax(w0, 2)
+    if l.w <= w { return [l.clone()] }
+    let out = Vec.new<Line>()
+    let cur_l = Line {}
+    for s in l.segs {
+        let a = 0u64
+        let b = 0u64
+        let used = cur_l.w
+        while b < s.text.len() {
+            let g = glyph_w(cp_at(s.text, b))
+            if used + g > w && used > 0 {
+                put_seg(mut cur_l, sub(s.text, a, b), s.style, s.act)
+                out.push(cur_l)
+                cur_l = Line {}
+                a = b
+                used = 0
+            }
+            used += g
+            b = nx(s.text, b)
+        }
+        put_seg(mut cur_l, sub(s.text, a, b), s.style, s.act)
+    }
+    if cur_l.w > 0 { out.push(cur_l) }
+    out
+}
+
+fn lay_code(mut y: Lay, b: MdBlock, lang: str, label: str) {
+    let p = y.p
+    let room = room_of(y)
+    let bg = code_bg(p)
+    let side = if room >= 12 { 1u64 } else { 0u64 }
+    let inner = room - side * 2
+    let body = if b.text.ends_with("\n") { head(b.text, b.text.len() - 1) } else { b.text.clone() }
+    let top = Line {}
+    put_seg(mut top, spaces(side), st(p.dim, bg), 0)
+    let right = Line {}
+    if y.copy && inner > 20 {
+        y.page.codes.push(b.text.clone())
+        put_seg(mut right, if y.nerd { "${chs(0xF018F)} copy" } else { "copy" }, st(p.dim, bg), L_COPY + y.page.codes.len() - 1)
+    }
+    put_seg(mut top, fit(label, sat(inner, right.w + 1)), st(p.dim, bg), 0)
+    pad_to(mut top, sat(room, right.w + side), bg)
+    append(mut top, right)
+    pad_to(mut top, room, bg)
+    emit_row(mut y, top)
+    let lx = code_lex(lang)
+    let spans = Vec.new<syntax.Span>()
+    let lines = body.split("\n")
+    for k in 0..lines.len() {
+        let text = expand_tabs(lines[k])
+        spans = []
+        lex_code(mut lx, text, mut spans)
+        let l = Line {}
+        let at = 0u64
+        for s in spans {
+            if s.start < at || s.end > text.len() || s.start >= s.end { continue }
+            put_seg(mut l, sub(text, at, s.start), st(p.fg, bg), 0)
+            let o = st(tone_color(s.tone, p), bg)
+            if s.tone is .Comment {
+                o.italic = true
+                o.foreground = tint(p, p.faint, p.dim, 50)
+            }
+            put_seg(mut l, sub(text, s.start, s.end), o, 0)
+            at = s.end
+        }
+        put_seg(mut l, tail(text, at), st(p.fg, bg), 0)
+        y.src = umin(b.line + 1 + k, umax(b.end, b.line))
+        for piece in chop(l, inner) {
+            let r = Line {}
+            put_seg(mut r, spaces(side), st(p.fg, bg), 0)
+            append(mut r, piece)
+            pad_to(mut r, room, bg)
+            emit_row(mut y, r)
+        }
+    }
+    y.src = umax(b.end, b.line)
+    let bot = Line {}
+    pad_to(mut bot, room, bg)
+    emit_row(mut y, bot)
+}
+
+fn chart_color(p: Pal, tone: u64) -> ui.tokens.PackedColor {
+    if tone == 100 { return p.blue }
+    if tone == 101 { return p.red }
+    if tone == 102 { return p.dim }
+    match tone % 6 {
+        0 => p.blue,
+        1 => p.green,
+        2 => p.yellow,
+        3 => p.purple,
+        4 => p.cyan,
+        _ => p.orange,
+    }
+}
+
+fn lay_chart(mut y: Lay, c: Chart) {
+    let p = y.p
+    let room = room_of(y)
+    if c.title.len() > 0 { emit_text_rows(mut y, c.title, stb(p.fg, p.bg)) }
+    let lw = 0u64
+    let nw = 0u64
+    for r in c.rows {
+        if r.kind == 1 { continue }
+        lw = umax(lw, width_of(safe(r.label)))
+        nw = umax(nw, width_of(safe(r.note)))
+    }
+    lw = umin(lw, room / 3)
+    nw = umin(nw, room / 4)
+    let bw = sat(room, lw + 2 + (if nw > 0 { nw + 2 } else { 0 }))
+    for r in c.rows {
+        if r.kind == 1 { emit_text_rows(mut y, r.label, stb(p.purple, p.bg)); continue }
+        if r.kind == 3 || bw < 6 {
+            let l = Line {}
+            put_seg(mut l, "• ", st(chart_color(p, r.tone), p.bg), 0)
+            put_seg(mut l, safe(r.label), st(p.fg, p.bg), 0)
+            if r.note.len() > 0 { put_seg(mut l, "  ${safe(r.note)}", st(p.dim, p.bg), 0) }
+            for piece in chop(l, room) { emit_row(mut y, piece) }
+            continue
+        }
+        let l = Line {}
+        put_seg(mut l, fit(r.label, lw), st(p.fg, p.bg), 0)
+        pad_to(mut l, lw + 2, p.bg)
+        let a = umin(r.a * bw / 1000, bw - 1)
+        let e = umin(umax((r.b * bw + 500) / 1000, a + 1), bw)
+        if r.kind == 2 { e = a + 1 }
+        put_seg(mut l, rep("·", a), st(edge_c(p), p.bg), 0)
+        put_seg(mut l, if r.kind == 2 { "◆" } else { rep("█", e - a) }, st(chart_color(p, r.tone), p.bg), 0)
+        put_seg(mut l, rep("·", bw - e), st(edge_c(p), p.bg), 0)
+        if r.note.len() > 0 { put_seg(mut l, "  ${fit(r.note, nw)}", st(p.dim, p.bg), 0) }
+        emit_row(mut y, l)
+    }
+    if c.left.len() > 0 && bw >= 22 {
+        let l = Line {}
+        pad_to(mut l, lw + 2, p.bg)
+        put_seg(mut l, c.left, st(p.dim, p.bg), 0)
+        pad_to(mut l, sat(lw + 2 + bw, c.right.len()), p.bg)
+        put_seg(mut l, c.right, st(p.dim, p.bg), 0)
+        emit_row(mut y, l)
+    }
+}
+
+fn lay_mermaid(mut y: Lay, mut m: MdMedia, b: MdBlock) needs { MdFont } {
+    let p = y.p
+    let room = room_of(y)
+    let chart = text_chart(b.text)
+    if chart.rows.len() > 0 { lay_chart(mut y, chart); return }
+    let src = diagram_src(b.text)
+    let why = ""
+    let pic = diagram_pic(mut m, src, room, p, mut why)
+    if pic > 0 { emit_pic(mut y, m, pic, true, 0, ""); return }
+    if why.len() == 0 {
+        let t = diagram_text(mut m, src, room, mut why)
+        if t.trim().len() > 0 {
+            let lines = t.trim_end().split("\n")
+            let wide = 0u64
+            for s in lines { wide = umax(wide, width_of(s.trim_end())) }
+            let off = sat(room, wide) / 2
+            for s in lines {
+                let l = Line {}
+                put_seg(mut l, spaces(off), st(p.fg, p.bg), 0)
+                put_seg(mut l, safe(s.trim_end()), st(p.cyan, p.bg), 0)
+                emit_row(mut y, cut_line(l, room))
+            }
+            return
+        }
+    }
+    if why.len() > 0 { emit_text_rows(mut y, why, st(p.yellow, p.bg)) }
+    lay_code(mut y, b, "mermaid", "mermaid")
+}
+
+// ---------- tables ----------
+
+fn table_rule(y: Lay, ws: Vec<u64>, l0: str, mid: str, r0: str) -> Line {
+    let s = l0.clone()
+    for i in 0..ws.len() {
+        if i > 0 { s.push(mid) }
+        s.push(rep("─", ws[i] + 2))
+    }
+    s.push(r0)
+    let l = Line {}
+    put_seg(mut l, s, st(edge_c(y.p), y.p.bg), 0)
+    l
+}
+
+fn lay_table(mut y: Lay, b: MdBlock) {
+    let p = y.p
+    let n = b.n
+    if n == 0 { return }
+    let room = room_of(y)
+    let nrows = b.cells.len() / n
+    let hbg = tint(p, p.bg, p.blue, 14)
+    let toks = Vec.new<Vec<Tok>>()
+    let ws = Vec.filled<u64>(n, 1)
+    let mins = Vec.filled<u64>(n, 1)
+    let base = base_style(y)
+    for i in 0..nrows * n {
+        let c = i % n
+        let bs = if i < n { stb(p.fg, hbg) } else { base }
+        let t = tokenize(mut y, b.cells[i], bs)
+        let cur_w = 0u64
+        for k in t {
+            if k.kind == 2 { cur_w = 0; continue }
+            cur_w += k.w
+            ws[c] = umax(ws[c], cur_w)
+            if k.kind == 0 { mins[c] = umax(mins[c], umin(k.w, 10)) }
+        }
+        toks.push(t)
+    }
+    let frame = n * 3 + 1
+    if room < frame + n * 3 {
+        // Too narrow for a grid: one record per row.
+        for r in 0..nrows {
+            if r == 0 && nrows > 1 { continue }
+            if r > 1 { emit_gap(mut y, y.stack.len()) }
+            y.src = umin(b.line + r + 1, umax(b.end, b.line))
+            for c in 0..n {
+                let t = Vec.new<Tok>()
+                if r > 0 {
+                    for k in toks[c] { let o = k.clone(); o.style.background = p.bg; t.push(o) }
+                    t.push(Tok { text: ":", w: 1, style: stb(p.fg, p.bg) })
+                    t.push(Tok { text: " ", w: 1, style: base, kind: 1 })
+                }
+                for k in toks[r * n + c] { let o = k.clone(); if r == 0 { o.style.background = p.bg }; t.push(o) }
+                for l in wrap_toks(t, room) { emit_row(mut y, l) }
+            }
+        }
+        return
+    }
+    let avail = room - frame
+    let total = 0u64
+    for w in ws { total += w }
+    if total > avail {
+        // Shrink the widest column until the table fits, sparing short words first.
+        while total > avail {
+            let best = n
+            for c in 0..n {
+                if ws[c] > mins[c] && (best == n || ws[c] > ws[best]) { best = c }
+            }
+            if best == n {
+                best = 0
+                for c in 0..n { if ws[c] > ws[best] { best = c } }
+            }
+            let second = 0u64
+            for c in 0..n { if c != best && ws[c] < ws[best] { second = umax(second, ws[c]) } }
+            let floor_ = if ws[best] > mins[best] { umax(mins[best], second) } else { umax(second, 1) }
+            let drop = umin(umax(sat(ws[best], floor_), 1), total - avail)
+            ws[best] -= drop
+            total -= drop
+        }
+    }
+    let grid = Vec.new<Vec<Line>>()
+    let tall = false
+    for i in 0..nrows * n {
+        let ls = wrap_toks(toks[i], ws[i % n])
+        if ls.len() > 1 && i >= n { tall = true }
+        grid.push(ls)
+    }
+    emit_row(mut y, table_rule(y, ws, "╭", "┬", "╮"))
+    let edge = st(edge_c(p), p.bg)
+    for r in 0..nrows {
+        if r == 1 { emit_row(mut y, table_rule(y, ws, "├", "┼", "┤")) } else if r > 1 && tall { emit_row(mut y, table_rule(y, ws, "├", "┼", "┤")) }
+        y.src = if r == 0 { b.line } else { umin(b.line + r + 1, umax(b.end, b.line)) }
+        let h = 1u64
+        for c in 0..n { h = umax(h, grid[r * n + c].len()) }
+        let bg = if r == 0 { hbg } else { p.bg }
+        for k in 0..h {
+            let l = Line {}
+            for c in 0..n {
+                put_seg(mut l, "│", edge, 0)
+                let start = l.w
+                put_seg(mut l, " ", st(p.fg, bg), 0)
+                let cell = grid[r * n + c]
+                if k < cell.len() {
+                    let how = if c < b.align.len() { b.align[c] } else { 0 }
+                    append(mut l, align_line(cell[k], ws[c], how, bg))
+                }
+                pad_to(mut l, start + ws[c] + 2, bg)
+            }
+            put_seg(mut l, "│", edge, 0)
+            emit_row(mut y, l)
+        }
+    }
+    emit_row(mut y, table_rule(y, ws, "╰", "┴", "╯"))
+}
+
+// ---------- other blocks ----------
+
+fn lay_front(mut y: Lay, b: MdBlock) {
+    let p = y.p
+    let sep = if b.info == "toml" { "=" } else { ":" }
+    let keys = Vec.new<str>()
+    let vals = Vec.new<str>()
+    let simple = true
+    for raw in b.text.split("\n") {
+        let t = raw.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        if t.starts_with("- ") && vals.len() > 0 {
+            let k = vals.len() - 1
+            let v = unquote(tail(t, 2))
+            vals[k] = if vals[k].len() > 0 { "${vals[k]}, ${v}" } else { v }
+            continue
+        }
+        if indent_end(raw) > 0 || !t.contains(sep) { simple = false; break }
+        let (k, v) = split_once(t, sep)
+        keys.push(k)
+        vals.push(unquote(v))
+    }
+    if !simple || keys.len() == 0 { lay_code(mut y, b, b.info, "front matter"); return }
+    let room = room_of(y)
+    let kw = 0u64
+    for k in keys { kw = umax(kw, width_of(safe(k))) }
+    kw = umin(kw, room / 3)
+    for i in 0..keys.len() {
+        let spans: Vec<MdSpan> = [MdSpan { text: vals[i].clone() }]
+        let toks = tokenize(mut y, spans, st(p.fg, p.bg))
+        let ls = wrap_toks(toks, sat(room, kw + 2))
+        if ls.len() == 0 { ls.push(Line {}) }
+        for k in 0..ls.len() {
+            let l = Line {}
+            if k == 0 { put_seg(mut l, fit(keys[i], kw), stb(p.dim, p.bg), 0) }
+            pad_to(mut l, kw + 2, p.bg)
+            append(mut l, ls[k])
+            emit_row(mut y, l)
+        }
+    }
+    let l = Line {}
+    put_seg(mut l, rep("─", room), st(edge_c(p), p.bg), 0)
+    emit_row(mut y, l)
+}
+
+fn lay_math(mut y: Lay, b: MdBlock) {
+    let room = room_of(y)
+    let lines = b.text.split("\n")
+    let wide = 0u64
+    for s in lines { wide = umax(wide, width_of(safe(s))) }
+    let off = sat(room, wide) / 2
+    for s in lines {
+        let l = Line {}
+        put_seg(mut l, safe(s), st(y.p.purple, y.p.bg), 0)
+        for piece in chop(l, room) {
+            let r = Line {}
+            put_seg(mut r, spaces(off), st(y.p.fg, y.p.bg), 0)
+            append(mut r, piece)
+            emit_row(mut y, r)
+        }
+    }
+}
+
+fn open_quote(mut y: Lay, b: MdBlock) {
+    let p = y.p
+    space_before(mut y)
+    let c = match b.n {
+        1 => p.blue,
+        2 => p.green,
+        3 => p.purple,
+        4 => p.yellow,
+        5 => p.red,
+        _ => tint(p, p.bg, p.fg, 35),
+    }
+    let pre = Line {}
+    if room_of(y) > 12 { put_seg(mut pre, "┃ ", st(c, p.bg), 0) }
+    y.stack.push(Box_ { quote: true, pre, dim: b.n == 0 })
+    if b.n > 0 {
+        let g = if y.nerd {
+            chs(match b.n { 1 => 0xF02FD, 2 => 0xF0336, 3 => 0xF017E, 4 => 0xF002A, _ => 0xF0CE6 })
+        } else { match b.n { 1 => "ⓘ", 2 => "✦", 3 => "❖", 4 => "⚠", _ => "⊘" } }
+        emit_text_rows(mut y, "${g} ${b.text}", stb(c, p.bg))
+    }
+}
+
+fn flush_mark(mut y: Lay) {
+    for b in y.stack {
+        if b.fresh { emit_row(mut y, Line {}); return }
+    }
+}
+
+fn close_box(mut y: Lay) {
+    flush_mark(mut y)
+    let _ = try y.stack.pop()
+    y.gap = true
+}
+
+fn open_item(mut y: Lay, b: MdBlock) {
+    let p = y.p
+    if b.first { space_before(mut y) } else {
+        flush_mark(mut y)
+        let _ = try y.stack.pop()
+        if !b.tight && y.gap { emit_gap(mut y, y.stack.len()) }
+    }
+    y.gap = false
+    let depth = 0u64
+    for s in y.stack { if !s.quote { depth += 1 } }
+    let mark = Line {}
+    if b.ordered {
+        let num = "${b.n}"
+        put_seg(mut mark, "${spaces(sat(b.wide, num.len()))}${num}. ", st(p.blue, p.bg), 0)
+    } else if b.task == 0 {
+        let g = match depth % 3 { 0 => "• ", 1 => "◦ ", _ => "▪ " }
+        put_seg(mut mark, g, st(p.blue, p.bg), 0)
+    }
+    if b.task == 1 { put_seg(mut mark, if y.nerd { "${chs(0xF0131)} " } else { "☐ " }, st(p.dim, p.bg), 0) }
+    if b.task == 2 { put_seg(mut mark, if y.nerd { "${chs(0xF0132)} " } else { "☑ " }, st(p.green, p.bg), 0) }
+    if room_of(y) < mark.w + 10 { mark = Line {} }
+    let pre = Line {}
+    put_seg(mut pre, spaces(mark.w), st(p.fg, p.bg), 0)
+    if b.info.len() > 0 { y.page.notes.insert(b.info.clone(), y.page.rows.len()) }
+    y.stack.push(Box_ { pre, fresh: mark.w > 0, mark, tight: b.tight })
+}
+
+/// Lays out `doc` in `width` cells.
+fn md_layout(doc: MdDoc, mut m: MdMedia, p: Pal, width: u64, nerd: bool, copy: bool) -> MdPage needs { std.sys.Fs, MdFont } {
+    media_begin(mut m)
+    let y = Lay { p: p.clone(), width: umax(width, 8), nerd, copy }
+    y.page.width = y.width
+    y.page.links = doc.links.clone()
+    y.page.link_rows = Vec.filled<u64>(doc.links.len(), 0)
+    for i in 0..doc.blocks.len() {
+        let b = doc.blocks[i]
+        if b.kind == K_UNQUOTE || b.kind == K_UNLIST { close_box(mut y); continue }
+        y.src = b.line
+        if b.kind == K_QUOTE { open_quote(mut y, b); continue }
+        if b.kind == K_ITEM { open_item(mut y, b); continue }
+        // Nested content in a tight list needs no blank row.
+        if b.tight { y.gap = false }
+        space_before(mut y)
+        match b.kind {
+            K_PARA => lay_para(mut y, mut m, b),
+            K_HEAD => lay_head(mut y, mut m, b),
+            K_RULE | K_NOTES => {
+                let l = Line {}
+                let w = if b.kind == K_NOTES { umin(room_of(y), 24) } else { room_of(y) }
+                put_seg(mut l, rep("─", w), st(edge_c(p), p.bg), 0)
+                emit_row(mut y, l)
+            },
+            K_CODE => if b.info == "mermaid" { lay_mermaid(mut y, mut m, b) } else { lay_code(mut y, b, b.info, b.info) },
+            K_TABLE => lay_table(mut y, b),
+            K_MATH => lay_math(mut y, b),
+            K_FRONT => lay_front(mut y, b),
+            _ => (),
+        }
+        y.src = umax(b.end, b.line)
+        y.gap = !b.tight
+    }
+    y.page
+}
+
+/// The first row that shows source line `line`.
+fn row_for_src(pg: MdPage, line: u64) -> u64 {
+    if line == 0 || pg.rows.len() == 0 { return 0 }
+    let best = 0u64
+    for i in 0..pg.rows.len() {
+        let s = pg.rows[i].src
+        if s == line { return i }
+        if s > line { return if pg.rows[best].src < line && i > 0 && line - pg.rows[best].src <= 1 { best } else { i } }
+        if s > pg.rows[best].src { best = i }
+    }
+    best
+}
+
+fn row_text(r: MdRow) -> str { if r.pic > 0 { r.alt.clone() } else { line_text(r.l) } }

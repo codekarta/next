@@ -1,0 +1,137 @@
+namespace files
+
+/// The item whose name is being edited in its row. An empty `path` means none.
+pub struct Renaming {
+    pub path: str = "",
+    pub input: tui.TextInputState = tui.TextInputState.single_line(),
+    pub problem: str = "",
+}
+
+/// Where the extension starts, or the end of `name` when there is none.
+pub fn stem_end(name: str, is_dir: bool) -> u64 {
+    if is_dir { return name.len() }
+    let cut = try { std.text.rfind(name, ".")? } catch { std.NotFound { .. } => return name.len() }
+    if cut == 0 { return name.len() }
+    if cut > 4 && ascii_lower(name[0..cut]).ends_with(".tar") { cut -= 4 }
+    cut
+}
+
+/// Why `name` cannot be used for an item, or "" when it can.
+pub fn name_problem(name: str) -> str {
+    if name.trim().len() == 0 { return "Type a name" }
+    if name == "." || name == ".." { return "That name is reserved" }
+    if name.contains("/") { return "A name cannot contain /" }
+    if name.len() > 255 { return "That name is too long" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b == 0x7F { return "A name cannot contain control characters" }
+    }
+    ""
+}
+
+/// On case-insensitive disks "a.txt" -> "A.txt" finds the item itself. A separate
+/// entry with exactly that name, even a hard link to the same file, still counts as taken.
+fn only_recases(src: str, dest: str, dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if std.text.lower(src) != std.text.lower(dest) { return false }
+    try {
+        if !same_file(std.sys.Fs.lstat(src)?, std.sys.Fs.lstat(dest)?) { return false }
+        for item in std.sys.Fs.list(dir)? {
+            if item.name == name { return false }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Gives `src` a new name in the same folder without replacing anything.
+pub fn rename_item(src: str, name: str) -> Outcome needs { std.sys.Fs } {
+    let problem = name_problem(name)
+    if problem.len() > 0 { return failed(problem) }
+    let dir = parent_path(src)
+    if dir == src { return failed("The root folder cannot be renamed") }
+    let dest = std.path.join(dir, name)
+    if path_taken(dest) && !only_recases(src, dest, dir, name) {
+        return failed("${name} already exists here")
+    }
+    try { std.sys.Fs.rename(src, dest)? } catch {
+        std.sys.IoError { kind, .. } => return failed("Cannot rename: ${io_reason(kind)}"),
+    }
+    .Done { dest }
+}
+
+/// F2, or Ctrl+R unless Next sends Cmd+R as the `rename` message.
+fn is_rename_key(ev: terminal.Event, cmd: bool) -> bool {
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 1, 0), ev) { return true }
+    tui.matches_chord(tui.chord('r', if cmd { terminal.MOD_SUPER } else { terminal.MOD_CTRL }), ev)
+}
+
+fn rename_hint(cmd: bool) -> str {
+    if cmd { "⌘R/f2" } else { "ctrl+r/f2" }
+}
+
+fn start_rename(mut s: State) {
+    if s.drag.src.len() > 0 || s.error.len() > 0 { return }
+    let .Some(entry) = selected_entry(s) else { return }
+    end_drag(mut s)
+    s.notice = ""
+    // Search results show a relative path, so take the name from the full path.
+    let name = folder_name(entry.path, "")
+    s.renaming = Renaming { path: entry.path.clone() }
+    s.renaming.input.set_text(name.clone())
+    let stop = stem_end(name, entry.is_dir)
+    while s.renaming.input.caret() > stop {
+        let before = s.renaming.input.caret()
+        let _ = s.renaming.input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT })
+        if s.renaming.input.caret() == before { break }
+    }
+}
+
+fn end_rename(mut s: State) {
+    s.renaming = Renaming {}
+}
+
+fn finish_rename(mut s: State) needs { std.sys.Fs } {
+    let src = s.renaming.path.clone()
+    let name = s.renaming.input.text()
+    let old = folder_name(src, "")
+    if name == old {
+        end_rename(mut s)
+        return
+    }
+    if on_remote(s) {
+        s.renaming.problem = name_problem(name)
+        if s.renaming.problem.len() == 0 { s.net.want_rename = name }
+        return
+    }
+    match rename_item(src, name) {
+        .Done { dest } => {
+            end_rename(mut s)
+            reload(mut s)
+            select_path(mut s, dest)
+            s.notice = "Renamed ${old} to ${name}"
+            s.notice_bad = false
+            send_wire(mut s, "op=changed")
+        },
+        .Failed { reason } => s.renaming.problem = reason,
+    }
+}
+
+fn rename_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        end_rename(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        finish_rename(mut s)
+        return .Redraw
+    }
+    let .Some(key) = key_event(ev) else { return .None }
+    if key.kind == terminal.KEY_RELEASE { return .None }
+    match s.renaming.input.handle_key(key) {
+        .Changed => s.renaming.problem = "",
+        .Submit => finish_rename(mut s),
+        .Cancel => end_rename(mut s),
+        .None => (),
+    }
+    // Moving the caret reports no change but still needs a redraw.
+    .Redraw
+}

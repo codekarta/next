@@ -1,0 +1,674 @@
+namespace view
+
+// Pictures inside the Markdown viewer: large headings, Mermaid diagrams, and
+// images. Pictures are measured during layout and drawn only when shown.
+
+pub extern service MdFont {
+    fn load(slot: i32, path: [u8], index: i32) -> i32 = "md_font_load"
+    fn covers(slot: i32, text: [u8]) -> i32 = "md_font_covers"
+    fn width(slot: i32, text: [u8], size: i32) -> i32 = "md_font_width"
+    fn draw(mut rgba: [u8], w: i32, h: i32, slot: i32, text: [u8], x: i32, y: i32, size: i32, rgb: i32, flags: i32) -> i32 = "md_font_draw"
+    fn open(url: [u8]) -> i32 = "md_font_open"
+}
+
+const P_HEAD: u64 = 0
+const P_DIAGRAM: u64 = 1
+const P_IMAGE: u64 = 2
+
+struct MdPic {
+    key: str = "",
+    kind: u64 = 0,
+    cols: u64 = 0,
+    rows: u64 = 0,
+    src: str = "",
+    /// Heading text lines and pixel size.
+    lines: Vec<str> = [],
+    size: f64 = 0.0,
+    color: u32 = 0,
+    rule: bool = false,
+    scale: f64 = 1.0,
+    n_cols: u64 = 0,
+    id: u64 = 0,
+    sent: bool = false,
+    used: u64 = 0,
+    /// Half-block cells for terminals without graphics.
+    cells: Vec<u8> = [],
+}
+
+struct MdMedia {
+    gfx: bool = false,
+    fonts: bool = false,
+    fake_bold: bool = false,
+    cw: u64 = 16,
+    ch: u64 = 32,
+    dir: str = "",
+    light: bool = false,
+    bg: u32 = 0x1a1b26,
+    pics: Vec<MdPic> = [],
+    gen: u64 = 0,
+    next_id: u64 = 0x0c0000,
+    id_base: u64 = 0x0c0000,
+    outbox: str = "",
+    texts: Map<str, str> = Map.new<str, str>(),
+    fails: Map<str, str> = Map.new<str, str>(),
+    measure: FontMeasure = FontMeasure {},
+    limit: u64 = 400,
+    images: bool = true,
+}
+
+// ---------- fonts ----------
+
+fn load_face(slot: i32, path: str, index: i32) -> bool needs { std.sys.Fs, MdFont } {
+    file_there(path) && MdFont.load(slot, std.bytes.of_str(path), index) == 1
+}
+
+fn bundled_font() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let name = "fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
+    let root = std.sys.Env.var("TERMINAL_ROOT") ?? ""
+    if root.len() > 0 && file_there(std.path.join(root, name)) { return std.path.join(root, name) }
+    let exe = try { std.sys.Process.self_path()? } catch { _ => return "" }
+    let dir = std.path.parent(exe) ?? ""
+    let p = std.path.normalize(std.path.join(dir, "../../${name}"))
+    if file_there(p) { p } else { "" }
+}
+
+/// Loads a proportional face with a bold companion, plus the bundled mono face.
+fn load_fonts(mut m: MdMedia) needs { std.sys.Fs, std.sys.Env, std.sys.Process, MdFont } {
+    let win = (std.sys.Env.var("WINDIR") ?? "C:/Windows").replace("\\", "/")
+    let pairs: Vec<str> = [
+        "/System/Library/Fonts/HelveticaNeue.ttc|/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf|/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "${win}/Fonts/segoeui.ttf|${win}/Fonts/segoeuib.ttf",
+        "${win}/Fonts/arial.ttf|${win}/Fonts/arialbd.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf|/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf|/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf|/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf|/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf|/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf|/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf|/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf|/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    ]
+    for pair in pairs {
+        let (reg, bold) = split_once(pair, "|")
+        if load_face(0, reg, 0) {
+            m.fonts = true
+            if !load_face(1, bold, if reg == bold { 1 } else { 0 }) {
+                let _ = load_face(1, reg, 0)
+                m.fake_bold = true
+            }
+            break
+        }
+    }
+    let mono = bundled_font()
+    if mono.len() > 0 {
+        if !m.fonts {
+            m.fonts = load_face(0, mono, 0) && load_face(1, mono, 0)
+            m.fake_bold = true
+        }
+        let _ = load_face(2, mono, 0)
+    }
+    if !m.fonts { return }
+    let _ = load_face(3, "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0)
+    for c in 0..224 {
+        let s = chs((c + 32).to_u32())
+        m.measure.reg.push((font_w(0, s, 100.0) / 100.0).to_f32())
+        m.measure.bold.push((font_w(1, s, 100.0) / 100.0).to_f32())
+    }
+}
+
+fn fx(v: f64) -> i32 {
+    let x = v * 64.0
+    if x > 1.0e9 { return 1000000000 }
+    if x < -1.0e9 { return -1000000000 }
+    x.round().to_i32()
+}
+
+fn font_w(slot: i32, s: str, size: f64) -> f64 needs { MdFont } {
+    if s.len() == 0 { return 0.0 }
+    MdFont.width(slot, std.bytes.of_str(s), fx(size)).to_f64() / 64.0
+}
+
+fn font_covers(s: str) -> bool needs { MdFont } { MdFont.covers(0, std.bytes.of_str(s)) == 1 }
+
+struct FontMeasure {
+    reg: Vec<f32> = [],
+    bold: Vec<f32> = [],
+}
+
+fn measure_w(m: FontMeasure, s: str, font: mermaid.FontSpec) -> f32 {
+    let w = 0.0f32
+    let i = 0u64
+    while i < s.len() {
+        let c = cp_at(s, i)
+        if font.mono { w += 0.6 } else if c >= 32 && c < 256 && m.reg.len() == 224 {
+            let k = (c - 32).to_u64()
+            w += if font.weight >= 600 { m.bold[k] } else { m.reg[k] }
+        } else if glyph_w(c) == 2 { w += 1.0 } else { w += 0.6 }
+        i = nx(s, i)
+    }
+    w * font.size_pt
+}
+
+impl mermaid.TextMeasure for FontMeasure {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        mermaid.TextBox { w: measure_w(m, text, font), h: font.size_pt * 1.35, wrapped: false }
+    }
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let best = 0.0f32
+        let lines = 0u64
+        for para in text.split("\n") {
+            lines += 1
+            let full = measure_w(m, para, font)
+            if max_w <= 0.0 || full <= max_w {
+                if full > best { best = full }
+                continue
+            }
+            let cur_l = ""
+            for w in words_of(para) {
+                let next = if cur_l.len() == 0 { w.clone() } else { "${cur_l} ${w}" }
+                let nw = measure_w(m, next, font)
+                if cur_l.len() > 0 && nw > max_w {
+                    let cw = measure_w(m, cur_l, font)
+                    if cw > best { best = cw }
+                    lines += 1
+                    cur_l = w.clone()
+                } else { cur_l = next }
+            }
+            let cw = measure_w(m, cur_l, font)
+            if cw > best { best = cw }
+        }
+        mermaid.TextBox { w: best, h: lines.to_f32() * font.size_pt * 1.35, wrapped: lines > 1 }
+    }
+}
+
+// ---------- cache ----------
+
+fn rgb_of(c: ui.tokens.PackedColor) -> u32 { c.raw() & 0xffffff }
+
+fn rgba_c(c: u32, a: u32) -> color.Rgba { color.from_rgba_u32((c << 8) | a) }
+
+fn mix(a: u32, b: u32, pct: u32) -> u32 {
+    let out = 0u32
+    let sh = 0u32
+    while sh < 24 {
+        let x = (a >> sh) & 255
+        let y = (b >> sh) & 255
+        out = out | (((x * (100 - pct) + y * pct) / 100) << sh)
+        sh += 8
+    }
+    out
+}
+
+fn drop_pic(mut m: MdMedia, i: u64) {
+    if m.pics[i].sent { m.outbox.push("\u{1b}_Ga=d,d=I,i=${m.pics[i].id},q=2\u{1b}\\") }
+}
+
+fn media_clear(mut m: MdMedia) {
+    for i in 0..m.pics.len() { drop_pic(mut m, i) }
+    m.pics = []
+    m.fails = Map.new<str, str>()
+    m.texts = Map.new<str, str>()
+}
+
+/// Starts a layout pass and forgets pictures the last pass did not use.
+fn media_begin(mut m: MdMedia) {
+    let keep = Vec.new<MdPic>()
+    let old = std.mem.replace(mut m.pics, [])
+    for p in old {
+        if p.used == m.gen { keep.push(p.clone()) } else if p.sent { m.outbox.push("\u{1b}_Ga=d,d=I,i=${p.id},q=2\u{1b}\\") }
+    }
+    m.pics = keep
+    m.gen += 1
+    if m.fails.len() > 200 { m.fails = Map.new<str, str>() }
+    if m.texts.len() > 100 { m.texts = Map.new<str, str>() }
+}
+
+fn find_pic(mut m: MdMedia, key: str) -> u64 {
+    for i in 0..m.pics.len() {
+        if m.pics[i].key == key {
+            m.pics[i].used = m.gen
+            return i + 1
+        }
+    }
+    0
+}
+
+/// Adds a picture and returns its index plus one.
+fn add_pic(mut m: MdMedia, move p: MdPic) -> u64 {
+    p.used = m.gen
+    m.next_id += 1
+    if m.next_id > m.id_base + 0xffff { m.next_id = m.id_base }
+    p.id = m.next_id
+    m.pics.push(p)
+    m.pics.len()
+}
+
+fn pics_full(m: MdMedia) -> bool { m.pics.len() >= m.limit }
+
+// ---------- headings ----------
+
+/// Body text size in pixels, from the cell width of a 0.6 em monospace font.
+fn body_px(m: MdMedia) -> f64 { m.cw.to_f64() / 0.6 }
+
+fn head_pic(mut m: MdMedia, text: str, level: u64, cols: u64, color: u32) -> u64 needs { MdFont } {
+    if !m.gfx || !m.fonts || level > 3 || cols < 12 || text.len() == 0 || text.len() > 600 { return 0 }
+    let key = "h${level}:${cols}:${color}:${text}"
+    let hit = find_pic(mut m, key)
+    if hit > 0 { return hit }
+    if pics_full(m) || !font_covers(text) { return 0 }
+    let factor = if level == 1 { 1.9 } else if level == 2 { 1.5 } else { 1.22 }
+    let size = body_px(m) * factor
+    let max_w = (cols * m.cw).to_f64() - 2.0
+    let lines = Vec.new<str>()
+    let cur_l = ""
+    let widest = 0.0
+    for w in words_of(text.replace("\n", " ")) {
+        let next = if cur_l.len() == 0 { w.clone() } else { "${cur_l} ${w}" }
+        if font_w(1, next, size) <= max_w { cur_l = next; continue }
+        if cur_l.len() > 0 {
+            let cw = font_w(1, cur_l, size)
+            if cw > widest { widest = cw }
+            lines.push(cur_l.clone())
+        }
+        if font_w(1, w, size) > max_w { return 0 }
+        cur_l = w.clone()
+    }
+    if cur_l.len() > 0 {
+        let cw = font_w(1, cur_l, size)
+        if cw > widest { widest = cw }
+        lines.push(cur_l)
+    }
+    if lines.len() == 0 { return 0 }
+    let rule = level <= 2
+    let h = lines.len().to_f64() * size * 1.25 + (if rule { size * 0.3 } else { 0.0 })
+    let rows = umax((h / m.ch.to_f64()).ceil().to_u64(), 1)
+    let c = if rule { cols } else { umin(((widest + 4.0) / m.cw.to_f64()).ceil().to_u64(), cols) }
+    if rows > 290 || c > 290 { return 0 }
+    add_pic(mut m, MdPic { key, kind: P_HEAD, cols: c, rows, lines, size, color, rule })
+}
+
+// ---------- diagrams ----------
+
+fn diagram_style(m: MdMedia, p: Pal, cols: u64) -> mermaid.Style {
+    let s = if m.light { mermaid.Style.light() } else { mermaid.Style.dark() }
+    let bg = m.bg
+    let blue = rgb_of(p.blue)
+    s.text = rgba_c(rgb_of(p.fg), 255)
+    s.muted = rgba_c(rgb_of(p.dim), 255)
+    s.surface = rgba_c(bg, 255)
+    s.surface_border = rgba_c(rgb_of(p.guide), 255)
+    s.node_fill = rgba_c(mix(bg, blue, 14), 255)
+    s.node_border = rgba_c(blue, 255)
+    s.line = rgba_c(rgb_of(p.dim), 255)
+    s.cluster_fill = rgba_c(mix(bg, rgb_of(p.fg), 5), 255)
+    s.cluster_border = rgba_c(mix(bg, rgb_of(p.fg), 25), 255)
+    s.label_bg = rgba_c(bg, 235)
+    s.font_pt = 13.0
+    s.edge_font_pt = 12.0
+    s.padding = 8.0
+    s.max_width = ((cols * m.cw).to_f64() / diagram_scale(m)).to_f32()
+    s.limits = diagram_limits()
+    s
+}
+
+fn diagram_limits() -> mermaid.Limits { mermaid.Limits { max_input_bytes: 32768, max_nodes: 150, max_edges: 300 } }
+
+fn diagram_scale(m: MdMedia) -> f64 { body_px(m) / 14.0 }
+
+fn diagram_error(e: mermaid.Error) -> str {
+    match e {
+        .Empty => "Empty diagram",
+        .UnsupportedDiagram { header, .. } => "Mermaid `${header}` diagrams are not supported",
+        .Syntax { line, message, .. } => "Mermaid error on line ${line}: ${message}",
+        .LimitExceeded { .. } => "This diagram is too large to draw",
+    }
+}
+
+fn diagram_src(src: str) -> str {
+    let alt_src = chart_rewrite(src)
+    if alt_src.len() > 0 { alt_src } else { src.clone() }
+}
+
+fn diagram_scene(m: MdMedia, src: str, style: mermaid.Style) -> mermaid.Scene fails { mermaid.Error } {
+    let d = mermaid.parse_with_limits(src, style.limits)?
+    mermaid.layout_with(d, style, m.measure)?
+}
+
+/// Returns a picture index plus one, or 0 with the reason in `why`.
+fn diagram_pic(mut m: MdMedia, src: str, cols: u64, p: Pal, mut why: str) -> u64 needs { MdFont } {
+    if !m.gfx || !m.fonts { return 0 }
+    let key = "d${cols}:${src}"
+    let hit = find_pic(mut m, key)
+    if hit > 0 { return hit }
+    if m.fails.lookup(key) is .Some(w) { why = w.clone(); return 0 }
+    if pics_full(m) { return 0 }
+    let style = diagram_style(m, p, cols)
+    let scene = try { diagram_scene(m, src, style)? } catch { e => {
+        why = diagram_error(e)
+        m.fails.insert(key, why.clone())
+        return 0
+    } }
+    for l in scene.labels {
+        if !font_covers(l.text) { m.fails.insert(key, ""); return 0 }
+    }
+    let sw = scene.width.to_f64()
+    let sh = scene.height.to_f64()
+    if !(sw >= 1.0) || !(sh >= 1.0) { return 0 }
+    let scale = diagram_scale(m)
+    let max_c = umin(cols, 290)
+    let max_w = (max_c * m.cw).to_f64()
+    let max_h = (200 * m.ch).to_f64()
+    if sw * scale > max_w { scale = max_w / sw }
+    if sh * scale > max_h { scale = max_h / sh }
+    if sw * sh * scale * scale > 8.0e6 { scale = (8.0e6 / (sw * sh)).sqrt() }
+    // Text too small to read is better shown as characters.
+    if scale < diagram_scale(m) * 0.45 { m.fails.insert(key, ""); return 0 }
+    let c = umin(umax((sw * scale / m.cw.to_f64()).ceil().to_u64(), 1), max_c)
+    let r = umax((sh * scale / m.ch.to_f64()).ceil().to_u64(), 1)
+    add_pic(mut m, MdPic { key, kind: P_DIAGRAM, cols: c, rows: r, src: src.clone(), scale, n_cols: cols })
+}
+
+fn diagram_text(mut m: MdMedia, src: str, cols: u64, mut why: str) -> str {
+    let key = "t${cols}:${src}"
+    if m.texts.lookup(key) is .Some(t) { return t.clone() }
+    if m.fails.lookup(key) is .Some(w) { why = w.clone(); return "" }
+    let opts = mermaid.TextOptions { max_cols: umax(cols, 20), max_rows: 300, limits: diagram_limits() }
+    let t = try { mermaid.render_text(src, opts)? } catch { e => {
+        why = diagram_error(e)
+        m.fails.insert(key, why.clone())
+        return ""
+    } }
+    m.texts.insert(key, t.clone())
+    t
+}
+
+/// The SVG renderer ignores dashes, so dashed strokes become short segments.
+fn split_dashes(mut scene: mermaid.Scene) {
+    let out = Vec.new<mermaid.Stroke>()
+    for s in scene.strokes {
+        if s.dash_period <= 0.5 || s.kind is .Arc || out.len() > 20000 {
+            out.push(s)
+            continue
+        }
+        let dx = s.p1.x - s.p0.x
+        let dy = s.p1.y - s.p0.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if !(len > 0.1) { continue }
+        let steps = umin(umax((len / s.dash_period).ceil().to_u64(), 1), 400)
+        let step = 1.0f32 / steps.to_f32()
+        let duty = if s.dash_duty > 0.1 && s.dash_duty < 0.95 { s.dash_duty } else { 0.5f32 }
+        for k in 0..steps {
+            let t0 = k.to_f32() * step
+            let t1 = t0 + step * duty
+            out.push(mermaid.Stroke { p0: stroke_at(s, t0), p1: stroke_at(s, t1), color: s.color, width: s.width, kind: .Line, round_cap: false, layer: s.layer, group: s.group })
+        }
+    }
+    scene.strokes = out
+}
+
+fn stroke_at(s: mermaid.Stroke, t: f32) -> mermaid.Pt {
+    if s.kind is .QuadBezier {
+        let u = 1.0f32 - t
+        return mermaid.Pt { x: u * u * s.p0.x + 2.0 * u * t * s.ctrl.x + t * t * s.p1.x, y: u * u * s.p0.y + 2.0 * u * t * s.ctrl.y + t * t * s.p1.y }
+    }
+    mermaid.Pt { x: s.p0.x + (s.p1.x - s.p0.x) * t, y: s.p0.y + (s.p1.y - s.p0.y) * t }
+}
+
+// ---------- images ----------
+
+fn pct_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37 && i + 2 < s.len() {
+            let a = hex_val(s.byte(i + 1))
+            let b = hex_val(s.byte(i + 2))
+            if a < 16 && b < 16 { out.push_byte((a * 16 + b).to_u8()); i += 3; continue }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn hex_val(c: u8) -> u64 {
+    let d = lower_c(c.to_u32())
+    if is_digit(d) { (d - 48).to_u64() } else if d >= 97 && d <= 102 { (d - 87).to_u64() } else { 99 }
+}
+
+fn is_web(dest: str) -> bool {
+    let low = std.text.ascii_lower_str(head(dest, 8))
+    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") || low.starts_with("//")
+}
+
+/// Local path for a relative or absolute link target.
+fn local_target(dir: str, dest: str) -> str {
+    if dest.len() == 0 || is_web(dest) || dest.starts_with("#") { return "" }
+    let cut = umin(find_at(dest, "#", 0), find_at(dest, "?", 0))
+    let p = pct_decode(head(dest, cut))
+    if p.len() == 0 { return "" }
+    if p.starts_with("/") || dir.len() == 0 { return std.path.normalize(p) }
+    std.path.normalize(std.path.join(dir, p))
+}
+
+fn read_capped(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let st_ = try { std.sys.Fs.stat(path)? } catch { _ => return [] }
+    if !(st_.kind is .File) || st_.len > cap { return [] }
+    try { std.sys.Fs.read(path)? } catch { _ => [] }
+}
+
+fn image_pic(mut m: MdMedia, dest: str, cols: u64) -> u64 needs { std.sys.Fs } {
+    if !m.images { return 0 }
+    let path = local_target(m.dir, dest)
+    if path.len() == 0 || cols < 4 { return 0 }
+    let suffix = suffix_of(path)
+    let vec = suffix == ".svg"
+    if !vec && !is_image_suffix(suffix) { return 0 }
+    let key = "i${cols}:${path}"
+    let hit = find_pic(mut m, key)
+    if hit > 0 { return hit }
+    if m.fails.contains(key) || pics_full(m) { return 0 }
+    let data = read_capped(path, 24_000_000)
+    let iw = 0u64
+    let ih = 0u64
+    if data.len() > 0 {
+        if vec {
+            if !bytes_text(data.view_of()).contains("<text") {
+                match try svg.probe_svg_viewport(data.view_of(), 0, 0) {
+                    .Ok(vp) => { iw = vp.width; ih = vp.height },
+                    .Err(_) => (),
+                }
+            }
+        } else if image.probe(data.view_of(), image.Caps.default()) is .Some(h) {
+            iw = h.w.to_u64()
+            ih = h.h.to_u64()
+        }
+    }
+    if iw == 0 || ih == 0 {
+        m.fails.insert(key, "")
+        return 0
+    }
+    // One image pixel per CSS pixel, where a cell is about 8 CSS pixels wide.
+    let cw = if m.gfx { m.cw } else { 8 }
+    let ch = if m.gfx { m.ch } else { 16 }
+    let zoom = if m.gfx && cw >= 12 { 2.0 } else { 1.0 }
+    let max_c = umin(cols, 200)
+    let max_r = if m.gfx { 30u64 } else { 18u64 }
+    let w = iw.to_f64() * zoom
+    let h = ih.to_f64() * zoom
+    let bw = (max_c * cw).to_f64()
+    let bh = (max_r * ch).to_f64()
+    if w > bw { h = h * bw / w; w = bw }
+    if h > bh { w = w * bh / h; h = bh }
+    let c = umin(umax((w / cw.to_f64()).round().to_u64(), 1), max_c)
+    let r = umin(umax(((c * cw * ih).to_f64() / (iw * ch).to_f64() + 0.5).to_u64(), 1), max_r)
+    let pic = MdPic { key: key.clone(), kind: P_IMAGE, cols: c, rows: r, src: path, scale: w / iw.to_f64() }
+    if !m.gfx {
+        let img = try { load_any(pic.src, c * 4, r * 8)? } catch { _ => { m.fails.insert(key, ""); return 0 } }
+        let small = try { image.resample(img, c.to_u32(), (r * 2).to_u32(), .Box)? } catch { _ => { m.fails.insert(key, ""); return 0 } }
+        let flat = flatten(small, c, r * 2, 0, 0, m.bg)
+        for y in 0..r {
+            for cell in half_block_row(flat, (y * 2).to_u32()) {
+                let (a1, a2, a3, a4, a5, a6) = cell
+                pic.cells.push(a1); pic.cells.push(a2); pic.cells.push(a3)
+                pic.cells.push(a4); pic.cells.push(a5); pic.cells.push(a6)
+            }
+        }
+    }
+    add_pic(mut m, move pic)
+}
+
+fn load_any(path: str, w: u64, h: u64) -> image.Image needs { std.sys.Fs } fails { Fail } {
+    if suffix_of(path) == ".svg" {
+        let data = read_capped(path, 24_000_000)
+        let s = try { svg.render(data.view_of(), w, h)? } catch { _ => fail message("svg") }
+        return image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: s.pixels }
+    }
+    load_image(path)?
+}
+
+// ---------- drawing ----------
+
+fn canvas(w: u64, h: u64, bg: u32) -> Vec<u8> {
+    let out = Vec.filled<u8>(w * h * 4, 255)
+    let r = ((bg >> 16) & 255).to_u8()
+    let g = ((bg >> 8) & 255).to_u8()
+    let b = (bg & 255).to_u8()
+    let i = 0u64
+    while i < out.len() {
+        out[i] = r
+        out[i + 1] = g
+        out[i + 2] = b
+        i += 4
+    }
+    out
+}
+
+/// Composites `img` over an opaque background of `w` by `h`.
+fn flatten(img: image.Image, w: u64, h: u64, ox: u64, oy: u64, bg: u32) -> image.Image {
+    let out = canvas(w, h, bg)
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    if img.pixels.len() >= iw * ih * 4 {
+        for y in 0..umin(ih, sat(h, oy)) {
+            for x in 0..umin(iw, sat(w, ox)) {
+                let s = (y * iw + x) * 4
+                let d = ((y + oy) * w + x + ox) * 4
+                let a = img.pixels[s + 3].to_u32()
+                if a == 255 {
+                    out[d] = img.pixels[s]
+                    out[d + 1] = img.pixels[s + 1]
+                    out[d + 2] = img.pixels[s + 2]
+                } else if a > 0 {
+                    for k in 0..3 { out[d + k] = ((img.pixels[s + k].to_u32() * a + out[d + k].to_u32() * (255 - a)) / 255).to_u8() }
+                }
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
+fn fill_rect(mut px: Vec<u8>, w: u64, h: u64, x0: u64, y0: u64, rw: u64, rh: u64, c: u32) {
+    for y in y0..umin(y0 + rh, h) {
+        for x in x0..umin(x0 + rw, w) {
+            let d = (y * w + x) * 4
+            px[d] = ((c >> 16) & 255).to_u8()
+            px[d + 1] = ((c >> 8) & 255).to_u8()
+            px[d + 2] = (c & 255).to_u8()
+        }
+    }
+}
+
+fn paint_text(mut px: Vec<u8>, w: u64, h: u64, slot: i32, s: str, x: f64, y: f64, size: f64, c: u32, flags: i32) needs { MdFont } {
+    if s.len() == 0 { return }
+    let _ = MdFont.draw(mut px, w.to_i32(), h.to_i32(), slot, std.bytes.of_str(s), fx(x), fx(y), fx(size), c.to_i32(), flags)
+}
+
+fn render_pic(m: MdMedia, i: u64, p: Pal) -> image.Image needs { std.sys.Fs, MdFont } fails { Fail } {
+    let pic = m.pics[i]
+    let w = pic.cols * m.cw
+    let h = pic.rows * m.ch
+    if pic.kind == P_HEAD {
+        let px = canvas(w, h, m.bg)
+        let lh = pic.size * 1.25
+        let total = pic.lines.len().to_f64() * lh + (if pic.rule { pic.size * 0.3 } else { 0.0 })
+        let top = (h.to_f64() - total) / 2.0
+        for k in 0..pic.lines.len() {
+            let base = top + k.to_f64() * lh + lh / 2.0 + pic.size * 0.35
+            paint_text(mut px, w, h, 1, pic.lines[k], 0.0, base, pic.size, pic.color, if m.fake_bold { 1 } else { 0 })
+        }
+        if pic.rule {
+            let th = umax(m.ch / 16, 1)
+            fill_rect(mut px, w, h, 0, sat(h, th + m.ch / 8), w, th, rgb_of(p.guide))
+        }
+        return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+    }
+    if pic.kind == P_DIAGRAM {
+        let style = diagram_style(m, p, pic.n_cols)
+        let scene = try { diagram_scene(m, pic.src, style)? } catch { _ => fail message("diagram") }
+        split_dashes(mut scene)
+        let sw = umin(umax((scene.width.to_f64() * pic.scale).round().to_u64(), 1), w)
+        let sh = umin(umax((scene.height.to_f64() * pic.scale).round().to_u64(), 1), h)
+        let doc = mermaid.to_svg_bare(scene, style)
+        let bg = svg.rgba(((m.bg >> 16) & 255).to_u8(), ((m.bg >> 8) & 255).to_u8(), (m.bg & 255).to_u8(), 255)
+        let surf = try { svg.render_with_background(std.bytes.of_str(doc), sw, sh, bg)? } catch { _ => fail message("diagram") }
+        let ox = (w - sw) / 2
+        let inner = image.Image { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: surf.pixels }
+        let px = if sw == w && sh == h { inner.pixels } else { flatten(inner, w, h, ox, 0, m.bg).pixels }
+        let k = sw.to_f64() / scene.width.to_f64()
+        for l in scene.labels {
+            let size = l.font.size_pt.to_f64() * k
+            let bold = l.font.weight >= 600
+            let slot: i32 = if l.font.mono { 2 } else if bold { 1 } else { 0 }
+            let flags: i32 = (if bold && (m.fake_bold || l.font.mono) { 1 } else { 0 }) + (if l.font.italic { 2 } else { 0 })
+            let tw = font_w(slot, l.text, size)
+            let lx = l.x.to_f64() * k + ox.to_f64()
+            let lw = l.w.to_f64() * k
+            let x = match l.align {
+                .Left => lx,
+                .Center => lx + (lw - tw) / 2.0,
+                .Right => lx + lw - tw,
+            }
+            let y = (l.y.to_f64() + l.h.to_f64() / 2.0) * k + size * 0.35
+            paint_text(mut px, w, h, slot, l.text, x, y, size, color.to_rgba_u32(l.color) >> 8, flags)
+        }
+        return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+    }
+    let img = load_any(pic.src, w, h)?
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    if iw == 0 || ih == 0 { fail message("image") }
+    let tw = w
+    let th = umax(w * ih / iw, 1)
+    if th > h { th = h; tw = umax(h * iw / ih, 1) }
+    let sized = if tw == iw && th == ih { img } else {
+        try { image.resample(img, tw.to_u32(), th.to_u32(), .Bilinear)? } catch { _ => fail message("image") }
+    }
+    flatten(sized, w, h, 0, 0, m.bg)
+}
+
+/// Sends a picture to the terminal once. Returns whether it can be shown.
+fn send_pic(mut m: MdMedia, i: u64, p: Pal) -> bool needs { std.sys.Fs, MdFont } {
+    if i >= m.pics.len() { return false }
+    if m.pics[i].sent { return true }
+    if m.pics[i].id == 0 { return false }
+    let img = try { render_pic(m, i, p)? } catch { _ => { m.pics[i].id = 0; return false } }
+    let png = try { image.png_encode(img)? } catch { _ => { m.pics[i].id = 0; return false } }
+    let enc = ""
+    std.enc.push_base64(mut enc, png.view_of(), png.len(), .Standard)
+    let at = 0u64
+    while at < enc.len() {
+        let end = umin(at + 4096, enc.len())
+        let more = if end < enc.len() { 1u64 } else { 0u64 }
+        if at == 0 {
+            m.outbox.push("\u{1b}_Ga=T,U=1,f=100,q=2,i=${m.pics[i].id},c=${m.pics[i].cols},r=${m.pics[i].rows},m=${more};")
+        } else { m.outbox.push("\u{1b}_Gm=${more},q=2;") }
+        m.outbox.push(enc[at..end])
+        m.outbox.push("\u{1b}\\")
+        at = end
+    }
+    m.pics[i].sent = true
+    true
+}

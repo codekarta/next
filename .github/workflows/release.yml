@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    branches: [release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  queue: max
+
+jobs:
+  plan:
+    # Creating or deleting the branch is not a release.
+    if: ${{ !github.event.created && !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sh .github/release.sh plan "$GITHUB_SHA")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/build-installers.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: dist
+      - name: Write Homebrew cask, Chocolatey package and checksums
+        run: |
+          mkdir cask
+          sh packaging/channels.sh "$VERSION" dist cask/next-terminal.rb
+          cp packaging/install.sh packaging/install.ps1 dist/
+          (cd dist && sha256sum * > ../SHA256SUMS && mv ../SHA256SUMS .)
+      - name: Tag and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+        run: sh .github/release.sh publish "$GITHUB_SHA" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: channels
+          path: |
+            cask/next-terminal.rb
+            dist/*.nupkg
+          retention-days: 7
+
+  homebrew:
+    needs: [plan, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      HAS_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    steps:
+      - if: env.HAS_TOKEN != 'true'
+        run: echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update."
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: channels
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HOMEBREW_TAP || 'codekarta/homebrew-tap' }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - if: env.HAS_TOKEN == 'true'
+        working-directory: tap
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          mkdir -p Casks
+          cp ../cask/next-terminal.rb Casks/
+          git add Casks/next-terminal.rb
+          git diff --cached --quiet && exit 0
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "next-terminal $VERSION"
+          git push
+
+  chocolatey:
+    needs: [plan, publish]
+    runs-on: windows-2025
+    timeout-minutes: 10
+    env:
+      HAS_KEY: ${{ secrets.CHOCOLATEY_API_KEY != '' }}
+    steps:
+      - if: env.HAS_KEY != 'true'
+        run: Write-Host "::warning::CHOCOLATEY_API_KEY is not set; skipping the Chocolatey push."
+      - if: env.HAS_KEY == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: channels
+      - if: env.HAS_KEY == 'true'
+        env:
+          API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: choco push "dist/next-terminal.$env:VERSION.nupkg" --source https://push.chocolatey.org/ --api-key $env:API_KEY
+
+  site:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    env:
+      HAS_KEY: ${{ secrets.PACKAGE_GPG_PRIVATE_KEY != '' }}
+      DEPLOY: ${{ secrets.PACKAGE_GPG_PRIVATE_KEY != '' || vars.PACKAGE_REPO_URL != '' }}
+    steps:
+      - if: env.HAS_KEY != 'true'
+        run: echo "::warning::PACKAGE_GPG_PRIVATE_KEY is not set; skipping the apt and dnf repositories."
+      - if: env.DEPLOY != 'true'
+        run: echo "::warning::PACKAGE_REPO_URL is not set; skipping the install site."
+      - if: env.DEPLOY == 'true'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: env.DEPLOY == 'true'
+        id: pages
+        uses: actions/configure-pages@v6
+      - if: env.DEPLOY == 'true'
+        env:
+          PACKAGE_REPO_URL: ${{ vars.PACKAGE_REPO_URL || steps.pages.outputs.base_url }}
+        run: |
+          url=${PACKAGE_REPO_URL%/}
+          echo "SITE_URL=$url" >> "$GITHUB_ENV"
+          sh packaging/site.sh site "$url"
+      - if: env.HAS_KEY == 'true'
+        name: Build signed apt and dnf repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPG_KEY: ${{ secrets.PACKAGE_GPG_PRIVATE_KEY }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq apt-utils createrepo-c rpm gnupg
+          printf '%s\n' "$GPG_KEY" | gpg --batch --import
+          mkdir pkgs
+          # The site is rebuilt from the three newest releases each time.
+          for tag in $(gh release list --limit 3 --exclude-drafts --json tagName --jq '.[].tagName'); do
+            gh release download "$tag" --dir pkgs --pattern '*.deb' --pattern '*.rpm' || echo "No Linux packages in $tag"
+          done
+          sh packaging/linux-repo.sh pkgs site "$SITE_URL"
+      - if: env.DEPLOY == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - if: env.DEPLOY == 'true'
+        uses: actions/deploy-pages@v5

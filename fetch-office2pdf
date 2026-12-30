@@ -1,0 +1,75 @@
+#!/bin/zsh
+set -eu
+root=${0:A:h}
+dest=$root/view/vendor/office2pdf
+stamp=$dest/VERSION
+tag=v0.12.1
+base="https://github.com/developer0hye/office2pdf/releases/download/${tag}"
+
+os=$(uname -s)
+arch=$(uname -m)
+target=""
+sha=""
+ext=tar.gz
+bin=office2pdf
+case "$os:$arch" in
+  Darwin:arm64)
+    target=aarch64-apple-darwin
+    sha=fc5eead0f7ab0566491f3bffe1a788f42d1e5bf1a923ffddaf6ff0d7e2f113c5
+    ;;
+  Darwin:x86_64)
+    target=x86_64-apple-darwin
+    sha=3f6aa297b4768bda1c0d627bd124bd4855ab43fed68dde55f39ec7db4db3e11e
+    ;;
+  Linux:x86_64)
+    target=x86_64-unknown-linux-musl
+    sha=70a8869e840ff7bf75af03f8ce663a1eeae14588e5e82eae78f3ad9633cf8d8f
+    ;;
+  Linux:aarch64|Linux:arm64)
+    target=aarch64-unknown-linux-gnu
+    sha=19e0c52967147f571c943e046f78a94eb2fb28632f11babcbdacb4e8e7ac303e
+    ;;
+  MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64|MINGW*:aarch64|MSYS*:aarch64|CYGWIN*:aarch64)
+    # Windows on ARM runs the x86_64 build under emulation.
+    target=x86_64-pc-windows-msvc
+    sha=244651536d53b14778ff6886517413456faafd658faead9cc968f43fc6cb08b1
+    ext=zip
+    bin=office2pdf.exe
+    ;;
+  *)
+    print -u2 "No office2pdf binary for $os $arch. Office documents will open as text."
+    exit 0
+    ;;
+esac
+asset=office2pdf-$tag-$target.$ext
+
+if [[ -f $stamp && $(<$stamp) == "$tag $asset" && -f $dest/$bin ]]; then
+  exit 0
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "$tmp/$asset" "$base/$asset"
+if command -v shasum >/dev/null; then
+  got=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')
+elif command -v sha256sum >/dev/null; then
+  got=$(sha256sum "$tmp/$asset" | awk '{print $1}')
+else
+  print -u2 "Need shasum or sha256sum to verify office2pdf"
+  exit 1
+fi
+[[ $got == $sha ]] || { print -u2 "office2pdf checksum mismatch for $asset"; exit 1 }
+
+mkdir -p "$tmp/extract"
+if [[ $ext == zip ]]; then
+  unzip -q "$tmp/$asset" -d "$tmp/extract"
+else
+  tar -xzf "$tmp/$asset" -C "$tmp/extract"
+fi
+found=("$tmp"/extract/**/$bin(N))
+(( $#found )) || { print -u2 "$bin missing from $asset"; exit 1 }
+rm -rf "$dest"
+mkdir -p "${dest:h}"
+cp -R "${found[1]:h}" "$dest"
+chmod +x "$dest/$bin"
+print -r -- "$tag $asset" > "$stamp"

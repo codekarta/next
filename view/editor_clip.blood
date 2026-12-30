@@ -1,0 +1,89 @@
+namespace view
+
+pub extern service EdClip {
+    fn ready() -> i32 = "ed_clip_ready"
+    fn write(data: [u8]) -> i32 = "ed_clip_write"
+    fn read() -> i32 = "ed_clip_read"
+    fn take(mut out: [u8]) -> i32 = "ed_clip_take"
+}
+
+/// How this session reaches the clipboard outside the editor.
+pub struct ClipHost {
+    /// True when the system clipboard is reachable directly.
+    pub direct: bool = false,
+    pub mux: terminal.Mux = .None,
+}
+
+fn env_set(name: str) -> bool needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").len() > 0
+}
+
+fn remote_session() -> bool needs { std.sys.Env } {
+    env_set("SSH_CONNECTION") || env_set("SSH_TTY") || env_set("SSH_CLIENT")
+}
+
+fn clip_host() -> ClipHost needs { std.sys.Env, EdClip } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    let mux: terminal.Mux = if env_set("TMUX") { .Tmux } else if term.starts_with("screen") { .Screen } else { .None }
+    ClipHost { direct: !remote_session() && EdClip.ready() == 1, mux }
+}
+
+fn write_tty(text: str) needs { std.sys.Stdio } {
+    if text.len() == 0 { return }
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Sends a fresh copy to the system clipboard.
+fn clip_flush(mut ed: Editor, host: ClipHost) needs { std.sys.Stdio, EdClip } {
+    if !ed.clip_dirty { return }
+    ed.clip_dirty = false
+    let text = clip_external(ed.clip)
+    if host.direct && EdClip.write(std.bytes.of_str(text)) == 1 { return }
+    write_tty(terminal.clip_seq_for(text, host.mux))
+}
+
+/// Loads outside clipboard text. Without direct access the editor keeps its own copy.
+fn clip_load(mut ed: Editor, host: ClipHost) needs { EdClip } {
+    if !host.direct || ed.clip_dirty { return }
+    let n = EdClip.read()
+    if n <= 0 { return }
+    let buf = Vec.filled<u8>(n.to_u64(), 0)
+    let _ = EdClip.take(mut buf)
+    clip_adopt(mut ed, std.text.from_utf8_lossy(buf.view_of()))
+}
+
+fn clip_reg(r: u32) -> bool { r == 43 || r == 42 }
+
+/// Whether key `k` is about to read the clipboard.
+fn wants_clip(ed: Editor, k: u32) -> bool {
+    if k == modk(118) { return true }
+    if ed.panel is .Find { return k == ctrl(114) }
+    if ed.panel is .Menu { return k == terminal.KEY_ENTER || k == 112 }
+    if ed.panel is .Palette { return k == terminal.KEY_ENTER }
+    if !(ed.panel is .None) { return false }
+    if inserting(ed) { return ed.ins_reg && clip_reg(k) }
+    if ed.mode is .Command { return k == terminal.KEY_ENTER && (ed.cmd.contains("+") || ed.cmd.contains("*")) }
+    if ed.pend.prefix == 32 { return k == 80 }
+    if ed.pend.prefix == 64 { return clip_reg(k) || (k == 64 && clip_reg(ed.last_macro)) }
+    clip_reg(ed.pend.reg) && (k == 112 || k == 80)
+}
+
+// ---------- native window ----------
+
+/// Tells a patched Next that this pane runs the editor, so it forwards Mod shortcuts.
+fn editor_wire(op: str, token: str) -> str {
+    "\x1b]3008;start=next-editor;op=${op};token=${token}\x1b\\"
+}
+
+fn editor_token() -> str needs { std.sys.Env, std.sys.Random } {
+    if (std.sys.Env.var("TERMINAL_EDITOR") ?? "") != "1" || remote_session() || env_set("TMUX") { return "" }
+    let bytes = try { std.sys.Random.bytes(12)? } catch { _ => return "" }
+    std.text.to_hex(bytes)
+}
+
+/// Decodes a shortcut that Next forwarded as `<token>;<letter>`.
+fn wire_key(token: str, text: str) -> u32 {
+    if token.len() == 0 || text.len() != token.len() + 2 || !text.starts_with(token) || text.byte(token.len()) != 59 { return 0 }
+    let c = text.byte(token.len() + 1).to_u32()
+    if is_alpha(c) { modk(c) } else { 0 }
+}

@@ -1,0 +1,700 @@
+namespace files
+
+// The read-only preview beside the list. `view --peek` prepares each preview in
+// the background (see view/peek.blood); `pump_peek` starts, polls, and cancels it.
+
+const PEEK_MIN_WIDTH: u64 = 90
+const PEEK_DELAY_NS: u64 = 150_000_000
+const DOUBLE_CLICK_NS: u64 = 450_000_000
+const LIST_MIN_COLS: u64 = 24
+const PEEK_MIN_COLS: u64 = 32
+const RESIZE_STEP: u64 = 4
+
+@derive(std.Eq, Copy)
+pub enum PeekKind {
+    Closed,
+    Loading,
+    Text,
+    Table,
+    Note,
+    Blocks,
+    Kitty,
+    Rich,
+}
+
+pub struct Peek {
+    /// The `view` binary and a scratch folder. Empty disables the side preview.
+    pub loader: str = "",
+    pub scratch: str = "",
+    pub native: bool = false,
+    pub cell_w: u64 = 16,
+    pub cell_h: u64 = 32,
+
+    pub kind: PeekKind = .Closed,
+    pub path: str = "",
+    pub is_dir: bool = false,
+    pub page: u64 = 0,
+    pub pages: u64 = 1,
+    pub label: str = "",
+    pub lines: Vec<str> = [],
+    pub cells: Vec<u8> = [],
+    pub img_cols: u64 = 0,
+    pub img_rows: u64 = 0,
+    pub img_id: u64 = 0,
+    pub next_id: u64 = 0,
+    /// Pictures inside a styled preview.
+    pub rich_id: u64 = 0,
+    pub rich_ids: u64 = 0,
+    pub rich_bg: u64 = 0,
+    pub top: u64 = 0,
+    pub left: u64 = 0,
+
+    /// Size of the content area, and the size the current content was made for.
+    pub cols: u64 = 0,
+    pub rows: u64 = 0,
+    pub made_cols: u64 = 0,
+    pub made_rows: u64 = 0,
+
+    pub wanted: bool = false,
+    pub delay: bool = false,
+    pub due: u64 = 0,
+    pub running: bool = false,
+    pub fresh: bool = false,
+
+    /// The list width chosen by the user and the view width it was chosen at.
+    /// `split_of` is 0 for the default split. Kept after the preview closes.
+    pub split: u64 = 0,
+    pub split_of: u64 = 0,
+    pub resizing: bool = false,
+    pub resized: bool = false,
+    /// Pointer column minus divider column, plus one.
+    pub grip: u64 = 1,
+    pub hover_edge: bool = false,
+    pub edge_clicked: bool = false,
+    pub edge_at: u64 = 0,
+}
+
+fn peek_fits(s: State) -> bool { s.peek.loader.len() > 0 && s.width >= PEEK_MIN_WIDTH }
+
+fn peek_shown(s: State) -> bool { !(s.peek.kind is .Closed) && peek_fits(s) }
+
+/// Width of the list column.
+fn list_width(s: State) -> u64 {
+    if !peek_shown(s) { return s.width }
+    if s.peek.split_of == 0 { return s.width * 45 / 100 }
+    clamp_split(s, (s.peek.split * s.width + s.peek.split_of / 2) / s.peek.split_of)
+}
+
+fn clamp_split(s: State, cols: u64) -> u64 {
+    std.num.clamp(cols, LIST_MIN_COLS, s.width - PEEK_MIN_COLS)
+}
+
+fn over_peek(s: State, col: u64) -> bool { peek_shown(s) && col >= list_width(s) }
+
+fn move_split(mut s: State, cols: u64) -> bool {
+    let next = clamp_split(s, cols)
+    if next == list_width(s) { return false }
+    s.peek.split = next
+    s.peek.split_of = s.width
+    let width = s.width
+    size_peek(mut s, width)
+    true
+}
+
+fn nudge_split(mut s: State, right: bool) {
+    let at = list_width(s)
+    let _ = move_split(mut s, if right { at + RESIZE_STEP } else if at > RESIZE_STEP { at - RESIZE_STEP } else { 0 })
+}
+
+fn reset_split(mut s: State) {
+    s.peek.split = 0
+    s.peek.split_of = 0
+    let width = s.width
+    size_peek(mut s, width)
+}
+
+/// The divider and the blank padding beside it. A scrollbar keeps its own column.
+fn on_edge(s: State, col: u64, row: u64) -> bool {
+    if !peek_shown(s) || row + 1 < LIST_TOP || row >= LIST_TOP + s.view_rows { return false }
+    let edge = list_width(s)
+    if col == edge || col == edge + 1 { return true }
+    let bar = row >= LIST_TOP && s.error.len() == 0 && s.visible.len() > s.view_rows
+    col + 1 == edge && !bar
+}
+
+fn end_resize(mut s: State) {
+    s.peek.resizing = false
+    s.peek.resized = false
+    s.peek.hover_edge = false
+}
+
+fn grab_edge(mut s: State, col: u64) {
+    s.click_path = ""
+    let again = s.peek.edge_clicked && s.now >= s.peek.edge_at && s.now - s.peek.edge_at < DOUBLE_CLICK_NS
+    s.peek.edge_clicked = false
+    if again {
+        reset_split(mut s)
+        s.peek.hover_edge = false
+        return
+    }
+    s.peek.resizing = true
+    s.peek.resized = false
+    s.peek.grip = col + 1 - list_width(s)
+}
+
+/// Follows the pointer while the divider is held.
+fn drag_edge(mut s: State, kind: u8, col: u64, row: u64) -> tui.Action {
+    if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE {
+        let target = if col + 1 > s.peek.grip { col + 1 - s.peek.grip } else { 0 }
+        if move_split(mut s, target) { s.peek.resized = true }
+        if kind == terminal.MOUSE_DRAG { return .Redraw }
+        if !s.peek.resized {
+            s.peek.edge_clicked = true
+            s.peek.edge_at = s.now
+        }
+        end_resize(mut s)
+        s.peek.hover_edge = on_edge(s, col, row)
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_MOVE {
+        // The button came up somewhere this view could not see.
+        end_resize(mut s)
+        return .Redraw
+    }
+    .None
+}
+
+fn hover_edge(mut s: State, over: bool) -> tui.Action {
+    if over == s.peek.hover_edge { return .None }
+    s.peek.hover_edge = over
+    .Redraw
+}
+
+/// Space with an empty search, or Cmd+P where Next delivers Cmd and Ctrl+P elsewhere.
+fn is_peek_key(s: State, ev: terminal.Event) -> bool {
+    if s.peek.loader.len() == 0 { return false }
+    if s.search.text().len() == 0 && tui.matches_chord(tui.chord(' ', 0), ev) { return true }
+    tui.matches_chord(tui.chord('p', if s.cmd_rename { terminal.MOD_SUPER } else { terminal.MOD_CTRL }), ev)
+}
+
+fn peek_hint(cmd: bool, searching: bool) -> str {
+    let chord = if cmd { "⌘P" } else { "ctrl+p" }
+    if searching { chord } else { "space/${chord}" }
+}
+
+fn toggle_peek(mut s: State) {
+    if peek_shown(s) {
+        close_peek(mut s)
+        return
+    }
+    if !peek_fits(s) {
+        s.notice = "Widen this view to ${PEEK_MIN_WIDTH} columns to show the preview"
+        s.notice_bad = true
+        return
+    }
+    let .Some(entry) = selected_entry(s) else { return }
+    s.click_path = ""
+    show_peek(mut s, entry, false)
+    let width = s.width
+    size_peek(mut s, width)
+}
+
+fn drop_image(mut s: State) {
+    if s.peek.img_id > 0 {
+        s.outbox.push("\u{1b}_Ga=d,d=I,i=${s.peek.img_id},q=2\u{1b}\\")
+        s.peek.img_id = 0
+    }
+    for i in 0..s.peek.rich_ids { s.outbox.push("\u{1b}_Ga=d,d=I,i=${s.peek.rich_id + i},q=2\u{1b}\\") }
+    s.peek.rich_ids = 0
+}
+
+fn request_peek(mut s: State, delay: bool) {
+    s.peek.wanted = true
+    s.peek.delay = delay
+    s.peek.due = 0
+}
+
+fn show_peek(mut s: State, entry: Entry, delay: bool) {
+    drop_image(mut s)
+    s.peek.path = entry.path.clone()
+    s.peek.is_dir = entry.is_dir
+    s.peek.page = 0
+    s.peek.pages = 1
+    s.peek.label = ""
+    s.peek.lines = []
+    s.peek.cells = []
+    s.peek.top = 0
+    s.peek.left = 0
+    s.peek.fresh = true
+    if entry.is_dir {
+        s.peek.kind = .Note
+        s.peek.lines = ["Folder. Press Enter to open it."]
+        s.peek.wanted = false
+        return
+    }
+    s.peek.kind = .Loading
+    request_peek(mut s, delay)
+}
+
+fn close_peek(mut s: State) {
+    drop_image(mut s)
+    s.peek.kind = .Closed
+    s.peek.path = ""
+    s.peek.lines = []
+    s.peek.cells = []
+    s.peek.wanted = false
+    s.peek.edge_clicked = false
+    end_resize(mut s)
+}
+
+/// Keeps an open preview on the selected item.
+fn follow_peek(mut s: State) {
+    if !peek_shown(s) || s.drag.held.len() > 0 || s.drag.src.len() > 0 { return }
+    let .Some(entry) = selected_entry(s) else {
+        close_peek(mut s)
+        return
+    }
+    if entry.path != s.peek.path { show_peek(mut s, entry, true) }
+}
+
+fn turn_peek(mut s: State, forward: bool) -> bool {
+    if !peek_shown(s) || s.peek.pages <= 1 { return false }
+    if forward {
+        if s.peek.page + 1 >= s.peek.pages { return false }
+        s.peek.page += 1
+    } else {
+        if s.peek.page == 0 { return false }
+        s.peek.page -= 1
+    }
+    request_peek(mut s, false)
+    true
+}
+
+/// Splits `line` into pieces of at most `width` cells.
+fn wrap_into(mut out: Vec<str>, line: str, width: u64) {
+    if width == 0 || std.text.str_width(line) <= width {
+        out.push(line.clone())
+        return
+    }
+    let start = 0u64
+    let used = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let cl = std.text.cluster_at(line, i)
+        if used + cl.width > width && i > start {
+            out.push(line[start..i].clone())
+            start = i
+            used = 0
+        }
+        used += cl.width
+        i = cl.end
+    }
+    if start < line.len() { out.push(line[start..line.len()].clone()) }
+}
+
+fn peek_body(p: Peek) -> Vec<str> {
+    if p.kind is .Table || p.kind is .Rich { return p.lines.clone() }
+    let out: Vec<str> = Vec.new()
+    for line in p.lines {
+        wrap_into(mut out, line, p.cols)
+        if out.len() > 20_000 { break }
+    }
+    out
+}
+
+fn beyond(total: u64, room: u64) -> u64 { if total > room { total - room } else { 0 } }
+
+/// Pulls the scroll position back inside content that now needs less room.
+fn clamp_peek(mut s: State) {
+    if s.peek.top > 0 {
+        let limit = beyond(peek_body(s.peek).len(), s.peek.rows)
+        s.peek.top = std.num.min(s.peek.top, limit)
+    }
+    if s.peek.left > 0 && s.peek.lines.len() > 0 {
+        let limit = beyond(std.text.str_width(s.peek.lines[0]), s.peek.cols)
+        s.peek.left = std.num.min(s.peek.left, limit)
+    }
+}
+
+fn scroll_peek(mut s: State, down: bool, by: u64) {
+    if s.peek.kind is .Blocks || s.peek.kind is .Kitty {
+        let _ = turn_peek(mut s, down)
+        return
+    }
+    let total = peek_body(s.peek).len()
+    let limit = if total > s.peek.rows { total - s.peek.rows } else { 0 }
+    if down {
+        s.peek.top = std.num.min(s.peek.top + by, limit)
+    } else {
+        s.peek.top = if s.peek.top > by { s.peek.top - by } else { 0 }
+    }
+}
+
+fn pan_peek(mut s: State, right: bool) {
+    if !(s.peek.kind is .Table) || s.peek.lines.len() == 0 { return }
+    let total = std.text.str_width(s.peek.lines[0])
+    let limit = if total > s.peek.cols { total - s.peek.cols } else { 0 }
+    if right {
+        s.peek.left = std.num.min(s.peek.left + 8, limit)
+    } else {
+        s.peek.left = if s.peek.left > 8 { s.peek.left - 8 } else { 0 }
+    }
+}
+
+fn skip_cells(line: str, skip: u64) -> str {
+    let used = 0u64
+    let i = 0u64
+    while i < line.len() && used < skip {
+        let cl = std.text.cluster_at(line, i)
+        used += cl.width
+        i = cl.end
+    }
+    line[i..line.len()].clone()
+}
+
+/// A plain click on a list item: preview files, open folders and double-clicked files.
+fn click_selected(mut s: State) needs { std.sys.Fs } {
+    let .Some(entry) = selected_entry(s) else { return }
+    if entry.is_dir || !peek_fits(s) {
+        open_selected(mut s)
+        return
+    }
+    let again = s.click_path == entry.path && s.now >= s.click_at && s.now - s.click_at < DOUBLE_CLICK_NS
+    if again {
+        s.click_path = ""
+        open_selected(mut s)
+        return
+    }
+    s.click_path = entry.path.clone()
+    s.click_at = s.now
+    if s.peek.path != entry.path || s.peek.kind is .Closed { show_peek(mut s, entry, false) }
+}
+
+fn num_at(parts: [str], i: u64) -> u64 {
+    if i >= parts.len() { return 0 }
+    std.num.parse_u64(parts[i]) ?? 0
+}
+
+fn rest_from(parts: [str], i: u64) -> str {
+    let out: Vec<str> = Vec.new()
+    for k in i..std.num.max(i, parts.len()) { out.push(parts[k].clone()) }
+    std.text.join(out, " ")
+}
+
+fn peek_failed(mut s: State, why: str) {
+    drop_image(mut s)
+    s.peek.kind = .Note
+    s.peek.lines = [why.clone()]
+    s.peek.label = ""
+    s.peek.pages = 1
+    s.peek.page = 0
+    s.peek.top = 0
+}
+
+/// Takes the output of `view --peek`.
+pub fn accept_peek(mut s: State, data: [u8]) {
+    drop_image(mut s)
+    let kept = if s.peek.kind is .Rich { s.peek.top } else { 0 }
+    let cut = 0u64
+    while cut < data.len() && data[cut] != '\n' { cut += 1 }
+    if cut >= data.len() {
+        peek_failed(mut s, "Could not preview this file")
+        return
+    }
+    let parts = std.text.from_utf8_lossy(data[0..cut]).split(" ")
+    let body = data[cut + 1..data.len()]
+    s.peek.lines = []
+    s.peek.cells = []
+    s.peek.top = 0
+    s.peek.left = 0
+    match parts[0] {
+        "text" | "table" | "note" => {
+            s.peek.kind = if parts[0] == "text" { .Text } else if parts[0] == "table" { .Table } else { .Note }
+            s.peek.page = num_at(parts, 1)
+            s.peek.pages = std.num.max(num_at(parts, 2), 1)
+            s.peek.label = rest_from(parts, 3)
+            s.peek.lines = std.text.from_utf8_lossy(body).lines()
+        },
+        "blocks" | "kitty" => {
+            let cols = num_at(parts, 1)
+            let rows = num_at(parts, 2)
+            let kitty = parts[0] == "kitty"
+            if cols == 0 || rows == 0 || cols > 290 || rows > 290 || (!kitty && body.len() != cols * rows * 6) {
+                peek_failed(mut s, "Could not preview this file")
+                return
+            }
+            s.peek.img_cols = cols
+            s.peek.img_rows = rows
+            s.peek.page = num_at(parts, 3)
+            s.peek.pages = std.num.max(num_at(parts, 4), 1)
+            s.peek.label = rest_from(parts, 5)
+            if kitty {
+                s.peek.kind = .Kitty
+                s.peek.img_id = s.peek.next_id
+                s.outbox.push(std.text.from_utf8_lossy(body))
+            } else {
+                s.peek.kind = .Blocks
+                s.peek.cells = body.to_vec()
+            }
+        },
+        "rich" => {
+            let all = std.text.from_utf8_lossy(body)
+            let count = std.num.min(num_at(parts, 1), 6000)
+            let at = 0u64
+            for _ in 0..count {
+                let e = all.find_from("\n", at) ?? all.len()
+                s.peek.lines.push(all[at..e].clone())
+                at = std.num.min(e + 1, all.len())
+            }
+            s.peek.kind = .Rich
+            s.peek.page = 0
+            s.peek.pages = 1
+            s.peek.label = ""
+            s.peek.rich_id = num_at(parts, 2)
+            s.peek.rich_ids = std.num.min(num_at(parts, 3), 256)
+            s.peek.rich_bg = num_at(parts, 4)
+            s.peek.top = std.num.min(kept, if count > s.peek.rows { count - s.peek.rows } else { 0 })
+            if s.peek.rich_ids > 0 { s.outbox.push(all[at..all.len()]) }
+        },
+        _ => peek_failed(mut s, "Could not preview this file"),
+    }
+}
+
+fn start_peek(mut s: State) needs { std.sys.Fs, Job } {
+    let dir = s.peek.scratch.clone()
+    if s.peek.fresh {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        s.peek.fresh = false
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.remove(std.path.join(dir, "out"))
+    // Alternate ids so the terminal repaints the placeholder cells.
+    s.peek.next_id = if s.peek.next_id == 0x0a0b40 { 0x0a0b41 } else { 0x0a0b40 }
+    let id = if s.peek.native { s.peek.next_id } else { 0 }
+    s.peek.made_cols = s.peek.cols
+    s.peek.made_rows = s.peek.rows
+    let args = std.bytes.Bytes.new()
+    let words: Vec<str> = []
+    if on_remote(s) { words = [s.net.self_bin.clone(), "--remote-peek", s.net.at.clone().id] }
+    let rest: Vec<str> = [s.peek.loader.clone(), "--peek", dir, "${s.peek.cols}", "${s.peek.rows}", "${s.peek.page}", "${s.peek.cell_w}", "${s.peek.cell_h}", "${id}", s.peek.path.clone()]
+    words.append_cloned(rest)
+    for w in words {
+        args.push_str(w)
+        args.push_byte(0)
+    }
+    if Job.start(args.view_of()) == 1 {
+        s.peek.running = true
+    } else {
+        peek_failed(mut s, "Could not start the preview")
+    }
+}
+
+fn stop_peek(mut s: State) needs { Job } {
+    if s.peek.running {
+        let _ = Job.stop()
+        s.peek.running = false
+    }
+}
+
+/// Advances background loading. Called before every frame.
+fn pump_peek(mut s: State) needs { std.sys.Fs, Job } {
+    if s.peek.loader.len() == 0 { return }
+    if !peek_shown(s) {
+        stop_peek(mut s)
+        return
+    }
+    let sized = s.peek.kind is .Blocks || s.peek.kind is .Kitty || (s.peek.kind is .Rich && s.peek.cols != s.peek.made_cols)
+    // Wait for the divider to be released before laying the content out again.
+    if sized && !s.peek.resizing && !s.peek.wanted && !s.peek.running && (s.peek.cols != s.peek.made_cols || s.peek.rows != s.peek.made_rows) {
+        request_peek(mut s, true)
+    }
+    if s.peek.wanted {
+        stop_peek(mut s)
+        if s.peek.delay {
+            if s.peek.due == 0 { s.peek.due = s.now + PEEK_DELAY_NS }
+            if s.now < s.peek.due { return }
+        }
+        s.peek.wanted = false
+        start_peek(mut s)
+        return
+    }
+    if s.peek.running && Job.running() == 0 {
+        s.peek.running = false
+        let data = try { std.sys.Fs.read(std.path.join(s.peek.scratch, "out"))? } catch { _ => [] }
+        accept_peek(mut s, data.view_of())
+    }
+}
+
+/// Records the frame size and lays out the preview area.
+fn size_peek(mut s: State, width: u64) {
+    s.width = width
+    if !peek_shown(s) {
+        end_resize(mut s)
+        return
+    }
+    // One divider column and one column of padding on each side.
+    let cols = std.num.min(width - list_width(s) - 3, 290)
+    let rows = std.num.clamp(s.view_rows, 1, 290)
+    let changed = cols != s.peek.cols || rows != s.peek.rows
+    s.peek.cols = cols
+    s.peek.rows = rows
+    if changed { clamp_peek(mut s) }
+}
+
+fn placeholder_row(row: u64, cols: u64) -> str {
+    // Every cell names its place, so a dialog over part of the row leaves the rest intact.
+    let head = "\u{10EEEE}${std.text.from_scalar(DIACRITICS[row])}"
+    let out = ""
+    for c in 0..cols {
+        out.push(head)
+        out.push(std.text.from_scalar(DIACRITICS[c]))
+    }
+    out
+}
+
+fn rich_color(v: u64) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex((v & 0xffffff).to_u32()) }
+
+/// Draws one row of a styled preview.
+fn draw_rich(mut v: tui.View<Msg>, line: str, bg: ui.tokens.PackedColor, cols: u64) {
+    v.rich(width: .Fill, height: .fixed(1), background: bg) { mut v =>
+        for seg in line.split("\u{1f}") {
+            if seg.len() == 0 { continue }
+            let a = seg.find_from(",", 0) ?? seg.len()
+            let b = seg.find_from(",", std.num.min(a + 1, seg.len())) ?? seg.len()
+            let c = seg.find_from(",", std.num.min(b + 1, seg.len())) ?? seg.len()
+            if c >= seg.len() { continue }
+            let fg = std.num.parse_u64(seg[0..a]) ?? 0
+            let back = std.num.parse_u64(seg[a + 1..b]) ?? 0
+            let f = std.num.parse_u64(seg[b + 1..c]) ?? 0
+            let text = seg[c + 1..seg.len()].clone()
+            if f == 16 {
+                let n = std.num.min(std.num.parse_u64(text) ?? 0, cols)
+                v.span(placeholder_row(std.num.min(back, 290), n), tui.Style { foreground: rich_color(fg), background: bg })
+            } else {
+                v.span(terminal.sanitize(text), tui.Style {
+                    foreground: rich_color(fg), background: if back > 0xffffff { bg } else { rich_color(back) },
+                    bold: (f & 1) != 0, italic: (f & 2) != 0, underline: (f & 4) != 0, strike: (f & 8) != 0,
+                })
+            }
+        }
+    }
+}
+
+fn peek_button(mut v: tui.View<Msg>, label: str, move msg: Msg) {
+    let th = v.theme()
+    v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: th.text.foreground, background: th.selected)
+    v.on_click(msg)
+}
+
+fn draw_peek(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let p = s.peek
+    let pane = (s.width - list_width(s)).to_u16()
+    v.row_keyed("peek", width: .fixed(pane), min_width: pane, height: .Fill) { mut v =>
+        v.col_keyed("peek_edge", width: .fixed(1), min_width: 1, height: .Fill) { mut v =>
+            let lit = p.resizing || p.hover_edge
+            let line = if lit { "┃" } else { "│" }
+            let ink = if lit { th.accent.foreground } else { th.quiet.foreground }
+            for _ in 0..s.view_rows + 1 { v.text(line, width: .fixed(1), height: .fixed(1), foreground: ink) }
+        }
+        v.col_keyed("peek_main", width: .Fill, height: .Fill) { mut v =>
+            v.row_keyed("peek_head", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { mut v =>
+                v.text_untrusted(folder_name(p.path, ""), width: .Fill, height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                if p.pages > 1 { peek_button(mut v, "‹", .PeekPrev) }
+                if p.label.len() > 0 {
+                    let room = std.num.min(22, pane.to_u64() - 20)
+                    v.text_untrusted(ui.tokens.fit(terminal.sanitize(p.label), room, .Right), height: .fixed(1), foreground: th.quiet.foreground)
+                }
+                if p.pages > 1 { peek_button(mut v, "›", .PeekNext) }
+                if !p.is_dir && pane >= 50 { peek_button(mut v, "App", .OpenExternal) }
+                peek_button(mut v, "✕", .ClosePeek)
+            }
+            let ground = if p.kind is .Rich { rich_color(p.rich_bg) } else { ui.tokens.PackedColor.default() }
+            v.col_keyed("peek_body", width: .Fill, height: .Fill, padding: .x(1), background: ground) { mut v =>
+                match p.kind {
+                    .Closed => (),
+                    .Rich => {
+                        let end = std.num.min(p.top + p.rows, p.lines.len())
+                        for i in std.num.min(p.top, end)..end { draw_rich(mut v, p.lines[i], ground, p.cols) }
+                    },
+                    .Loading => v.text("Loading…", height: .fixed(1), foreground: th.quiet.foreground),
+                    .Text | .Table | .Note => {
+                        let body = peek_body(p)
+                        let end = std.num.min(p.top + p.rows, body.len())
+                        let ink = if p.kind is .Note { th.quiet.foreground } else { th.text.foreground }
+                        for i in std.num.min(p.top, end)..end {
+                            if p.kind is .Table {
+                                v.text_untrusted(skip_cells(body[i], p.left), width: .Fill, height: .fixed(1), foreground: ink)
+                            } else {
+                                v.text_untrusted(body[i], width: .Fill, height: .fixed(1), foreground: ink)
+                            }
+                        }
+                    },
+                    .Blocks | .Kitty => {
+                        let rows = std.num.min(p.img_rows, p.rows)
+                        let cols = std.num.min(p.img_cols, p.cols)
+                        let above = (p.rows - rows) / 2
+                        let before = (p.cols - cols) / 2
+                        if above > 0 { v.spacer(.Fill, .fixed(above.to_u16())) }
+                        let id_ink = ui.tokens.PackedColor.hex(p.img_id.to_u32())
+                        for r in 0..rows {
+                            v.row_keyed("pr${r}", width: .Fill, height: .fixed(1)) { mut v =>
+                                if before > 0 { v.spacer(.fixed(before.to_u16()), .fixed(1)) }
+                                if p.kind is .Kitty {
+                                    v.text(placeholder_row(r, cols), width: .fixed(cols.to_u16()), height: .fixed(1), foreground: id_ink)
+                                } else {
+                                    for c in 0..cols {
+                                        let at = (r * p.img_cols + c) * 6
+                                        v.text("▀", foreground: ui.tokens.PackedColor.rgb(p.cells[at], p.cells[at + 1], p.cells[at + 2]), background: ui.tokens.PackedColor.rgb(p.cells[at + 3], p.cells[at + 4], p.cells[at + 5]))
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+// Kitty placeholder row numbers, from ui.tokens.
+const DIACRITICS: [u32; 297] = [
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
+    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
+    0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+    0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611,
+    0x0612, 0x0613, 0x0614, 0x0615, 0x0616, 0x0617, 0x0657, 0x0658,
+    0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6, 0x06D7, 0x06D8,
+    0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2,
+    0x06E4, 0x06E7, 0x06E8, 0x06EB, 0x06EC, 0x0730, 0x0732, 0x0733,
+    0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743,
+    0x0745, 0x0747, 0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE,
+    0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817, 0x0818, 0x0819,
+    0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822,
+    0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C,
+    0x082D, 0x0951, 0x0953, 0x0954, 0x0F82, 0x0F83, 0x0F86, 0x0F87,
+    0x135D, 0x135E, 0x135F, 0x17DD, 0x193A, 0x1A17, 0x1A75, 0x1A76,
+    0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C, 0x1B6B, 0x1B6D,
+    0x1B6E, 0x1B6F, 0x1B70, 0x1B71, 0x1B72, 0x1B73, 0x1CD0, 0x1CD1,
+    0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4,
+    0x1DC5, 0x1DC6, 0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1,
+    0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5, 0x1DD6, 0x1DD7, 0x1DD8, 0x1DD9,
+    0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF, 0x1DE0, 0x1DE1,
+    0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5, 0x1DE6, 0x1DFE, 0x20D0, 0x20D1,
+    0x20D4, 0x20D5, 0x20D6, 0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7,
+    0x20E9, 0x20F0, 0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2,
+    0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6, 0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA,
+    0x2DEB, 0x2DEC, 0x2DED, 0x2DEE, 0x2DEF, 0x2DF0, 0x2DF1, 0x2DF2,
+    0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8, 0x2DF9, 0x2DFA,
+    0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D,
+    0xA6F0, 0xA6F1, 0xA8E0, 0xA8E1, 0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5,
+    0xA8E6, 0xA8E7, 0xA8E8, 0xA8E9, 0xA8EA, 0xA8EB, 0xA8EC, 0xA8ED,
+    0xA8EE, 0xA8EF, 0xA8F0, 0xA8F1, 0xAAB0, 0xAAB2, 0xAAB3, 0xAAB7,
+    0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xFE20, 0xFE21, 0xFE22, 0xFE23,
+    0xFE24, 0xFE25, 0xFE26, 0x10A0F, 0x10A38, 0x1D185, 0x1D186, 0x1D187,
+    0x1D188, 0x1D189, 0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243,
+    0x1D244,
+]

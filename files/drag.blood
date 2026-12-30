@@ -1,0 +1,413 @@
+namespace files
+
+// Drag and drop inside one `files` view and across Next splits.
+//
+// `files` tells Next about a drag with `OSC 3008 ; start=next-files ; op=... ST`.
+// Next answers inside a bracketed paste that starts with this process's token:
+//   <token>;over;<row>;<op>;<hex path>[;<ssh session>]
+//   <token>;drop;<row>;<op>;<hex path>[;<ssh session>]
+//   <token>;show;<hex path>;<can cd> | <token>;cancd;<can cd>   (SSH files mode)
+//   <token>;rename            (Cmd+R on macOS)
+//   <token>;ext;<row>;<col>   (Cmd-click, which mouse reports cannot carry)
+//   <token>;ext               (Cmd+Enter on macOS)
+//   <token>;away | <token>;leave | <token>;end | <token>;refresh | <token>;quit
+// Next draws the dragged item beside the pointer. Other terminals get that label from `draw`.
+
+const LIST_TOP: u64 = 6
+const MAX_WIRE_PATH: u64 = 4096
+
+pub struct Drag {
+    /// Item under the held mouse button in this view.
+    pub held: str = "",
+    pub held_col: u64 = 0,
+    pub held_row: u64 = 0,
+    /// The press carried the modifier for opening externally.
+    pub held_ext: bool = false,
+    /// Item currently being dragged over this view, from here or another split.
+    pub src: str = "",
+    pub icon: Icon = Icon { glyph: 0xF0214, color: 0xA8B0BC, emoji: 0x1F4C4 },
+    pub remote: bool = false,
+    pub away: bool = false,
+    pub op: Transfer = .Move,
+    pub col: u64 = 0,
+    pub row: u64 = 0,
+    /// Folder the item would land in, or "" with `problem` set.
+    pub dest: str = "",
+    pub problem: str = "",
+    /// List row highlighted as the target.
+    pub target: Option<u64> = .None,
+    pub on_path: bool = false,
+    /// Machine the dragged item lives on.
+    pub from: Session = Session {},
+}
+
+/// A drop waiting for the user to settle a name clash.
+pub struct Clash {
+    pub src: str = "",
+    pub dir: str = "",
+    pub op: Transfer = .Move,
+    pub from: Session = Session {},
+}
+
+pub fn hex_encode(text: str) -> str { std.text.to_hex(std.bytes.of_str(text)) }
+
+pub fn hex_decode(text: str) -> str {
+    let bytes = try { std.text.from_hex(text)? } catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+fn op_word(op: Transfer) -> str {
+    match op {
+        .Move => "move",
+        .Copy => "copy",
+    }
+}
+
+pub fn wire_message(fields: str) -> str {
+    "\x1b]3008;start=next-files;${fields}\x1b\\"
+}
+
+pub fn wire_ready(token: str) -> str { wire_message("op=ready;token=${token}") }
+pub fn wire_bye() -> str { wire_message("op=bye") }
+
+/// Queues a message for Next; the event loop writes `s.outbox` after each event.
+fn send_wire(mut s: State, fields: str) {
+    if s.token.len() == 0 { return }
+    s.outbox.push(wire_message(fields))
+}
+
+/// Starts a drag in Next, with the icon to show beside the pointer.
+pub fn wire_drag(path: str, icon: Icon, style: IconStyle) -> str {
+    let glyph: u32 = match style {
+        .Nerd => icon.glyph,
+        .Emoji => icon.emoji,
+        .Off => 0,
+    }
+    wire_message("op=drag;path=${hex_encode(path)};icon=${std.text.fmt_hex_u64(glyph.to_u64(), 6)};color=${std.text.fmt_hex_u64(icon.color.to_u64(), 6)}")
+}
+
+/// Asks Next for a new split that opens `files` in the current folder.
+fn request_split(mut s: State, down: bool) {
+    if s.drag.src.len() > 0 || s.dir.len() > MAX_WIRE_PATH { return }
+    let side = if down { "down" } else { "right" }
+    send_wire(mut s, "op=split;side=${side};path=${hex_encode(s.dir)}")
+}
+
+/// Asks Next to close this split at once. On the only split Next answers `quit`.
+fn request_close(mut s: State) {
+    if s.drag.src.len() > 0 { return }
+    send_wire(mut s, if s.net.paired { "op=back" } else { "op=close" })
+}
+
+fn op_from_mods(mods: u8) -> Transfer {
+    if (mods & (terminal.MOD_ALT | terminal.MOD_CTRL)) != 0 { .Copy } else { .Move }
+}
+
+/// The list row drawn at screen row `y`.
+fn list_row_at(s: State, y: u64) -> Option<u64> {
+    if s.error.len() > 0 || y < LIST_TOP || y >= LIST_TOP + s.view_rows { return .None }
+    let row = s.table.offset + (y - LIST_TOP)
+    if row >= s.visible.len() { return .None }
+    .Some(row)
+}
+
+fn entry_at(s: State, row: u64) -> Entry {
+    s.entries[s.visible[row]].clone()
+}
+
+fn aim(mut s: State, col: u64, row: u64) needs { std.sys.Fs } {
+    s.drag.col = col
+    s.drag.row = row
+    s.drag.target = .None
+    s.drag.on_path = false
+    let dest = ""
+    if row == 0 {
+        if s.drag.remote {
+            dest = s.dir.clone()
+        } else {
+            dest = parent_path(s.dir)
+        }
+        s.drag.on_path = true
+    } else if !over_peek(s, col) && list_row_at(s, row) is .Some(i) && entry_at(s, i).is_dir && (entry_at(s, i).path != s.drag.src || !same_machine(s.drag.from, s.net.at)) {
+        dest = entry_at(s, i).path
+        s.drag.target = .Some(i)
+    } else if s.drag.remote {
+        dest = s.dir.clone()
+    }
+    if dest.len() == 0 {
+        s.drag.dest = ""
+        s.drag.problem = if s.token.len() > 0 { "drop on a folder or another split" } else { "drop on a folder" }
+        return
+    }
+    if dest == s.drag.dest && s.drag.problem.len() == 0 { return }
+    let problem = if on_remote(s) || s.drag.from.is_remote() {
+        if s.error.len() > 0 && s.folder.len() == 0 { "That folder cannot be read" } else { cached_problem(s.drag.src, dest, same_machine(s.drag.from, s.net.at)) }
+    } else {
+        transfer_problem(s.drag.src, dest)
+    }
+    if problem.len() > 0 {
+        s.drag.dest = ""
+        s.drag.problem = problem
+        s.drag.target = .None
+        s.drag.on_path = false
+        return
+    }
+    s.drag.dest = dest
+    s.drag.problem = ""
+}
+
+fn end_drag(mut s: State) {
+    s.drag = Drag {}
+}
+
+fn cancel_drag(mut s: State) {
+    if s.drag.src.len() > 0 && !s.drag.remote { send_wire(mut s, "op=cancel") }
+    end_drag(mut s)
+}
+
+/// Reloads the folder while keeping the scroll position.
+fn reload(mut s: State) needs { std.sys.Fs } {
+    let keep = s.table
+    refresh(mut s)
+    s.net.keep_scroll = on_remote(s)
+    s.table = keep
+    s.table.clamp(s.visible.len(), s.view_rows)
+}
+
+fn select_path(mut s: State, path: str) {
+    for i in 0..s.visible.len() {
+        if s.entries[s.visible[i]].path == path {
+            s.table.select(i, s.visible.len(), s.view_rows)
+            return
+        }
+    }
+}
+
+fn finish_transfer(mut s: State, src: str, dir: str, op: Transfer, keep_both: bool) needs { std.sys.Fs } {
+    match transfer(src, dir, op, keep_both) {
+        .Done { dest } => {
+            reload(mut s)
+            select_path(mut s, dest)
+            let name = folder_name(dest, "")
+            s.notice = "${transfer_done(op)} ${name} to ${folder_name(dir, s.home)}"
+            s.notice_bad = false
+            send_wire(mut s, "op=changed")
+        },
+        .Failed { reason } => {
+            reload(mut s)
+            s.notice = reason
+            s.notice_bad = true
+        },
+    }
+}
+
+fn drop_here(mut s: State) needs { std.sys.Fs } {
+    let src = s.drag.src.clone()
+    let dest = s.drag.dest.clone()
+    let op = s.drag.op
+    let problem = s.drag.problem.clone()
+    let remote = s.drag.remote
+    let from = s.drag.from.clone()
+    end_drag(mut s)
+    if dest.len() == 0 {
+        if remote {
+            s.notice = problem
+            s.notice_bad = true
+        }
+        return
+    }
+    if on_remote(s) || from.is_remote() {
+        // The transfer itself checks for a clash.
+        queue_carry(mut s, from, src, dest, op, false)
+        return
+    }
+    if transfer_conflicts(src, dest) {
+        s.clash = Clash { src, dir: dest, op }
+        return
+    }
+    finish_transfer(mut s, src, dest, op, false)
+}
+
+fn settle_clash(mut s: State, keep_both: bool) needs { std.sys.Fs } {
+    let c = s.clash.clone()
+    s.clash = Clash {}
+    if !keep_both || c.src.len() == 0 { return }
+    if on_remote(s) || c.from.is_remote() {
+        queue_carry(mut s, c.from, c.src, c.dir, c.op, true)
+    } else {
+        finish_transfer(mut s, c.src, c.dir, c.op, true)
+    }
+}
+
+fn on_mouse(mut s: State, kind: u8, button: u8, col: u64, row: u64, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    if s.peek.resizing {
+        if kind != terminal.MOUSE_PRESS { return drag_edge(mut s, kind, col, row) }
+        end_resize(mut s)
+    }
+    if kind == terminal.MOUSE_PRESS {
+        if button != 0 { return .None }
+        cancel_drag(mut s)
+        let had_notice = s.notice.len() > 0
+        s.notice = ""
+        let idle: tui.Action = if had_notice { .Redraw } else { .None }
+        if on_edge(s, col, row) {
+            grab_edge(mut s, col)
+            return .Redraw
+        }
+        s.peek.edge_clicked = false
+        if over_peek(s, col) { return idle }
+        let .Some(i) = list_row_at(s, row) else { return idle }
+        s.table.select(i, s.visible.len(), s.view_rows)
+        s.drag.held = entry_at(s, i).path
+        s.drag.held_col = col
+        s.drag.held_row = row
+        s.drag.held_ext = s.ext_mod != 0 && (mods & s.ext_mod) != 0
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if s.drag.held.len() == 0 { return .None }
+        if s.drag.src.len() == 0 {
+            let dx = if col > s.drag.held_col { col - s.drag.held_col } else { s.drag.held_col - col }
+            // A small sideways slip is still a click.
+            if row == s.drag.held_row && dx < 3 { return .None }
+            s.drag.src = s.drag.held.clone()
+            s.drag.from = s.net.at.clone()
+            for entry in s.entries {
+                if entry.path == s.drag.src {
+                    s.drag.icon = icon_for(entry)
+                    break
+                }
+            }
+            if s.token.len() > 0 && s.drag.src.len() <= MAX_WIRE_PATH {
+                s.outbox.push(wire_drag(s.drag.src, s.drag.icon, s.icons))
+            }
+        }
+        s.drag.away = false
+        s.drag.op = op_from_mods(mods)
+        aim(mut s, col, row)
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        if s.drag.held.len() == 0 { return .None }
+        if s.drag.src.len() > 0 {
+            send_wire(mut s, "op=cancel")
+            s.drag.op = op_from_mods(mods)
+            aim(mut s, col, row)
+            drop_here(mut s)
+            return .Redraw
+        }
+        let held = s.drag.held.clone()
+        let ext = s.drag.held_ext
+        end_drag(mut s)
+        let .Some(i) = list_row_at(s, row) else { return .Redraw }
+        if entry_at(s, i).path != held { return .Redraw }
+        s.table.select(i, s.visible.len(), s.view_rows)
+        // Decided on release so that a modified drag still copies.
+        if ext {
+            s.click_path = ""
+            open_external(mut s)
+            return .Redraw
+        }
+        click_selected(mut s)
+        return if s.pending is .Open { .. } { .Quit } else { .Redraw }
+    }
+    if kind == terminal.MOUSE_MOVE && s.drag.held.len() > 0 {
+        // The button came up somewhere this view could not see.
+        cancel_drag(mut s)
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE {
+        let over = kind == terminal.MOUSE_MOVE && s.drag.src.len() == 0 && on_edge(s, col, row)
+        return hover_edge(mut s, over)
+    }
+    .None
+}
+
+/// Handles one message from Next. Returns false when `text` is an ordinary paste.
+fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
+    if s.token.len() == 0 || !text.starts_with("${s.token};") { return false }
+    let parts = text.split(";")
+    if parts.len() < 2 { return true }
+    let busy = s.confirm_path.len() > 0 || s.clash.src.len() > 0 || s.renaming.path.len() > 0 || !(s.net.ask is .None)
+    match parts[1] {
+        "refresh" => {
+            if s.renaming.path.len() > 0 && on_remote(s) {
+                reload(mut s)
+                s.net.select = s.renaming.path.clone()
+            } else if s.renaming.path.len() > 0 {
+                reload(mut s)
+                select_path(mut s, s.renaming.path.clone())
+                if selected_entry(s) is .Some(e) {
+                    if e.path != s.renaming.path { end_rename(mut s) }
+                } else {
+                    end_rename(mut s)
+                }
+            } else if s.drag.held.len() == 0 { reload(mut s) }
+        },
+        "away" => {
+            if s.drag.src.len() > 0 && !s.drag.remote {
+                s.drag.away = true
+                s.drag.dest = ""
+                s.drag.target = .None
+                s.drag.on_path = false
+            }
+        },
+        "leave" => {
+            if s.drag.remote { end_drag(mut s) }
+        },
+        "end" => end_drag(mut s),
+        "quit" => s.pending = .Quit,
+        "rename" => {
+            if !busy && s.cmd_rename { start_rename(mut s) }
+        },
+        "ext" => {
+            if !busy && parts.len() == 2 && s.ext_mod == terminal.MOD_SUPER && s.drag.src.len() == 0 {
+                s.notice = ""
+                open_external(mut s)
+                return true
+            }
+            if busy || parts.len() != 4 || s.ext_mod == 0 || s.drag.src.len() > 0 { return true }
+            let row = std.num.parse_u64(parts[2]) ?? 0
+            let col = std.num.parse_u64(parts[3]) ?? 0
+            if over_peek(s, col) { return true }
+            if list_row_at(s, row) is .Some(i) {
+                s.notice = ""
+                s.click_path = ""
+                s.table.select(i, s.visible.len(), s.view_rows)
+                open_external(mut s)
+            }
+        },
+        "over" | "drop" => {
+            if busy || (parts.len() != 5 && parts.len() != 6) { return true }
+            let row = std.num.parse_u64(parts[2]) ?? 0
+            let src = hex_decode(parts[4])
+            if src.len() == 0 { return true }
+            let id = if parts.len() == 6 { parts[5].clone() } else { "" }
+            end_resize(mut s)
+            if !s.drag.remote || s.drag.src != src || s.drag.from.id != id {
+                end_drag(mut s)
+                if id.len() > 0 {
+                    // Never mistake a remote path for a local one.
+                    let from = load_session(s.net.root, id)
+                    if !from.is_remote() { return true }
+                    s.drag.from = from
+                }
+                s.drag.src = src
+                s.drag.remote = true
+            }
+            s.drag.op = allowed_op(s.drag.from, s.net.at, if parts[3] == "copy" { .Copy } else { .Move })
+            aim(mut s, 0, row)
+            if parts[1] == "drop" { drop_here(mut s) }
+        },
+        _ => net_wire(mut s, parts),
+    }
+    true
+}
+
+fn drag_status(s: State) -> str {
+    let name = folder_name(s.drag.src, "")
+    let verb = transfer_verb(s.drag.op)
+    if s.drag.away { return "${name}: release in another split" }
+    if s.drag.dest.len() == 0 { return "${verb} ${name}: ${s.drag.problem}" }
+    "${verb} ${name} to ${folder_name(s.drag.dest, s.home)}"
+}

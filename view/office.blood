@@ -1,0 +1,258 @@
+namespace view
+
+const CONVERT_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// The extension office2pdf expects for `suffix`, or "" when it cannot convert that type.
+pub fn office_format(suffix: str) -> str {
+    if suffix == ".docx" || suffix == ".docm" { return ".docx" }
+    if suffix == ".pptx" || suffix == ".pptm" || suffix == ".ppsx" { return ".pptx" }
+    if suffix == ".xlsx" || suffix == ".xlsm" { return ".xlsx" }
+    ""
+}
+
+pub fn is_slides_suffix(suffix: str) -> bool {
+    suffix == ".pptx" || suffix == ".pptm" || suffix == ".ppsx"
+}
+
+fn file_there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn converter_in(dir: str) -> str needs { std.sys.Fs } {
+    if dir.len() == 0 { return "" }
+    let names: Vec<str> = ["office2pdf", "office2pdf.exe"]
+    for name in names {
+        let path = std.path.join(dir, name)
+        if file_there(path) { return path }
+    }
+    ""
+}
+
+/// The vendored office2pdf binary, or "" when none is installed.
+/// Only the project root and the viewer's own folder are searched, so a file
+/// in the folder being browsed is never run.
+pub fn office_converter() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let chosen = std.sys.Env.var("OFFICE2PDF") ?? ""
+    if chosen.len() > 0 { return if file_there(chosen) { chosen } else { "" } }
+    let root = std.sys.Env.var("TERMINAL_ROOT") ?? ""
+    if root.len() > 0 {
+        let found = converter_in(std.path.join(root, "view/vendor/office2pdf"))
+        if found.len() > 0 { return found }
+    }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return "" }
+    let dir = try { std.path.parent(exe)? } catch { std.NotFound { .. } => return "" }
+    let beside = converter_in(dir)
+    if beside.len() > 0 { return beside }
+    converter_in(std.path.normalize(std.path.join(dir, "../../view/vendor/office2pdf")))
+}
+
+/// Converts `path` into a PDF inside the scratch folder `dir` and returns the PDF's path.
+pub fn convert_office(converter: str, path: str, dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let format = office_format(suffix_of(path))
+    if format.len() == 0 || converter.len() == 0 { fail message("This document cannot be drawn as pages") }
+    let input = std.path.join(dir, "input${format}")
+    let output = std.path.join(dir, "pages.pdf")
+    let _ = try { std.sys.Fs.copy_file(path, input)? } catch { err => fail Fail.Io { err } }
+    let cmd = std.sys.command(converter)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, output)
+    if format == ".xlsx" {
+        std.sys.arg(mut cmd, "--xlsx-ui-script")
+        std.sys.arg(mut cmd, "latin")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, input)
+    std.sys.timeout(mut cmd, CONVERT_TIMEOUT_NS)
+    let _ = try { std.sys.Process.run(cmd)? } catch { _ => fail message("Could not draw this document as pages") }
+    if !file_there(output) { fail message("Could not draw this document as pages") }
+    output
+}
+
+// ---- Shared OOXML helpers ----
+
+fn part_bytes(archive: zip.Archive, name: str) -> Vec<u8> {
+    try { zip.Archive.bytes(archive, name, zip.Options.default())? } catch { _ => [] }
+}
+
+fn scan_part(data: [u8]) -> xml.Scanner fails { Fail } {
+    let sc = xml.Scanner.with_options(xml.Options { max_buffer_bytes: 80_000_000, reject_duplicate_attrs: false })
+    try { sc.try_push(data)? } catch { _ => fail message("Could not read this XML document") }
+    sc.finish()
+    sc
+}
+
+fn attr_of(token: xml.Token, buf: [u8], name: str) -> str {
+    match token.attr(buf, name) {
+        .Some(attr) => attr.value(buf),
+        .None => "",
+    }
+}
+
+/// The relationship id of a tag. `sldId` also has a plain `id`, so only a prefixed one counts.
+fn rel_id(token: xml.Token, buf: [u8]) -> str {
+    let attrs = token.attrs(buf)
+    loop {
+        match attrs.next(buf) {
+            .Some(attr) => if attr.named(buf, "id") && attr.prefix(buf).len() > 0 { return attr.value(buf) },
+            .None => return "",
+        }
+    }
+}
+
+fn parse_index(text: str, fallback: u64) -> u64 {
+    if text.len() == 0 { return fallback }
+    try { std.num.parse_u64(text)? } catch { _ => fallback }
+}
+
+fn flag_on(text: str) -> bool { text == "1" || text == "true" || text == "on" }
+
+/// Resolves a relationship target against the folder `base` of the part that holds it.
+fn resolve_part(base: str, target: str) -> str {
+    let joined = if target.starts_with("/") { target.clone() } else { "${base}/${target}" }
+    let parts: Vec<str> = Vec.new()
+    for piece in joined.split("/") {
+        if piece.len() == 0 || piece == "." { continue }
+        if piece == ".." {
+            let _ = try parts.pop()
+            continue
+        }
+        parts.push(piece.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+fn relationships(archive: zip.Archive, base: str, part: str) -> Map<str, str> fails { Fail } {
+    let rels = Map.new<str, str>()
+    let data = part_bytes(archive, "${base}/_rels/${part}.rels")
+    if data.len() == 0 { return rels }
+    let sc = scan_part(data.view_of())?
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read this document") }
+        match step {
+            .Token { token } => {
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let buf = sc.buffer()
+                    if token.named(buf, "Relationship") && attr_of(token, buf, "TargetMode") != "External" {
+                        rels.insert(attr_of(token, buf, "Id"), resolve_part(base, attr_of(token, buf, "Target")))
+                    }
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    rels
+}
+
+fn order_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Parts named `<prefix><n>.xml` in numeric order, for files without a usable index.
+fn numbered_parts(archive: zip.Archive, prefix: str) -> Vec<str> {
+    let numbers: Vec<u64> = Vec.new()
+    for entry in zip.Archive.entries(archive) {
+        if entry.path.starts_with(prefix) && entry.path.ends_with(".xml") && entry.path.len() > prefix.len() + 4 {
+            let n = parse_index(entry.path[prefix.len()..entry.path.len() - 4], 0)
+            if n > 0 { numbers.push(n) }
+        }
+    }
+    numbers.sort()
+    let out: Vec<str> = Vec.new()
+    for n in numbers { out.push("${prefix}${n}.xml") }
+    out
+}
+
+// ---- PowerPoint text ----
+
+fn slide_parts(archive: zip.Archive) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = Vec.new()
+    let data = part_bytes(archive, "ppt/presentation.xml")
+    if data.len() > 0 {
+        let rels = relationships(archive, "ppt", "presentation.xml")?
+        let sc = scan_part(data.view_of())?
+        loop {
+            let step = try { sc.next()? } catch { _ => fail message("Could not read this presentation") }
+            match step {
+                .Token { token } => {
+                    if token.kind is .StartTag || token.kind is .EmptyTag {
+                        let buf = sc.buffer()
+                        if token.named(buf, "sldId") {
+                            match rels.lookup(rel_id(token, buf)) {
+                                .Some(target) => out.push(target),
+                                .None => (),
+                            }
+                        }
+                    }
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+    if out.len() == 0 { return numbered_parts(archive, "ppt/slides/slide") }
+    out
+}
+
+fn slide_text(data: [u8]) -> str fails { Fail } {
+    let sc = scan_part(data)?
+    let lines: Vec<str> = Vec.new()
+    let para = ""
+    let row: Vec<str> = Vec.new()
+    let cell: Vec<str> = Vec.new()
+    let in_text = false
+    let in_cell = false
+    let hidden = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read a slide") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "t") { in_text = true }
+                        else if token.named(buf, "tc") { in_cell = true; cell.clear() }
+                        else if token.named(buf, "tr") { row.clear() }
+                        else if token.named(buf, "sld") { hidden = attr_of(token, buf, "show") == "0" }
+                    },
+                    .EmptyTag => if token.named(buf, "br") { para.push(" ") },
+                    .Text => if in_text { para.push(xml.decode(token.content(buf))) },
+                    .Cdata => if in_text { para.push(bytes_text(token.content(buf))) },
+                    .EndTag => {
+                        if token.named(buf, "t") {
+                            in_text = false
+                        } else if token.named(buf, "p") {
+                            if para.trim().len() > 0 {
+                                if in_cell { cell.push(para.clone()) } else { lines.push(para.clone()) }
+                            }
+                            para.clear()
+                        } else if token.named(buf, "tc") {
+                            in_cell = false
+                            row.push(std.text.join(cell, " "))
+                        } else if token.named(buf, "tr") && row.len() > 0 {
+                            lines.push(std.text.join(row, " | "))
+                            row.clear()
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => (),
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    let body = if lines.len() == 0 { "(no text on this slide)" } else { std.text.join(lines, "\n") }
+    if hidden { "(hidden slide)\n${body}" } else { body }
+}
+
+fn pptx_text(data: [u8]) -> str fails { Fail } {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => fail message("Could not read this presentation") }
+    let slides = slide_parts(archive)?
+    if slides.len() == 0 { fail message("No slides found in this presentation") }
+    let out = ""
+    for i in 0..slides.len() {
+        let xml_bytes = part_bytes(archive, slides[i])
+        if i > 0 { out.push("\n\n") }
+        out.push("Slide ${i + 1}\n")
+        out.push(slide_text(xml_bytes.view_of())?)
+        if out.len() > TEXT_LIMIT { break }
+    }
+    clip_text(out, TEXT_LIMIT)
+}

@@ -1,0 +1,178 @@
+namespace files
+
+test "browser chrome shows search and filters" {
+    provide { std.sys.Clock.Fixed } {
+        let s = State.blank("/tmp", "/Users/me")
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("Search names")
+        assert app.contains("╭")
+        assert app.contains("╯")
+        assert app.contains("All")
+        assert app.contains("Folders")
+        assert app.contains("Files")
+        assert app.contains("Images")
+        assert app.contains("Docs")
+        assert app.contains("PDF")
+        assert app.contains("Sheet")
+        assert app.contains("Hidden off")
+        assert app.contains("Name")
+    }
+}
+
+fn press(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+fn wheel(kind: u8) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col: 4, row: 10, mods: 0 }
+}
+
+test "binary files stay closed and executables ask first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-open-ui")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.write_text(std.path.join(root, "SKILL.md"), "# Skill\n")?
+            std.sys.Fs.write(std.path.join(root, "blob.bin"), [0u8, 9u8, 8u8])?
+            std.sys.Fs.write(std.path.join(root, "tool.exe"), [0x4du8, 0x5au8, 0u8])?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            s.table.select(0, s.visible.len(), s.view_rows)
+            // names sort: SKILL.md, blob.bin, tool.exe
+            let md_i = 0u64
+            let blob_i = 0u64
+            let exe_i = 0u64
+            for i in 0..s.visible.len() {
+                let name = s.entries[s.visible[i]].name
+                if name == "SKILL.md" { md_i = i }
+                if name == "blob.bin" { blob_i = i }
+                if name == "tool.exe" { exe_i = i }
+            }
+            s.table.select(md_i, s.visible.len(), s.view_rows)
+            open_selected(mut s)
+            assert s.pending is .Open { .. }
+            s.pending = .Stay
+            s.table.select(blob_i, s.visible.len(), s.view_rows)
+            open_selected(mut s)
+            assert s.pending is .Stay
+            assert s.error == "Cannot open this binary file"
+            s.table.select(exe_i, s.visible.len(), s.view_rows)
+            open_selected(mut s)
+            assert s.pending is .Stay
+            assert s.confirm_path.len() > 0
+            let app = tui.TestApp.new<Msg>(80, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Open executable?")
+            assert app.contains("tool.exe")
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "typing star jpeg searches jpeg names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-type-jpeg")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.write_text(std.path.join(root, "shot.jpeg"), "j")?
+            std.sys.write_text(std.path.join(root, "notes.txt"), "t")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let query = "*.jpeg"
+            for i in 0..query.len() {
+                let _ = on_event(mut s, press(query.byte(i).to_u32()), [])
+            }
+            assert s.search.text() == "*.jpeg"
+            assert s.visible.len() == 1
+            assert s.entries[s.visible[0]].name == "shot.jpeg"
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "wheel scrolls a long listing and shows a scrollbar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-scroll")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.write_text(std.path.join(root, "aa-first.txt"), "a")?
+            std.sys.write_text(std.path.join(root, "zz-last.txt"), "z")?
+            for i in 0..28 {
+                std.sys.write_text(std.path.join(root, "item-${i}.txt"), "x")?
+            }
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(80, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert s.visible.len() > s.view_rows
+            assert app.contains("aa-first.txt")
+            assert !app.contains("zz-last.txt")
+            assert app.contains("█")
+            for _i in 0..40 {
+                let _ = on_event(mut s, wheel(terminal.MOUSE_SCROLL_DOWN), [])
+            }
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("zz-last.txt")
+            assert !app.contains("aa-first.txt")
+            for _i in 0..40 {
+                let _ = on_event(mut s, wheel(terminal.MOUSE_SCROLL_UP), [])
+            }
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("aa-first.txt")
+            assert !app.contains("zz-last.txt")
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+/// Sends an event the way the runtime does: widgets first, then `on_event`.
+fn route(mut app: tui.TestApp<Msg>, mut s: State, ev: terminal.Event) needs { std.sys.Fs, std.sys.Clock } {
+    app.draw { mut v => draw(mut s, mut v) }
+    if app.rt.route_event(ev) is .Some(ix) && app.rt.msg_at(ix) is .Some(msg) {
+        let _ = on_msg(mut s, move msg)
+    } else {
+        let _ = on_event(mut s, ev, [])
+    }
+}
+
+test "enter opens the selected folder after using a filter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-enter")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let inner = std.path.join(std.path.join(root, "outer"), "inner")
+            std.sys.Fs.make_dir_all(inner)?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(100, 24)
+            route(mut app, mut s, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 9, row: 4, mods: 0 })
+            assert s.filter is .Folders
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.dir == std.path.join(root, "outer")
+            route(mut app, mut s, press(terminal.KEY_TAB))
+            assert s.filter is .Files
+            route(mut app, mut s, terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS })
+            assert s.filter is .Folders
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.dir == inner
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

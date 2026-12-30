@@ -1,0 +1,516 @@
+namespace view
+
+struct ToUnicode {
+    width: u64,
+    keys: Vec<u32>,
+    vals: Vec<str>,
+}
+
+fn empty_cmap() -> ToUnicode {
+    ToUnicode { width: 1, keys: [], vals: [] }
+}
+
+fn pdf_fail(text: str) -> Fail { Fail.Message { text: text.clone() } }
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+fn is_pdf_space(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+fn stream_slice(data: [u8], doc: pdf.Doc, src: pdf.SpanSrc, start: u64, len: u64) -> [u8] {
+    match src {
+        .Main => if start + len <= data.len() { data[start..start + len] } else { [] },
+        .Pool => {
+            let pool = doc.arena.pool()
+            if start + len <= pool.len() { pool[start..start + len] } else { [] }
+        },
+        .ObjStm => {
+            let pool = doc.objstm_pool.view_of()
+            if start + len <= pool.len() { pool[start..start + len] } else { [] }
+        },
+    }
+}
+
+fn decode_stream_obj(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fails { Fail } {
+    let resolved = try { pdf.resolve_obj(data, mut doc, id)? } catch { _ => fail pdf_fail("Could not read a PDF stream") }
+    match pdf.arena_get(doc.arena, resolved) {
+        .Stream { dict, data_src, data_start, data_len } => {
+            let raw = stream_slice(data, doc, data_src, data_start, data_len)
+            try { pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, pdf.MAX_STREAM_DECODE)? } catch {
+                _ => fail pdf_fail("Could not decode a PDF stream")
+            }
+        },
+        _ => fail pdf_fail("Could not read a PDF stream"),
+    }
+}
+
+fn resolved_dict(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> pdf.ObjId fails { Fail } {
+    let resolved = try { pdf.resolve_obj(data, mut doc, id)? } catch { _ => fail pdf_fail("Could not read this PDF") }
+    match pdf.arena_get(doc.arena, resolved) {
+        .Dict { .. } => resolved,
+        .Stream { dict, .. } => dict,
+        _ => fail pdf_fail("Could not read this PDF"),
+    }
+}
+
+fn dict_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str {
+    match pdf.arena_get(doc.arena, id) {
+        .Name(span) => pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span),
+        _ => "",
+    }
+}
+
+fn lookup_cmap(cmap: ToUnicode, code: u32) -> str {
+    for i in 0..cmap.keys.len() {
+        if cmap.keys[i] == code { return cmap.vals[i].clone() }
+    }
+    if cmap.width == 1 && code >= 32 && code < 127 {
+        return bytes_text([code.to_u8()])
+    }
+    ""
+}
+
+fn parse_hex_bytes(text: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let hi: Option<u8> = .None
+    let i = start
+    while i < end {
+        match hex_nibble(text[i]) {
+            .Some(n) => match hi {
+                .Some(h) => {
+                    out.push((h << 4) | n)
+                    hi = .None
+                },
+                .None => hi = .Some(n),
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    out
+}
+
+fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        return
+    }
+    if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        return
+    }
+    out.push_byte((0xF0 | (cp >> 18)).to_u8())
+    out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+    out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+    out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+}
+
+fn utf16be_text(bytes: [u8]) -> str {
+    if bytes.len() == 1 { return bytes_text(bytes) }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i + 1 < bytes.len() {
+        let cp = (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+        if cp != 0xFEFF { push_utf8_cp(mut out, cp) }
+        i += 2
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => bytes_text(out.view_of()) }
+}
+
+fn cmap_put(mut cmap: ToUnicode, code: u32, text: str) {
+    for i in 0..cmap.keys.len() {
+        if cmap.keys[i] == code {
+            cmap.vals[i] = text.clone()
+            return
+        }
+    }
+    cmap.keys.push(code)
+    cmap.vals.push(text.clone())
+}
+
+fn skip_cmap_space(text: [u8], i: u64) -> u64 {
+    let at = i
+    while at < text.len() && (is_pdf_space(text[at]) || text[at] == '%') {
+        if text[at] == '%' {
+            at += 1
+            while at < text.len() && text[at] != 10u8 && text[at] != 13u8 { at += 1 }
+        } else {
+            at += 1
+        }
+    }
+    at
+}
+
+fn read_cmap_hex(text: [u8], i: u64) -> (u64, Vec<u8>) {
+    let at = skip_cmap_space(text, i)
+    if at >= text.len() || text[at] != '<' { return (at, []) }
+    let start = at + 1
+    at = start
+    while at < text.len() && text[at] != '>' { at += 1 }
+    let bytes = parse_hex_bytes(text, start, at)
+    if at < text.len() { at += 1 }
+    (at, bytes)
+}
+
+fn code_from_bytes(bytes: [u8]) -> u32 {
+    let code = 0u32
+    for b in bytes { code = (code << 8) | b.to_u32() }
+    code
+}
+
+fn parse_tounicode(text: [u8]) -> ToUnicode {
+    let cmap = empty_cmap()
+    let i = 0u64
+    while i < text.len() {
+        if i + 19 <= text.len() && bytes_text(text[i..i + 19]) == "begincodespacerange" {
+            let (next, lo) = read_cmap_hex(text, i + 19)
+            cmap.width = if lo.len() == 0 { 1 } else { lo.len() }
+            i = next
+            continue
+        }
+        if i + 11 < text.len() && bytes_text(text[i..i + 11]) == "beginbfchar" {
+            i += 11
+            loop {
+                i = skip_cmap_space(text, i)
+                if i + 9 <= text.len() && bytes_text(text[i..i + 9]) == "endbfchar" {
+                    i += 9
+                    break
+                }
+                if i >= text.len() { break }
+                let (after_src, src) = read_cmap_hex(text, i)
+                let (after_dst, dst) = read_cmap_hex(text, after_src)
+                if src.len() == 0 { i += 1; continue }
+                cmap_put(mut cmap, code_from_bytes(src.view_of()), utf16be_text(dst.view_of()))
+                i = after_dst
+            }
+            continue
+        }
+        if i + 12 < text.len() && bytes_text(text[i..i + 12]) == "beginbfrange" {
+            i += 12
+            loop {
+                i = skip_cmap_space(text, i)
+                if i + 10 <= text.len() && bytes_text(text[i..i + 10]) == "endbfrange" {
+                    i += 10
+                    break
+                }
+                if i >= text.len() { break }
+                let (after_lo, lo) = read_cmap_hex(text, i)
+                let (after_hi, hi) = read_cmap_hex(text, after_lo)
+                let at = skip_cmap_space(text, after_hi)
+                if at < text.len() && text[at] == '[' {
+                    let code = code_from_bytes(lo.view_of())
+                    let last = code_from_bytes(hi.view_of())
+                    i = at + 1
+                    while code <= last {
+                        let (after_dst, dst) = read_cmap_hex(text, i)
+                        cmap_put(mut cmap, code, utf16be_text(dst.view_of()))
+                        i = after_dst
+                        code += 1
+                        i = skip_cmap_space(text, i)
+                        if i < text.len() && text[i] == ']' { i += 1; break }
+                    }
+                    continue
+                }
+                let (after_dst, dst) = read_cmap_hex(text, at)
+                let start = code_from_bytes(lo.view_of())
+                let stop = code_from_bytes(hi.view_of())
+                let base = if dst.len() >= 2 { ((dst[dst.len() - 2].to_u32() << 8) | dst[dst.len() - 1].to_u32()) } else { 0u32 }
+                let code = start
+                while code <= stop {
+                    let ch = base + (code - start)
+                    let pair = [(ch >> 8).to_u8(), (ch & 255u32).to_u8()]
+                    cmap_put(mut cmap, code, utf16be_text(pair))
+                    code += 1
+                }
+                i = after_dst
+            }
+            continue
+        }
+        i += 1
+    }
+    cmap
+}
+
+fn load_font_cmaps(data: [u8], mut doc: pdf.Doc, resources: pdf.ObjId) -> (Vec<str>, Vec<ToUnicode>) fails { Fail } {
+    let names: Vec<str> = Vec.new()
+    let cmaps: Vec<ToUnicode> = Vec.new()
+    let res = resolved_dict(data, mut doc, resources)?
+    let font_id = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), res, "Font") {
+        .Some(id) => id,
+        .None => return (names, cmaps),
+    }
+    let fonts = resolved_dict(data, mut doc, font_id)?
+    match pdf.arena_get(doc.arena, fonts) {
+        .Dict { start, len } => {
+            let entries = doc.arena.entries().to_vec()
+            for i in 0..len.to_u64() {
+                let entry = entries[start.to_u64() + i]
+                let name = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), entry.key)
+                let font = resolved_dict(data, mut doc, entry.val)?
+                let cmap = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), font, "ToUnicode") {
+                    .Some(cid) => parse_tounicode(decode_stream_obj(data, mut doc, cid)?.view_of()),
+                    .None => empty_cmap(),
+                }
+                names.push(name)
+                cmaps.push(cmap)
+            }
+        },
+        _ => (),
+    }
+    (names, cmaps)
+}
+
+fn font_cmap(names: [str], cmaps: [ToUnicode], name: str) -> ToUnicode {
+    for i in 0..names.len() {
+        if names[i] == name { return cmaps[i].clone() }
+    }
+    empty_cmap()
+}
+
+fn decode_shown(bytes: [u8], cmap: ToUnicode) -> str {
+    let out = ""
+    if cmap.keys.len() == 0 && cmap.width <= 1 {
+        return bytes_text(bytes)
+    }
+    let width = if cmap.width == 0 { 1 } else { cmap.width }
+    let i = 0u64
+    while i < bytes.len() {
+        let code = 0u32
+        let n = if i + width <= bytes.len() { width } else { bytes.len() - i }
+        for k in 0..n { code = (code << 8) | bytes[i + k].to_u32() }
+        out.push(lookup_cmap(cmap, code))
+        i += n
+    }
+    out
+}
+
+fn read_literal(stream: [u8], i: u64) -> (u64, Vec<u8>) {
+    let out: Vec<u8> = Vec.new()
+    let at = i + 1
+    let depth = 1u64
+    while at < stream.len() && depth > 0 {
+        let b = stream[at]
+        if b == '\\' && at + 1 < stream.len() {
+            let n = stream[at + 1]
+            if n == 'n' { out.push(10u8); at += 2; continue }
+            if n == 'r' { out.push(13u8); at += 2; continue }
+            if n == 't' { out.push(9u8); at += 2; continue }
+            if n == 'b' { out.push(8u8); at += 2; continue }
+            if n == 'f' { out.push(12u8); at += 2; continue }
+            if n == '(' || n == ')' || n == '\\' { out.push(n); at += 2; continue }
+            if n >= '0' && n <= '7' {
+                let val = (n - '0').to_u64()
+                at += 2
+                let used = 1u64
+                while used < 3 && at < stream.len() && stream[at] >= '0' && stream[at] <= '7' {
+                    val = val * 8 + (stream[at] - '0').to_u64()
+                    at += 1
+                    used += 1
+                }
+                out.push(val.to_u8())
+                continue
+            }
+            out.push(n)
+            at += 2
+            continue
+        }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth -= 1
+            if depth == 0 { at += 1; break }
+        }
+        out.push(b)
+        at += 1
+    }
+    (at, out)
+}
+
+fn page_contents(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> Vec<u8> fails { Fail } {
+    let pid = try { pdf.get_obj(data, mut doc, page.obj_num)? } catch { _ => fail pdf_fail("Could not read PDF pages") }
+    let cid = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), pid, "Contents") {
+        .Some(id) => id,
+        .None => return [],
+    }
+    let resolved = try { pdf.resolve_obj(data, mut doc, cid)? } catch { _ => fail pdf_fail("Could not read PDF pages") }
+    match pdf.arena_get(doc.arena, resolved) {
+        .Stream { .. } => decode_stream_obj(data, mut doc, resolved)?,
+        .Array { start, len } => {
+            let out = std.bytes.Bytes.new()
+            let items = doc.arena.items().to_vec()
+            for i in 0..len.to_u64() {
+                let part = decode_stream_obj(data, mut doc, items[start.to_u64() + i])?
+                if out.len() > 0 { out.push_byte(10u8) }
+                out.push_bytes(part.view_of())
+            }
+            out.into_vec()
+        },
+        _ => [],
+    }
+}
+
+fn page_resources(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> Option<pdf.ObjId> {
+    match page.inh_resources {
+        .Some(id) => .Some(id),
+        .None => {
+            let pid = try { pdf.get_obj(data, mut doc, page.obj_num)? } catch { _ => return .None }
+            pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), pid, "Resources")
+        },
+    }
+}
+
+fn extract_page_unicode(stream: [u8], names: [str], cmaps: [ToUnicode]) -> str {
+    let out = ""
+    let cmap = empty_cmap()
+    let pending: Vec<u8> = Vec.new()
+    let i = 0u64
+    let last_y = 0i64
+    let have_y = false
+    while i < stream.len() {
+        let b = stream[i]
+        if is_pdf_space(b) { i += 1; continue }
+        if b == '%' {
+            while i < stream.len() && stream[i] != 10u8 { i += 1 }
+            continue
+        }
+        if b == '/' {
+            let start = i + 1
+            i = start
+            while i < stream.len() && !is_pdf_space(stream[i]) && stream[i] != '/' && stream[i] != '(' && stream[i] != '<' && stream[i] != '[' && stream[i] != ']' {
+                i += 1
+            }
+            let name = bytes_text(stream[start..i])
+            let save = i
+            i = skip_cmap_space(stream, i)
+            let num_start = i
+            if i < stream.len() && (stream[i] == '-' || (stream[i] >= '0' && stream[i] <= '9')) {
+                i += 1
+                while i < stream.len() && ((stream[i] >= '0' && stream[i] <= '9') || stream[i] == '.') { i += 1 }
+            }
+            i = skip_cmap_space(stream, i)
+            if i + 2 <= stream.len() && stream[i] == 'T' && stream[i + 1] == 'f' {
+                cmap = font_cmap(names, cmaps, name)
+                i += 2
+            } else {
+                i = save
+            }
+            let _ = num_start
+            continue
+        }
+        if b == '(' {
+            let (next, bytes) = read_literal(stream, i)
+            pending = bytes
+            i = next
+            continue
+        }
+        if b == '<' && i + 1 < stream.len() && stream[i + 1] != '<' {
+            let start = i + 1
+            i = start
+            while i < stream.len() && stream[i] != '>' { i += 1 }
+            pending = parse_hex_bytes(stream, start, i)
+            if i < stream.len() { i += 1 }
+            continue
+        }
+        if b == '[' {
+            pending.clear()
+            i += 1
+            let collected: Vec<u8> = Vec.new()
+            while i < stream.len() && stream[i] != ']' {
+                if stream[i] == '(' {
+                    let (next, bytes) = read_literal(stream, i)
+                    for b in bytes { collected.push(b) }
+                    i = next
+                    continue
+                }
+                if stream[i] == '<' {
+                    let start = i + 1
+                    i = start
+                    while i < stream.len() && stream[i] != '>' { i += 1 }
+                    for b in parse_hex_bytes(stream, start, i) { collected.push(b) }
+                    if i < stream.len() { i += 1 }
+                    continue
+                }
+                if stream[i] == '-' || (stream[i] >= '0' && stream[i] <= '9') {
+                    let neg = stream[i] == '-'
+                    let n = 0i64
+                    if neg { i += 1 }
+                    while i < stream.len() && stream[i] >= '0' && stream[i] <= '9' {
+                        n = n * 10 + (stream[i] - '0').to_i64()
+                        i += 1
+                    }
+                    if !neg && n >= 120 { collected.push(32u8) }
+                    if neg && n >= 120 { collected.push(32u8) }
+                    continue
+                }
+                i += 1
+            }
+            pending = collected
+            if i < stream.len() { i += 1 }
+            continue
+        }
+        if b == 'T' && i + 1 < stream.len() {
+            let op = stream[i + 1]
+            if op == 'j' || op == 'J' {
+                out.push(decode_shown(pending.view_of(), cmap))
+                pending.clear()
+                i += 2
+                continue
+            }
+            if op == '*' || op == 'd' || op == 'D' {
+                if out.len() > 0 && !out.ends_with("\n") { out.push("\n") }
+                i += 2
+                continue
+            }
+            if op == 'm' {
+                i += 2
+                continue
+            }
+        }
+        if (b == '\'' || b == '"') {
+            if out.len() > 0 && !out.ends_with("\n") { out.push("\n") }
+            out.push(decode_shown(pending.view_of(), cmap))
+            pending.clear()
+            i += 1
+            continue
+        }
+        let _ = last_y
+        let _ = have_y
+        i += 1
+    }
+    out
+}
+
+pub fn extract_pdf_unicode(data: [u8]) -> str fails { Fail } {
+    let doc = try { pdf.parse_doc(data)? } catch { _ => fail pdf_fail("Could not read this PDF") }
+    let pages = try { pdf.collect_pages(data, mut doc)? } catch { _ => fail pdf_fail("Could not read PDF pages") }
+    let blocks: Vec<str> = Vec.new()
+    let limit = if pages.len() < 40 { pages.len() } else { 40 }
+    for i in 0..limit {
+        let page = pages[i]
+        let stream = page_contents(data, mut doc, page)?
+        let (names, cmaps) = match page_resources(data, mut doc, page) {
+            .Some(res) => load_font_cmaps(data, mut doc, res)?,
+            .None => {
+                let names: Vec<str> = []
+                let cmaps: Vec<ToUnicode> = []
+                (names, cmaps)
+            },
+        }
+        let text = extract_page_unicode(stream.view_of(), names.view_of(), cmaps.view_of())
+        if text.trim().len() > 0 { blocks.push(text) }
+    }
+    if pages.len() > 40 { blocks.push("[${pages.len() - 40} more pages]") }
+    std.text.join(blocks, "\n\n")
+}

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>next-terminal</id>
+    <version>@VERSION@</version>
+    <title>Next Terminal</title>
+    <authors>Manish Bansal</authors>
+    <owners>codekarta</owners>
+    <projectUrl>https://github.com/codekarta/next</projectUrl>
+    <packageSourceUrl>https://github.com/codekarta/next/tree/v@VERSION@/packaging/choco</packageSourceUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/codekarta/next@v@VERSION@/packaging/next.png</iconUrl>
+    <licenseUrl>https://github.com/codekarta/next/blob/v@VERSION@/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <copyright>Copyright 2026 Manish Bansal</copyright>
+    <tags>terminal shell wsl editor file-manager</tags>
+    <summary>Clickable terminal with a file browser, editor and document previews</summary>
+    <description>Next is a terminal where paths are clickable. It includes a file browser, a Vim-style editor and previews for documents, images and spreadsheets.
+
+On Windows, Next runs through WSL 2. Set up WSL with Ubuntu as the default distribution before installing.</description>
+    <releaseNotes>https://github.com/codekarta/next/releases/tag/v@VERSION@</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

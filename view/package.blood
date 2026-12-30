@@ -1,0 +1,40 @@
+Package {
+    name: "view"
+    version: "0.1.0"
+    entry: "view.main"
+    ffi: Ffi {
+        symbols: ["pdf_draw_*", "ed_clip_*", "md_font_*"]
+        macos: Link {
+            c_sources: ["pdf_draw.c", "ed_clip.c", "md_font.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["pdf_draw.c", "ed_clip.c", "md_font.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["dl", "m"]
+        }
+        windows: Link {
+            c_sources: ["pdf_draw.c", "ed_clip.c", "md_font.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["user32", "shell32"]
+        }
+    }
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "pdf", source: .Blood },
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "md", source: .Blood },
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "tar", source: .Blood },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "syntax", source: .Blood },
+        Dep { name: "mermaid", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+        Dep { name: "color", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+    ]
+}

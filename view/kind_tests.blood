@@ -1,0 +1,40 @@
+namespace view
+
+test "suffix detection covers compound archives and images" {
+    assert suffix_of("notes.tar.gz") == ".tgz"
+    assert suffix_of("Photo.PNG") == ".png"
+    assert suffix_of("notes.txt") == ".txt"
+    assert is_image_suffix(".webp")
+    assert is_markdown_suffix(".md")
+    assert is_sheet_suffix(".xlsx")
+}
+
+test "wrap and ansi strip keep readable lines" {
+    assert strip_ansi("\u{1b}[31mred\u{1b}[0m") == "red"
+    let lines = wrap_lines("abcdefghij", 8)
+    assert lines.len() == 2
+    assert lines[0] == "abcdefgh"
+}
+
+test "ansi strip keeps markdown bullets and unicode" {
+    let rendered = "\u{1b}[2m• \u{1b}[22mSKILL\n\u{1b}[2m│ \u{1b}[22mcafé\n"
+    let plain = strip_ansi(rendered)
+    assert plain.contains("•")
+    assert plain.contains("SKILL")
+    assert plain.contains("│")
+    assert plain.contains("café")
+    assert !plain.contains("\u{1b}")
+}
+
+test "table formatting aligns a small csv preview" {
+    let rows: Vec<Vec<str>> = [["name", "n"], ["alpha", "1"]]
+    let text = format_table(rows.view_of())
+    assert text.contains("name")
+    assert text.contains("alpha")
+}
+
+test "hex dump shows a short binary prefix" {
+    let dump = hex_dump("blob.bin", [0u8, 65u8, 255u8], 3)
+    assert dump.contains("blob.bin")
+    assert dump.contains("41")
+}

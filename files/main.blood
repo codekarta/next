@@ -1,0 +1,250 @@
+namespace files
+
+fn usage() -> str {
+    "Usage: files [directory]\nBrowse files in this terminal. ls stays the quick listing.\n"
+}
+
+fn cwd() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD") {
+        .Some(path) => if path.len() > 0 { path } else { "." },
+        .None => ".",
+    }
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(path) => path,
+        .None => "",
+    }
+}
+
+fn start_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(0) {
+        .Some(path) => {
+            if path == "-h" || path == "--help" { return "" }
+            absolute_path(path, cwd())
+        },
+        .None => absolute_path(cwd(), cwd()),
+    }
+}
+
+fn write_cd(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match std.sys.Env.var("FILES_CD_FILE") {
+        .Some(path) => std.sys.write_text(path, dir)?,
+        .None => std.sys.Stdio.write_out("${dir}\n")?,
+    }
+}
+
+fn raw_arg(mut argv: Vec<std.bytes.Bytes>, word: str) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(word)
+    argv.push(move bytes)
+}
+
+fn viewer_path() -> str needs { std.sys.Env } {
+    let root = match std.sys.Env.var("TERMINAL_ROOT") {
+        .Some(value) => value,
+        .None => ".",
+    }
+    std.path.join(std.path.join(root, ".blood/bin"), "view")
+}
+
+fn open_in_terminal(path: str) needs { std.sys.Env, std.sys.Process } {
+    let viewer = viewer_path()
+    // run_status attaches stdin to /dev/null, so the viewer would lose the TTY.
+    let argv: Vec<std.bytes.Bytes> = Vec.new()
+    raw_arg(mut argv, viewer)
+    raw_arg(mut argv, path)
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let _ = try { std.sys.run_raw_inherit(cmd, opts)? } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Code { code: 1 },
+    }
+}
+
+fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn write_wire(text: str) needs { std.sys.Stdio } {
+    if text.len() == 0 { return }
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn flush_wire(mut s: State, act: tui.Action) -> tui.Action needs { std.sys.Stdio, Job } {
+    launch_pending(mut s)
+    if s.outbox.len() > 0 {
+        write_wire(s.outbox)
+        s.outbox = ""
+    }
+    act
+}
+
+fn new_token() -> str needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(12)? } catch { _ => return "" }
+    std.text.to_hex(bytes)
+}
+
+fn measure_cells(mut s: State) needs { std.os.Libc } {
+    let ws = try { std.os.term_winsize(1)? } catch { _ => return }
+    let (cols, rows, xp, yp) = (ws.cols.to_u64(), ws.rows.to_u64(), ws.x_pixels.to_u64(), ws.y_pixels.to_u64())
+    if cols > 0 && rows > 0 && xp >= cols && yp >= rows {
+        s.peek.cell_w = xp / cols
+        s.peek.cell_h = yp / rows
+    }
+}
+
+fn frame(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, Job } {
+    if s.peek.loader.len() > 0 {
+        s.now = std.sys.Clock.now()
+        let rows = v.height()
+        s.view_rows = if rows > 8 { (rows - 8).to_u64() } else { 1 }
+        size_peek(mut s, v.width().to_u64())
+        if s.peek.native && s.peek.wanted { measure_cells(mut s) }
+        pump_peek(mut s)
+        let _ = flush_wire(mut s, .None)
+    }
+    draw(mut s, mut v)
+}
+
+fn browse(mut s: State, hub: Hub) -> i32 needs { Job, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    loop {
+        s.pending = .Stay
+        settle_net(mut s, hub)
+        // Ticks let background previews appear without input.
+        let tick: u64 = if s.peek.loader.len() > 0 { 60 } else if s.net.root.len() > 0 { 100 } else { 0 }
+        let config = tui.RunConfig { title: folder_name(s.dir, s.home), tick_ms: tick }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        let waker = wake.waker()
+        if s.token.len() > 0 { write_wire(wire_ready(s.token)) }
+        let _ = tui.run(
+            mut rt, mut s, config, wake, inbox,
+            { mut st, mut v => {
+                if st.net.root.len() > 0 && (st.pending is .Stay) {
+                    settle_net(mut st, hub)
+                    let _ = flush_wire(mut st, .None)
+                    if !(st.pending is .Stay) {
+                        let _ = inbox.try_send(Msg.Wake)
+                        let _ = waker.wake()
+                    }
+                }
+                frame(mut st, mut v)
+            } },
+            { mut st, move msg => {
+                let act = on_msg(mut st, move msg)
+                flush_wire(mut st, after_input(mut st, hub, act))
+            } },
+            { mut st, ev, rx => {
+                st.now = std.sys.Clock.now()
+                let act = on_event(mut st, ev, rx)
+                flush_wire(mut st, after_input(mut st, hub, act))
+            } },
+        )
+        if s.token.len() > 0 { write_wire(wire_bye()) }
+        // The file may change in the viewer, so load it again on return.
+        stop_peek(mut s)
+        end_resize(mut s)
+        if !(s.peek.kind is .Closed) {
+            drop_image(mut s)
+            s.peek.fresh = true
+            if !s.peek.is_dir {
+                s.peek.kind = .Loading
+                request_peek(mut s, false)
+            }
+        }
+        match s.pending {
+            .Open { path } => {
+                open_in_terminal(path)
+                after_viewing(mut s)
+            },
+            .GoHere => {
+                try { write_cd(s.dir)? } catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            },
+            .Quit => return 0,
+            .Stay => return 0,
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let first = std.sys.Env.arg(0) ?? ""
+        if first == "--remote-peek" { return remote_peek_main() }
+        if first == "--ssh-begin" || first == "--ssh-end" { return ssh_main() }
+        match std.sys.Env.arg(0) {
+            .Some(flag) => if flag == "-h" || flag == "--help" {
+                try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            },
+            .None => (),
+        }
+        if !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("files needs a terminal; use ls for pipes and scripts")
+            return 2
+        }
+        let dir = start_dir()
+        let net = net_from_env()
+        let remote = net.at.is_remote()
+        let exists = remote || try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Stdio.eprintln("No such folder: ${dir}")
+            return 1
+        }
+        let s = State.blank(move dir, if remote { "" } else { home_dir() })
+        s.net = net
+        if remote { start_remote(mut s) }
+        let native = env_or_empty("TERMINAL_NATIVE") == "1"
+        s.icons = choose_icon_style(env_or_empty("FILES_ICONS"), native, env_or_empty("TERM"), env_or_empty("TERM_PROGRAM"))
+        // Only a Next binary built with the drag patch sets this.
+        if env_or_empty("TERMINAL_DRAG") == "1" { s.token = new_token() }
+        s.ext_mod = external_mod(std.os.target_os() == 1u8, s.token.len() > 0)
+        s.cmd_rename = std.os.target_os() == 1u8 && s.token.len() > 0
+        let viewer = absolute_path(viewer_path(), cwd())
+        if try { std.sys.Fs.exists(viewer)? } catch { _ => false } {
+            match try std.r#test.TempDir.with_prefix("files-peek") {
+                .Ok(tmp) => {
+                    // A child folder, so the private parent stays in place between previews.
+                    s.peek.scratch = std.path.join(std.r#test.TempDir.keep(move tmp), "peek")
+                    s.peek.loader = viewer
+                    // The image id travels in the exact cell color.
+                    s.peek.native = native && (terminal.caps_from_env().color is .Truecolor)
+                },
+                .Err(_) => (),
+            }
+        }
+        refresh(mut s)
+        let hub = Hub.new()
+        defer Hub.close(move hub)
+        let code = 0i32
+        // Terminal services are provided inside the scope so workers cannot reach them.
+        scope {
+            let carries = fork { worker(hub.jobs, hub.done, hub.meter) }
+            let finds = fork { worker(hub.finds, hub.found, hub.find_meter) }
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, Job, std.os.Libc, std.os.ExitCleanup } {
+                code = browse(mut s, hub)
+                stop_peek(mut s)
+            }
+            hub.stop()
+            std.tasks.Task.join_ok(move carries)
+            std.tasks.Task.join_ok(move finds)
+        }
+        if s.peek.scratch.len() > 0 { let _ = try std.sys.Fs.remove_tree(parent_path(s.peek.scratch)) }
+        if s.net.hold.len() > 0 && !s.net.kept && s.net.file.local.len() == 0 { discard_copy(s.net.hold) }
+        if code == 0 { 0 } else { 1 }
+    }
+}
+
+test "usage mentions ls" {
+    assert usage().contains("ls")
+}

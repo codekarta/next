@@ -1,0 +1,60 @@
+#!/bin/sh
+# Puts the `next` command on the user's PATH.
+set -eu
+root=$(cd "$(dirname "$0")" && pwd -P)
+target=$root/next
+
+ours() { # true when $1 is a link to some installed copy of Next
+  [ -L "$1" ] || return 1
+  dest=$(readlink "$1")
+  [ -f "$(dirname "$dest")/link-next" ] || [ ! -e "$dest" ]
+}
+
+existing=$(command -v next 2>/dev/null || true)
+if [ -z "$existing" ]; then
+  # Apps opened from Finder have a minimal PATH.
+  for d in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [ -e "$d/next" ] || [ -L "$d/next" ]; then existing=$d/next; break; fi
+  done
+fi
+if [ -n "$existing" ]; then
+  if ours "$existing"; then
+    [ "$(readlink "$existing")" = "$target" ] || ln -sfn "$target" "$existing" 2>/dev/null || true
+  else
+    echo "Another 'next' command is at $existing, so it was left alone. Run $target instead." >&2
+  fi
+  exit 0
+fi
+
+bin=$HOME/.local/bin
+case ":$PATH:" in
+  *":$bin:"*) on_path=1 ;;
+  *)
+    on_path=0
+    case ":$PATH:" in
+      *":/usr/local/bin:"*)
+        if [ -w /usr/local/bin ]; then bin=/usr/local/bin; on_path=1; fi ;;
+    esac ;;
+esac
+mkdir -p "$bin"
+if [ -e "$bin/next" ] && ! ours "$bin/next"; then
+  echo "$bin/next already exists, so it was left alone. Run $target instead." >&2
+  exit 0
+fi
+ln -sfn "$target" "$bin/next"
+[ "$on_path" = 0 ] || exit 0
+
+case ${SHELL:-} in
+  */zsh) rc=${ZDOTDIR:-$HOME}/.zshrc ;;
+  */bash)
+    if [ "$(uname -s)" = Darwin ]; then rc=$HOME/.bash_profile; else rc=$HOME/.bashrc; fi ;;
+  */fish)
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
+    echo 'fish_add_path -g $HOME/.local/bin' > "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/next-terminal.fish"
+    echo "Open a new terminal to use the 'next' command."
+    exit 0 ;;
+  *) rc=$HOME/.profile ;;
+esac
+line='export PATH="$HOME/.local/bin:$PATH" # next-terminal'
+grep -qsF "$line" "$rc" || printf '\n%s\n' "$line" >> "$rc"
+echo "Added ~/.local/bin to PATH in $rc. Open a new terminal to use the 'next' command."

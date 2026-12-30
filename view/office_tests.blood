@@ -1,0 +1,194 @@
+namespace view
+
+const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+fn put_xml(mut a: zip.Archive, name: str, body: str) fails { zip.Error } {
+    zip.Archive.put(mut a, name, std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>${body}").view_of(), .Stored)?
+}
+
+fn put_rels(mut a: zip.Archive, name: str, body: str) fails { zip.Error } {
+    put_xml(mut a, name, "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${body}</Relationships>")?
+}
+
+fn rel(id: str, kind: str, target: str) -> str {
+    "<Relationship Id=\"${id}\" Type=\"${REL_NS}/${kind}\" Target=\"${target}\"/>"
+}
+
+fn put_types(mut a: zip.Archive, part: str, kind: str) fails { zip.Error } {
+    put_xml(mut a, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/${part}\" ContentType=\"application/vnd.openxmlformats-officedocument.${kind}.main+xml\"/></Types>")?
+    put_rels(mut a, "_rels/.rels", rel("rId1", "officeDocument", part))?
+}
+
+fn full_docx() -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    put_types(mut a, "word/document.xml", "wordprocessingml.document")?
+    put_xml(mut a, "word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Hello Word</w:t></w:r></w:p></w:body></w:document>")?
+    zip.Archive.to_bytes(a)
+}
+
+fn slide_xml(text: str, extra: str) -> str {
+    "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:spPr><a:xfrm><a:off x=\"500000\" y=\"500000\"/><a:ext cx=\"6000000\" cy=\"1000000\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>${extra}</p:spTree></p:cSld></p:sld>"
+}
+
+fn full_pptx() -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    put_types(mut a, "ppt/presentation.xml", "presentationml.presentation")?
+    put_xml(mut a, "ppt/presentation.xml", "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"${REL_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/><p:sldId id=\"257\" r:id=\"rId1\"/></p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/></p:presentation>")?
+    put_rels(mut a, "ppt/_rels/presentation.xml.rels", "${rel("rId1", "slide", "slides/slide1.xml")}${rel("rId2", "slide", "slides/slide2.xml")}")?
+    let table = "<a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>L</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>R</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl>"
+    put_xml(mut a, "ppt/slides/slide1.xml", slide_xml("Second &amp; last", table))?
+    put_xml(mut a, "ppt/slides/slide2.xml", slide_xml("Opening", ""))?
+    zip.Archive.to_bytes(a)
+}
+
+fn full_xlsx() -> Vec<u8> fails { zip.Error } {
+    let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let a = zip.Archive.new()
+    put_types(mut a, "xl/workbook.xml", "spreadsheetml.sheet")?
+    put_xml(mut a, "xl/workbook.xml", "<workbook xmlns=\"${ns}\" xmlns:r=\"${REL_NS}\"><sheets><sheet name=\"Budget\" sheetId=\"2\" r:id=\"rId2\"/><sheet name=\"Secret\" sheetId=\"3\" state=\"hidden\" r:id=\"rId3\"/><sheet name=\"Notes\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")?
+    put_rels(mut a, "xl/_rels/workbook.xml.rels", "${rel("rId1", "worksheet", "worksheets/sheet1.xml")}${rel("rId2", "worksheet", "/xl/worksheets/sheet2.xml")}${rel("rId3", "worksheet", "worksheets/sheet3.xml")}${rel("rId4", "styles", "styles.xml")}${rel("rId5", "sharedStrings", "sharedStrings.xml")}")?
+    put_xml(mut a, "xl/sharedStrings.xml", "<sst xmlns=\"${ns}\"><si><t>Rent</t></si><si><r><t>Rich</t></r><r><t> text</t></r><rPh sb=\"0\" eb=\"1\"><t>skip</t></rPh></si></sst>")?
+    put_xml(mut a, "xl/styles.xml", "<styleSheet xmlns=\"${ns}\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"&quot;$&quot;#,##0.00\"/></numFmts><cellStyleXfs count=\"1\"><xf numFmtId=\"9\"/></cellStyleXfs><cellXfs count=\"4\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/><xf numFmtId=\"164\"/><xf numFmtId=\"9\"/></cellXfs></styleSheet>")?
+    put_xml(mut a, "xl/worksheets/sheet1.xml", "<worksheet xmlns=\"${ns}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>inline</t></is></c><c r=\"B1\" t=\"b\"><v>1</v></c><c r=\"C1\"><f>1+1</f></c></row></sheetData></worksheet>")?
+    put_xml(mut a, "xl/worksheets/sheet2.xml", "<worksheet xmlns=\"${ns}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" s=\"2\"><v>1234.5</v></c><c r=\"C1\" s=\"1\"><v>45000</v></c><c r=\"D1\" s=\"3\"><v>0.25</v></c></row><row r=\"5\"><c r=\"C5\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>")?
+    put_xml(mut a, "xl/worksheets/sheet3.xml", "<worksheet xmlns=\"${ns}\"><sheetData/></worksheet>")?
+    zip.Archive.to_bytes(a)
+}
+
+test "relationship targets resolve inside the package" {
+    assert resolve_part("xl", "worksheets/sheet1.xml") == "xl/worksheets/sheet1.xml"
+    assert resolve_part("xl", "/xl/worksheets/a.xml") == "xl/worksheets/a.xml"
+    assert resolve_part("ppt/slides", "../media/a.png") == "ppt/media/a.png"
+}
+
+test "slides text follows presentation order" {
+    let text = pptx_text(full_pptx()?.view_of())?
+    assert text == "Slide 1\nOpening\n\nSlide 2\nSecond & last\nL | R"
+}
+
+test "workbook keeps sheet names, order, and formats" {
+    let sheets = read_workbook(full_xlsx()?.view_of())?
+    assert sheets.len() == 2
+    assert sheets[0].name == "Budget" && sheets[1].name == "Notes"
+    assert sheets[0].height == 5 && sheets[0].width == 4
+    assert cell_text(sheets[0], 0, 0) == "Rent"
+    assert cell_text(sheets[0], 0, 1) == "$1,234.50"
+    assert cell_text(sheets[0], 0, 2) == "2023-03-15"
+    assert cell_text(sheets[0], 0, 3) == "25%"
+    assert cell_text(sheets[0], 2, 0) == ""
+    assert cell_text(sheets[0], 4, 2) == "Rich text"
+    assert cell_text(sheets[1], 0, 0) == "inline"
+    assert cell_text(sheets[1], 0, 1) == "TRUE"
+    assert cell_text(sheets[1], 0, 2) == "=1+1"
+}
+
+test "number formats cover dates, times, and money" {
+    assert format_number(builtin_fmt(14), "1", false) == "1900-01-01"
+    assert format_number(builtin_fmt(14), "0", true) == "1904-01-01"
+    assert format_number(builtin_fmt(22), "45000.5", false) == "2023-03-15 12:00"
+    assert format_number(custom_fmt("dd/mm/yyyy"), "45000", false) == "2023-03-15"
+    assert format_number(custom_fmt("hh:mm:ss"), "0.75", false) == "18:00:00"
+    assert format_number(custom_fmt("[Red]#,##0;[Blue]-#,##0"), "-1234567", false) == "-1,234,567"
+    assert format_number(custom_fmt("[$€-407] #,##0.00"), "5", false) == "€ 5.00"
+    assert format_number(custom_fmt("0.0%"), "0.125", false) == "12.5%"
+    assert format_number(builtin_fmt(0), "0.30000000000000004", false) == "0.3"
+    assert format_number(builtin_fmt(0), "42", false) == "42"
+}
+
+test "cell text cannot carry terminal controls" {
+    assert one_line("a\u{1b}[2Jb\nc\u{9b}") == "a[2Jb c"
+    assert col_name(0) == "A" && col_name(25) == "Z" && col_name(26) == "AA" && col_name(16383) == "XFD"
+}
+
+fn big_grid() -> Grid fails { Fail } {
+    let body = ""
+    for r in 0..100 {
+        let cells: Vec<str> = Vec.new()
+        for c in 0..20 { cells.push("r${r}c${c}xxxx") }
+        body.push("${std.text.join(cells, ",")}\n")
+    }
+    let sheets: Vec<Sheet> = Vec.new()
+    sheets.push(read_csv_sheet("one", std.bytes.of_str(body).view_of(), false)?)
+    sheets.push(read_csv_sheet("two", b"", false)?)
+    let g = Grid { title: "t.csv", sheets }
+    grid_resize(mut g, terminal.winsize_cells(60, 14))
+    g
+}
+
+test "grid moves, scrolls, and switches sheets" {
+    let g = big_grid()?
+    let _ = grid_event(mut g, press('G'))
+    assert g.row == 99 && g.top == 90
+    let _ = grid_event(mut g, press('$'))
+    assert g.col == 19 && g.left > 0 && g.left <= 19
+    let _ = grid_event(mut g, press('g'))
+    let _ = grid_event(mut g, press('0'))
+    assert g.row == 0 && g.top == 0 && g.col == 0 && g.left == 0
+    let _ = grid_event(mut g, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 10, row: 5, mods: 0 })
+    assert g.top == 3 && g.row == 3
+    let _ = grid_event(mut g, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 6, row: 5, mods: 0 })
+    assert g.row == 5 && g.col == 0
+    assert grid_event(mut g, press('t')) == -1
+    let _ = grid_event(mut g, press(terminal.KEY_TAB))
+    assert g.sheet == 1
+    assert strip_ansi(grid_frame(g)).contains("This sheet is empty")
+    let _ = grid_event(mut g, press('j'))
+    let _ = grid_event(mut g, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 1, row: 13, mods: 0 })
+    assert g.sheet == 0
+    assert grid_event(mut g, press('q')) == 0
+}
+
+test "grid frames fit narrow panes and ignore mouse motion" {
+    let g = big_grid()?
+    let frame = strip_ansi(grid_frame(g))
+    assert frame.contains("A1") && frame.contains("r0c0xxxx") && frame.contains("two")
+    for w in [1u16, 8, 12, 30] {
+        grid_resize(mut g, terminal.winsize_cells(w, 6))
+        assert grid_frame(g).len() > 0
+    }
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(b"\x1b[<35;10;5M\x1b[<35;11;5M\x1b[I")
+    let dirty = false
+    let resized = false
+    assert grid_input(mut g, mut keys, mut rx, false, 1_000_000_000, mut dirty, mut resized) == -1
+    assert !dirty
+    rx.push_bytes(b"j")
+    assert grid_input(mut g, mut keys, mut rx, false, 1_000_000_000, mut dirty, mut resized) == -1
+    assert dirty
+}
+
+test "page headers name the document kind" {
+    assert page_header(page_labels("deck.pptx"), 0, 3, 80) == "Slides  deck.pptx  1/3    n/p slide   t text   q close"
+    assert page_header(page_labels("book.xlsx"), 0, 3, 80).contains("t grid")
+    assert office_format(".docm") == ".docx" && office_format(".doc") == ""
+}
+
+fn converted_pages(tool: str, dir: str, name: str, data: Vec<u8>) -> u64 needs { std.sys.Fs, std.sys.Process, PdfDraw } {
+    let path = std.path.join(dir, name)
+    try {
+        std.sys.Fs.write(path, data)?
+        let pdf = convert_office(tool, path, dir)?
+        pdf_page_count(pdf)?
+    } catch { _ => 0 }
+}
+
+test "office2pdf turns documents into drawable pages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, PdfDraw } {
+        let tool = office_converter()
+        let found = if tool.len() > 0 { tool } else { converter_in("vendor/office2pdf") }
+        if found.len() > 0 {
+            let tmp = std.r#test.TempDir.with_prefix("view-office-test")?
+            let dir = std.r#test.TempDir.path(tmp)
+            let doc = converted_pages(found, dir, "-my report.docm", try { full_docx()? } catch { _ => [] })
+            let deck = converted_pages(found, dir, "deck.pptx", try { full_pptx()? } catch { _ => [] })
+            let book = converted_pages(found, dir, "book.xlsx", try { full_xlsx()? } catch { _ => [] })
+            let bad = converted_pages(found, dir, "bad.docx", std.bytes.of_str("not a zip"))
+            std.r#test.TempDir.close(move tmp)?
+            assert doc == 1
+            assert deck == 2
+            assert book >= 1
+            assert bad == 0
+        }
+    }
+}

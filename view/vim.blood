@@ -1,0 +1,1593 @@
+namespace view
+
+const K_CTRL: u32 = 0x200000
+const K_ALT: u32 = 0x400000
+const K_MOD: u32 = 0x800000
+const K_SHIFT: u32 = 0x1000000
+const K_SENTER: u32 = 0x2000001
+const K_AENTER: u32 = 0x2000002
+const K_STAB: u32 = 0x2000003
+
+const OP_DEL: u32 = 1
+const OP_CHANGE: u32 = 2
+const OP_YANK: u32 = 3
+const OP_RIGHT: u32 = 4
+const OP_LEFT: u32 = 5
+const OP_INDENT: u32 = 6
+const OP_TOGGLE: u32 = 7
+const OP_LOWER: u32 = 8
+const OP_UPPER: u32 = 9
+const OP_REPL: u32 = 0x100
+const P_GOP: u32 = 0x3000000
+
+fn ctrl(c: u32) -> u32 { K_CTRL + c }
+fn alt(c: u32) -> u32 { K_ALT + c }
+fn modk(c: u32) -> u32 { K_MOD + c }
+fn is_text(k: u32) -> bool { k >= 32 && k != 127 && k < 0x110000 && !(k >= 0xd800 && k < 0xf900) && !(k >= 0x80 && k < 0xa0) }
+
+fn is_nav(k: u32) -> bool {
+    k == terminal.KEY_LEFT || k == terminal.KEY_RIGHT || k == terminal.KEY_UP || k == terminal.KEY_DOWN || k == terminal.KEY_HOME || k == terminal.KEY_END || k == terminal.KEY_PAGE_UP || k == terminal.KEY_PAGE_DOWN
+}
+
+/// Normalizes a terminal key into one code.
+fn encode_key(code: u32, mods: u8) -> u32 {
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let c = (mods & terminal.MOD_CTRL) != 0
+    let a = (mods & terminal.MOD_ALT) != 0
+    let s = (mods & (terminal.MOD_SUPER | terminal.MOD_META)) != 0
+    if code >= 1 && code <= 26 && code != 9 && code != 13 && code != 8 && code != 10 && !c && !s { return ctrl(code + 96) }
+    if code == 10 { return terminal.KEY_ENTER }
+    if code == 27 { return terminal.KEY_ESCAPE }
+    if code == 127 { return terminal.KEY_BACKSPACE }
+    if code == terminal.KEY_ENTER {
+        if c || a || s { return K_AENTER }
+        if shift { return K_SENTER }
+        return code
+    }
+    if code == terminal.KEY_TAB { return if shift { K_STAB } else { code } }
+    if is_nav(code) { return if shift { K_SHIFT + code } else { code } }
+    if s { return modk(if shift && lower_c(code) == 122 { 90 } else { lower_c(code) }) }
+    if c && shift && is_alpha(code) { return modk(lower_c(code)) }
+    if c {
+        if code == 91 { return terminal.KEY_ESCAPE }
+        return ctrl(lower_c(code))
+    }
+    if a { return alt(lower_c(code)) }
+    if shift && is_lower(code) { return code - 32 }
+    code
+}
+
+// ---------- key notation for macros and tests ----------
+
+fn key_name(k: u32) -> str {
+    if k == terminal.KEY_ESCAPE { return "<Esc>" }
+    if k == terminal.KEY_ENTER { return "<CR>" }
+    if k == terminal.KEY_TAB { return "<Tab>" }
+    if k == terminal.KEY_BACKSPACE { return "<BS>" }
+    if k == terminal.KEY_DELETE { return "<Del>" }
+    if k == terminal.KEY_LEFT { return "<Left>" }
+    if k == terminal.KEY_RIGHT { return "<Right>" }
+    if k == terminal.KEY_UP { return "<Up>" }
+    if k == terminal.KEY_DOWN { return "<Down>" }
+    if k == terminal.KEY_HOME { return "<Home>" }
+    if k == terminal.KEY_END { return "<End>" }
+    if k == terminal.KEY_PAGE_UP { return "<PageUp>" }
+    if k == terminal.KEY_PAGE_DOWN { return "<PageDown>" }
+    if k == 60 { return "<lt>" }
+    if k == K_SENTER { return "<S-CR>" }
+    if k == K_AENTER { return "<C-CR>" }
+    if k == K_STAB { return "<S-Tab>" }
+    if k >= K_CTRL && k < K_ALT { return "<C-${chs(k - K_CTRL)}>" }
+    if k >= K_ALT && k < K_MOD { return "<A-${chs(k - K_ALT)}>" }
+    if k >= K_MOD && k < K_SHIFT { return "<D-${chs(k - K_MOD)}>" }
+    if k >= K_SHIFT && k < K_SENTER { return "<S-${tail(key_name(k - K_SHIFT), 1)}" }
+    if is_text(k) { return chs(k) }
+    ""
+}
+
+fn keys_text(keys: Vec<u32>) -> str {
+    let out = ""
+    for k in keys { out.push(key_name(k)) }
+    out
+}
+
+fn named_key(name: str) -> u32 {
+    let n = std.text.ascii_lower_str(name)
+    if n == "esc" { return terminal.KEY_ESCAPE }
+    if n == "cr" || n == "enter" { return terminal.KEY_ENTER }
+    if n == "tab" { return terminal.KEY_TAB }
+    if n == "bs" { return terminal.KEY_BACKSPACE }
+    if n == "del" { return terminal.KEY_DELETE }
+    if n == "left" { return terminal.KEY_LEFT }
+    if n == "right" { return terminal.KEY_RIGHT }
+    if n == "up" { return terminal.KEY_UP }
+    if n == "down" { return terminal.KEY_DOWN }
+    if n == "home" { return terminal.KEY_HOME }
+    if n == "end" { return terminal.KEY_END }
+    if n == "pageup" { return terminal.KEY_PAGE_UP }
+    if n == "pagedown" { return terminal.KEY_PAGE_DOWN }
+    if n == "space" { return 32 }
+    if n == "lt" { return 60 }
+    if n == "s-cr" { return K_SENTER }
+    if n == "c-cr" { return K_AENTER }
+    if n == "s-tab" { return K_STAB }
+    if n.len() > 2 && n.byte(1) == 45 {
+        let rest = tail(n, 2)
+        let m = n.byte(0)
+        if m == 115 {
+            let inner = named_key(rest)
+            return if is_nav(inner) { K_SHIFT + inner } else { 0 }
+        }
+        if count_chars(rest) != 1 { return 0 }
+        if m == 99 { return ctrl(cp_at(rest, 0)) }
+        if m == 97 { return alt(cp_at(rest, 0)) }
+        if m == 100 { return modk(cp_at(rest, 0)) }
+    }
+    0
+}
+
+fn parse_keys(s: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i = 0u64
+    while i < s.len() {
+        let c = cp_at(s, i)
+        if c == 60 {
+            let close = s.find_from(">", i) ?? s.len()
+            if close < s.len() && close - i < 14 {
+                let k = named_key(s[(i + 1)..close])
+                if k != 0 {
+                    out.push(k)
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        if c == 10 { out.push(terminal.KEY_ENTER) } else if c == 27 { out.push(terminal.KEY_ESCAPE) } else if c == 9 { out.push(terminal.KEY_TAB) } else { out.push(c) }
+        i = nx(s, i)
+    }
+    out
+}
+
+// ---------- entry ----------
+
+fn begin_group(mut ed: Editor) {
+    if ed.open_group.len() == 0 { ed.group_before = cur(ed) }
+}
+
+fn idle(ed: Editor) -> bool {
+    (ed.mode is .Normal) && ed.pend == (Pending {}) && !ed.one_shot && !ed.confirm_sub
+}
+
+pub fn editor_handle(mut ed: Editor, ev: terminal.Event) -> EdAction {
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        return feed(mut ed, encode_key(code, mods))
+    }
+    .None
+}
+
+/// Top-level key entry.
+fn feed(mut ed: Editor, k: u32) -> EdAction {
+    ed.action = .None
+    ed.failed = false
+    ed.budget = 100000
+    if ed.panel is .None && !ed.confirm_sub {
+        ed.status = ""
+        ed.status_err = false
+    }
+    if ed.rec != 0 {
+        if k == 113 && idle(ed) && ed.panel is .None {
+            let name = ed.rec
+            let text = keys_text(ed.rec_keys)
+            ed.rec = 0
+            ed.rec_keys = []
+            if is_upper(name) {
+                let old = reg_get(ed, name).text
+                reg_set(mut ed, lower_c(name), "${old}${text}", .Chars)
+            } else {
+                reg_set(mut ed, name, move text, .Chars)
+            }
+            return .Redraw
+        }
+        ed.rec_keys.push(k)
+    }
+    begin_group(mut ed)
+    step(mut ed, k)
+    if !inserting(ed) && !ed.one_shot && !ed.confirm_sub { commit(mut ed) }
+    clamp_cursor(mut ed)
+    keep_visible(mut ed)
+    let act = ed.action
+    ed.action = .None
+    if act is .None { .Redraw } else { act }
+}
+
+fn step(mut ed: Editor, k: u32) {
+    if k >= K_MOD && k < K_SHIFT {
+        desktop(mut ed, k - K_MOD)
+        return
+    }
+    if !(ed.panel is .None) {
+        panel_key(mut ed, k)
+        return
+    }
+    if ed.confirm_sub {
+        confirm_sub_key(mut ed, k)
+        return
+    }
+    if k >= K_SHIFT && k < K_SENTER {
+        shift_nav(mut ed, k - K_SHIFT)
+        return
+    }
+    let key = if k == K_SENTER || k == K_AENTER { terminal.KEY_ENTER } else { k }
+    if idle(ed) && !ed.replaying {
+        ed.cur_keys = []
+        ed.cur_vis = .Normal
+        ed.changed = false
+    }
+    if !ed.replaying {
+        ed.cur_keys.push(key)
+        if visual(ed) {
+            if ed.pend == (Pending {}) { ed.vis_keys = [] }
+            ed.vis_keys.push(key)
+        }
+    }
+    let one = ed.one_shot
+    let was_idle = idle(ed)
+    if was_idle && key == 46 {
+        dot_repeat(mut ed, 0)
+        return
+    }
+    match ed.mode {
+        .Insert | .Replace => insert_key(mut ed, key),
+        .Command => cmd_key(mut ed, key),
+        _ => normal_key(mut ed, key),
+    }
+    if one && ed.one_shot && (ed.mode is .Normal) && ed.pend == (Pending {}) {
+        ed.one_shot = false
+        ed.mode = .Insert
+    } else if one && ed.one_shot && inserting(ed) {
+        ed.one_shot = false
+    }
+    if idle(ed) && !ed.replaying && ed.changed {
+        ed.dot_keys = ed.cur_keys.clone()
+        ed.dot_vis = ed.cur_vis
+        ed.dot_rows = ed.cur_rows
+        ed.dot_cols = ed.cur_cols
+        ed.changed = false
+    }
+}
+
+fn dot_repeat(mut ed: Editor, count: u64) {
+    ed.pend = Pending {}
+    if ed.dot_keys.len() == 0 || ed.replaying { ed.failed = true; return }
+    let keys = ed.dot_keys.clone()
+    ed.replaying = true
+    let skip = 0u64
+    if !(ed.dot_vis is .Normal) {
+        let p = cur(ed)
+        ed.mode = ed.dot_vis
+        ed.anchor = p
+        let r = umin(p.r + ed.dot_rows, last_row(ed))
+        if ed.dot_vis is .VBlock {
+            goto(mut ed, pos(r, bcol(ed, r, vcol(ed, p) + ed.dot_cols)))
+        } else if ed.dot_rows == 0 {
+            let c = p.c
+            for _ in 0..ed.dot_cols { c = nx(ed.lines[r], c) }
+            goto(mut ed, pos(r, c))
+        } else {
+            goto(mut ed, pos(r, ed.dot_cols))
+        }
+    } else if count > 0 {
+        while skip < keys.len() && is_digit(keys[skip]) && !(skip == 0 && keys[skip] == 48) { skip += 1 }
+        ed.pend.count = count
+    }
+    for i in skip..keys.len() { step(mut ed, keys[i]) }
+    if inserting(ed) { leave_insert(mut ed) }
+    if visual(ed) { exit_visual(mut ed) }
+    ed.replaying = false
+    ed.changed = false
+}
+
+fn play_keys(mut ed: Editor, keys: Vec<u32>, times: u64) {
+    if ed.depth > 20 {
+        oops(mut ed, "Macro nested too deeply")
+        return
+    }
+    let saved = ed.cur_keys.clone()
+    let saved_rep = ed.replaying
+    ed.depth += 1
+    ed.failed = false
+    for _ in 0..times {
+        for k in keys {
+            if ed.budget == 0 {
+                oops(mut ed, "Macro stopped after too many steps")
+                break
+            }
+            ed.budget -= 1
+            step(mut ed, k)
+            if ed.failed || !(ed.action is .None) { break }
+        }
+        if ed.failed || !(ed.action is .None) { break }
+    }
+    ed.depth -= 1
+    ed.replaying = saved_rep
+    ed.cur_keys = saved
+    ed.changed = false
+}
+
+// ---------- normal and visual ----------
+
+fn total(pd: Pending) -> u64 {
+    if pd.count == 0 { return pd.count2 }
+    if pd.count2 == 0 { return pd.count }
+    umin(pd.count * pd.count2, 99999)
+}
+
+fn op_for(k: u32) -> u32 {
+    if k == 100 { return OP_DEL }
+    if k == 99 { return OP_CHANGE }
+    if k == 121 { return OP_YANK }
+    if k == 62 { return OP_RIGHT }
+    if k == 60 { return OP_LEFT }
+    if k == 61 { return OP_INDENT }
+    0
+}
+
+fn gop_for(k: u32) -> u32 {
+    if k == 126 { return OP_TOGGLE }
+    if k == 117 { return OP_LOWER }
+    if k == 85 { return OP_UPPER }
+    0
+}
+
+fn cancel(mut ed: Editor) {
+    ed.pend = Pending {}
+    ed.failed = true
+}
+
+fn normal_key(mut ed: Editor, k: u32) {
+    let pd = ed.pend
+    let raw = total(pd)
+    let n = umax(raw, 1)
+    if ed.soft_sel && visual(ed) {
+        if is_text(k) || k == terminal.KEY_ENTER || k == terminal.KEY_TAB || k == terminal.KEY_BACKSPACE || k == terminal.KEY_DELETE {
+            soft_cut(mut ed)
+            if k != terminal.KEY_BACKSPACE && k != terminal.KEY_DELETE { insert_key(mut ed, k) }
+            return
+        }
+        if is_nav(k) {
+            let g = sel_region(ed)
+            exit_visual(mut ed)
+            enter_insert(mut ed, 1)
+            if k == terminal.KEY_LEFT || k == terminal.KEY_RIGHT {
+                goto(mut ed, if k == terminal.KEY_LEFT { g.a } else { g.b })
+            } else {
+                insert_key(mut ed, k)
+            }
+            return
+        }
+    }
+    if k == terminal.KEY_ESCAPE || k == ctrl(99) {
+        ed.pend = Pending {}
+        if visual(ed) { exit_visual(mut ed) }
+        return
+    }
+    let pre = pd.prefix
+    if pre == 34 {
+        ed.pend.prefix = 0
+        if is_alpha(k) || is_digit(k) || (k < 128 && "\"-_+*.:/%#".contains(chs(k))) { ed.pend.reg = k } else { cancel(mut ed) }
+        return
+    }
+    if pre == 32 {
+        ed.pend = Pending {}
+        leader(mut ed, k)
+        return
+    }
+    if pre == 105 || pre == 97 {
+        ed.pend = Pending {}
+        let .Some(g) = text_object(ed, cur(ed), k, pre == 105, n) else { ed.failed = true; return }
+        if visual(ed) { select_region(mut ed, g) } else { apply_op(mut ed, pd.op, g, pd.reg, 1) }
+        return
+    }
+    if pre == 114 {
+        ed.pend = Pending {}
+        replace_chars(mut ed, k, n)
+        return
+    }
+    if pre == 109 {
+        ed.pend = Pending {}
+        if is_alpha(k) { mark_set(mut ed, k, cur(ed)) } else if k == 39 || k == 96 { push_jump(mut ed) } else { ed.failed = true }
+        return
+    }
+    if pre == 113 {
+        ed.pend = Pending {}
+        if is_alpha(k) || is_digit(k) || k == 34 {
+            ed.rec = k
+            ed.rec_keys = []
+        } else { ed.failed = true }
+        return
+    }
+    if pre == 64 {
+        ed.pend = Pending {}
+        let name = if k == 64 { ed.last_macro } else { k }
+        if name == 0 { ed.failed = true; return }
+        ed.last_macro = name
+        if name == 58 {
+            let line = reg_get(ed, 58).text
+            if line.len() == 0 { ed.failed = true; return }
+            for _ in 0..n { run_ex(mut ed, line) }
+            ed.changed = false
+            return
+        }
+        let reg = reg_get(ed, name)
+        let body = if reg.kind is .Lines { "${reg.text}\n" } else { reg.text.clone() }
+        if body.len() == 0 { ed.failed = true; return }
+        play_keys(mut ed, parse_keys(body), n)
+        return
+    }
+    if pre == 90 {
+        ed.pend = Pending {}
+        if k == 90 {
+            if ed.dirty { ed.quit_after_save = true; ed.action = .Save } else { ed.action = .Quit }
+        } else if k == 81 {
+            ed.force_quit = true
+            ed.action = .Quit
+        } else { ed.failed = true }
+        return
+    }
+    if pre == 122 {
+        ed.pend = Pending {}
+        let rows = umax(ed.view_rows, 1)
+        if raw > 0 { goto(mut ed, pos(umin(raw - 1, last_row(ed)), ed.col)) }
+        let margin = umin(ed.opts.scrolloff, sat(rows, 1) / 2)
+        if k == 122 || k == 46 { ed.scroll = sat(ed.row, rows / 2) } else if k == 116 || k == terminal.KEY_ENTER { ed.scroll = sat(ed.row, margin) } else if k == 98 || k == 45 { ed.scroll = sat(ed.row + margin + 1, rows) } else { ed.failed = true; return }
+        if k == 46 || k == 45 || k == terminal.KEY_ENTER { goto(mut ed, pos(ed.row, fnb(ed, ed.row))) }
+        return
+    }
+    if pre == P_GOP {
+        ed.pend = Pending {}
+        if gop_for(k) == pd.op { line_op(mut ed, pd) } else { ed.failed = true }
+        return
+    }
+    if pre == 103 {
+        let g = gop_for(k)
+        if g != 0 {
+            if visual(ed) { vis_op(mut ed, g); return }
+            if pd.op == 0 {
+                ed.pend.op = g
+                ed.pend.prefix = 0
+                return
+            }
+            cancel(mut ed)
+            return
+        }
+        if pd.op == 0 && g_command(mut ed, k, pd) { return }
+    }
+    if pre != 0 {
+        ed.pend = Pending {}
+        if pre != 103 && pre != 39 && pre != 96 && !is_text(k) { ed.failed = true; return }
+        do_motion(mut ed, pd, k)
+        return
+    }
+    // counts
+    let sofar = if pd.op == 0 { pd.count } else { pd.count2 }
+    if is_digit(k) && (k != 48 || sofar > 0) {
+        let v = umin(sofar * 10 + (k - 48).to_u64(), 99999)
+        if pd.op == 0 { ed.pend.count = v } else { ed.pend.count2 = v }
+        return
+    }
+    if k == 103 || k == 102 || k == 70 || k == 116 || k == 84 || k == 39 || k == 96 {
+        if k == 103 && pd.op >= OP_TOGGLE { ed.pend.prefix = P_GOP } else { ed.pend.prefix = k }
+        return
+    }
+    if (k == 105 || k == 97) && (pd.op != 0 || visual(ed)) {
+        ed.pend.prefix = k
+        return
+    }
+    if k == 47 || k == 63 {
+        open_cmd(mut ed, k, "")
+        return
+    }
+    if pd.op != 0 {
+        ed.pend = Pending {}
+        if op_for(k) == pd.op || gop_for(k) == pd.op { line_op(mut ed, pd); return }
+        do_motion(mut ed, pd, k)
+        return
+    }
+    if k == 34 {
+        ed.pend.prefix = 34
+        return
+    }
+    if k == 32 || k == 122 {
+        ed.pend.prefix = k
+        return
+    }
+    if scroll_key(mut ed, k, raw) {
+        ed.pend = Pending {}
+        return
+    }
+    if visual(ed) {
+        visual_key(mut ed, k, pd)
+        return
+    }
+    let op = op_for(k)
+    if op != 0 {
+        ed.pend.op = op
+        return
+    }
+    if k == 114 || k == 109 || k == 113 || k == 64 || k == 90 {
+        ed.pend.prefix = k
+        return
+    }
+    ed.pend = Pending {}
+    command(mut ed, k, pd)
+}
+
+fn do_motion(mut ed: Editor, pd: Pending, k: u32) {
+    let from = cur(ed)
+    let m = motion(mut ed, pd.prefix, k, total(pd), pd.op)
+    if !m.ok { ed.failed = true; return }
+    if pd.op != 0 {
+        if m.jump { push_jump(mut ed) }
+        let g = motion_region(ed, from, m, pd.op)
+        apply_op(mut ed, pd.op, g, pd.reg, 1)
+        return
+    }
+    apply_motion(mut ed, m)
+}
+
+fn apply_motion(mut ed: Editor, m: Motion) {
+    if m.jump { push_jump(mut ed) }
+    let want = ed.want
+    goto(mut ed, m.to)
+    if m.vert { ed.want = want }
+    if m.eol { ed.want = EOL_WANT }
+}
+
+fn line_op(mut ed: Editor, pd: Pending) {
+    let n = umax(total(pd), 1)
+    let g = lines_region(ed.row, umin(ed.row + n - 1, last_row(ed)))
+    apply_op(mut ed, pd.op, g, pd.reg, 1)
+}
+
+fn quick(mut ed: Editor, op: u32, k: u32, pd: Pending) {
+    let q = Pending { op, ..pd }
+    do_motion(mut ed, q, k)
+}
+
+fn command(mut ed: Editor, k: u32, pd: Pending) {
+    let raw = total(pd)
+    let n = umax(raw, 1)
+    let p = cur(ed)
+    if k == 105 { enter_insert(mut ed, n); return }
+    if k == 97 {
+        ed.mode = .Insert
+        ed.col = nx(ed.lines[p.r], p.c)
+        enter_insert(mut ed, n)
+        return
+    }
+    if k == 73 {
+        ed.mode = .Insert
+        ed.col = fnb(ed, p.r)
+        enter_insert(mut ed, n)
+        return
+    }
+    if k == 65 {
+        ed.mode = .Insert
+        ed.col = llen(ed, p.r)
+        enter_insert(mut ed, n)
+        return
+    }
+    if k == 111 || k == 79 {
+        open_line(mut ed, k == 111)
+        enter_insert(mut ed, n)
+        ed.ins_open = true
+        return
+    }
+    if k == 82 {
+        enter_insert(mut ed, n)
+        ed.mode = .Replace
+        return
+    }
+    if k == 120 || k == terminal.KEY_DELETE { quick(mut ed, OP_DEL, 108, pd); return }
+    if k == 88 { quick(mut ed, OP_DEL, 104, pd); return }
+    if k == 115 {
+        if llen(ed, p.r) == 0 { enter_insert(mut ed, 1); return }
+        quick(mut ed, OP_CHANGE, 108, pd)
+        return
+    }
+    if k == 83 { line_op(mut ed, Pending { op: OP_CHANGE, ..pd }); return }
+    if k == 67 { quick(mut ed, OP_CHANGE, 36, pd); return }
+    if k == 68 { quick(mut ed, OP_DEL, 36, pd); return }
+    if k == 89 { line_op(mut ed, Pending { op: OP_YANK, ..pd }); return }
+    if k == 112 || k == 80 {
+        let r = reg_get(ed, pd.reg)
+        put_reg(mut ed, r, k == 112, n, false)
+        return
+    }
+    if k == 117 {
+        for _ in 0..n { editor_undo(mut ed) }
+        return
+    }
+    if k == ctrl(114) {
+        for _ in 0..n { editor_redo(mut ed) }
+        return
+    }
+    if k == 46 { dot_repeat(mut ed, raw); return }
+    if k == 126 {
+        if llen(ed, p.r) == 0 { ed.failed = true; return }
+        let c = p.c
+        for _ in 0..n { c = nx(ed.lines[p.r], c) }
+        let before_n = count_chars(head(ed.lines[p.r], c))
+        map_region(mut ed, chars_region(p, pos(p.r, c)), OP_TOGGLE)
+        let e = 0u64
+        for _ in 0..before_n { e = nx(ed.lines[p.r], e) }
+        goto(mut ed, pos(p.r, e))
+        return
+    }
+    if k == 74 {
+        join_lines(mut ed, p.r, umax(n, 2) - 1, true)
+        return
+    }
+    if k == 118 { enter_visual(mut ed, .Visual); return }
+    if k == 86 { enter_visual(mut ed, .VLine); return }
+    if k == ctrl(118) { enter_visual(mut ed, .VBlock); return }
+    if k == 58 {
+        open_cmd(mut ed, 58, if raw > 1 { ".,.+${raw - 1}" } else if raw == 1 { "." } else { "" })
+        return
+    }
+    if k == ctrl(111) {
+        for _ in 0..n { jump_back(mut ed) }
+        return
+    }
+    if k == ctrl(105) || k == terminal.KEY_TAB {
+        for _ in 0..n { jump_fwd(mut ed) }
+        return
+    }
+    if k == ctrl(97) || k == ctrl(120) {
+        if !bump_number(mut ed, p.r, p.c, llen(ed, p.r), n, k == ctrl(97)) { ed.failed = true }
+        return
+    }
+    if k == ctrl(103) {
+        say(mut ed, "${ed.path}  ${nlines(ed)} lines")
+        return
+    }
+    if k == ctrl(108) { return }
+    if k == 38 {
+        run_ex(mut ed, "s")
+        ed.changed = false
+        return
+    }
+    do_motion(mut ed, pd, k)
+}
+
+fn g_command(mut ed: Editor, k: u32, pd: Pending) -> bool {
+    let n = umax(total(pd), 1)
+    if k == 118 {
+        ed.pend = Pending {}
+        if ed.last_vis is .Normal { ed.failed = true; return true }
+        let a = clamp_pos(ed, ed.last_a)
+        let b = clamp_pos(ed, ed.last_b)
+        let m = ed.last_vis
+        let eol = ed.last_eol
+        if visual(ed) { exit_visual(mut ed) }
+        ed.mode = m
+        ed.anchor = a
+        goto(mut ed, b)
+        if eol { ed.want = EOL_WANT }
+        return true
+    }
+    if visual(ed) {
+        if k == 74 {
+            ed.pend = Pending {}
+            let g = take_visual(mut ed)
+            join_lines(mut ed, g.a.r, umax(g.b.r - g.a.r, 1), false)
+            return true
+        }
+        if k == 112 || k == 80 {
+            ed.pend = Pending {}
+            vis_put(mut ed, pd.reg, false)
+            return true
+        }
+        return false
+    }
+    if k == 74 {
+        ed.pend = Pending {}
+        join_lines(mut ed, ed.row, umax(n, 2) - 1, false)
+        return true
+    }
+    if k == 112 || k == 80 {
+        ed.pend = Pending {}
+        let r = reg_get(ed, pd.reg)
+        put_reg(mut ed, r, k == 112, n, true)
+        return true
+    }
+    if k == 105 {
+        ed.pend = Pending {}
+        ed.mode = .Insert
+        if mark_get(ed, 94) is .Some(m) { goto(mut ed, m) }
+        enter_insert(mut ed, n)
+        return true
+    }
+    if k == 73 {
+        ed.pend = Pending {}
+        ed.mode = .Insert
+        ed.col = 0
+        enter_insert(mut ed, n)
+        return true
+    }
+    false
+}
+
+fn scroll_key(mut ed: Editor, k: u32, raw: u64) -> bool {
+    let rows = umax(ed.view_rows, 1)
+    let half = if raw > 0 { raw } else { umax(rows / 2, 1) }
+    let page = umax(sat(rows, 2), 1) * umax(raw, 1)
+    let n = umax(raw, 1)
+    let margin = umin(ed.opts.scrolloff, sat(rows, 1) / 2)
+    let want = ed.want
+    if k == ctrl(100) {
+        if ed.row == last_row(ed) { ed.failed = true; return true }
+        ed.scroll = umin(ed.scroll + half, last_row(ed))
+        goto(mut ed, pos(umin(ed.row + half, last_row(ed)), 0))
+    } else if k == ctrl(117) {
+        if ed.row == 0 { ed.failed = true; return true }
+        ed.scroll = sat(ed.scroll, half)
+        goto(mut ed, pos(sat(ed.row, half), 0))
+    } else if k == ctrl(102) || k == terminal.KEY_PAGE_DOWN {
+        if ed.row == last_row(ed) { ed.failed = true; return true }
+        ed.scroll = umin(ed.scroll + page, last_row(ed))
+        goto(mut ed, pos(umin(ed.scroll + margin, last_row(ed)), 0))
+    } else if k == ctrl(98) || k == terminal.KEY_PAGE_UP {
+        if ed.row == 0 { ed.failed = true; return true }
+        ed.scroll = sat(ed.scroll, page)
+        goto(mut ed, pos(if ed.scroll == 0 { 0 } else { sat(ed.scroll + rows, margin + 1) }, 0))
+    } else if k == ctrl(101) {
+        ed.scroll = umin(ed.scroll + n, last_row(ed))
+        if ed.row < ed.scroll + margin { goto(mut ed, pos(umin(ed.scroll + margin, last_row(ed)), 0)) }
+    } else if k == ctrl(121) {
+        ed.scroll = sat(ed.scroll, n)
+        let bottom = sat(ed.scroll + rows, margin + 1)
+        if ed.row > bottom { goto(mut ed, pos(bottom, 0)) }
+    } else {
+        return false
+    }
+    ed.col = bcol(ed, ed.row, want)
+    clamp_cursor(mut ed)
+    ed.want = want
+    true
+}
+
+// ---------- operators ----------
+
+fn describe(g: Region, text: str) -> str {
+    if g.kind is .Lines {
+        let n = g.b.r - g.a.r + 1
+        return "${n} ${plural(n, "line", "lines")}"
+    }
+    if g.kind is .Block { return "block of ${g.b.r - g.a.r + 1} lines" }
+    let n = count_chars(text)
+    "${n} ${plural(n, "character", "characters")}"
+}
+
+fn apply_op(mut ed: Editor, op: u32, g: Region, reg: u32, times: u64) {
+    let start = region_start(ed, g)
+    if op == OP_YANK {
+        let t = region_text(ed, g)
+        store(mut ed, reg, t, g.kind, true)
+        say(mut ed, "Yanked ${describe(g, t)}")
+        if g.kind is .Lines {
+            if g.a.r < ed.row { goto(mut ed, pos(g.a.r, ed.col)) }
+        } else {
+            goto(mut ed, start)
+        }
+        return
+    }
+    if op == OP_DEL || op == OP_CHANGE {
+        let t = region_text(ed, g)
+        if t.len() > 0 || g.kind is .Lines { store(mut ed, reg, t, g.kind, false) }
+        if op == OP_DEL {
+            delete_region(mut ed, g)
+            if g.kind is .Lines {
+                let r = umin(g.a.r, last_row(ed))
+                goto(mut ed, pos(r, fnb(ed, r)))
+                if g.b.r - g.a.r >= 2 { say(mut ed, "${g.b.r - g.a.r + 1} fewer lines") }
+            } else {
+                goto(mut ed, start)
+            }
+            return
+        }
+        ed.mode = .Insert
+        match g.kind {
+            .Lines => {
+                let ind = if ed.opts.autoindent { head(ed.lines[g.a.r], fnb(ed, g.a.r)) } else { "" }
+                let c = ind.len()
+                let one: Vec<str> = [ind]
+                replace_lines(mut ed, g.a.r, g.b.r, move one)
+                goto(mut ed, pos(g.a.r, c))
+                enter_insert(mut ed, 1)
+            },
+            .Block => {
+                delete_region(mut ed, g)
+                goto(mut ed, pos(g.a.r, bcol(ed, g.a.r, g.left)))
+                enter_insert(mut ed, 1)
+                start_block_insert(mut ed, g.b.r, g.left, false)
+            },
+            .Chars => {
+                delete_region(mut ed, g)
+                goto(mut ed, g.a)
+                enter_insert(mut ed, 1)
+            },
+        }
+        return
+    }
+    if op == OP_RIGHT || op == OP_LEFT || op == OP_INDENT {
+        let end = if g.kind is .Chars && g.b.c == 0 && g.b.r > g.a.r { g.b.r - 1 } else { g.b.r }
+        if op == OP_INDENT { reindent(mut ed, g.a.r, end) } else { shift_lines(mut ed, g.a.r, end, op == OP_RIGHT, times) }
+        goto(mut ed, pos(g.a.r, fnb(ed, g.a.r)))
+        return
+    }
+    map_region(mut ed, g, op)
+    goto(mut ed, start)
+}
+
+fn replace_chars(mut ed: Editor, k: u32, n: u64) {
+    if visual(ed) {
+        if !is_text(k) { ed.failed = true; return }
+        let g = take_visual(mut ed)
+        apply_op(mut ed, OP_REPL + k, g, 0, 1)
+        return
+    }
+    let p = cur(ed)
+    let c = p.c
+    for _ in 0..n {
+        if c >= llen(ed, p.r) { ed.failed = true; return }
+        c = nx(ed.lines[p.r], c)
+    }
+    if k == terminal.KEY_ENTER {
+        let ind = if ed.opts.autoindent { head(ed.lines[p.r], umin(fnb(ed, p.r), p.c)) } else { "" }
+        let e = edit(mut ed, p, pos(p.r, c), "\n${ind}")
+        goto(mut ed, e)
+        return
+    }
+    if !is_text(k) && k != terminal.KEY_TAB { ed.failed = true; return }
+    let one = if k == terminal.KEY_TAB { "\t" } else { chs(k) }
+    let e = edit(mut ed, p, pos(p.r, c), std.text.repeat(one, n))
+    goto(mut ed, pos(p.r, e.c - one.len()))
+}
+
+fn join_lines(mut ed: Editor, r: u64, times: u64, spaced: bool) {
+    if r >= last_row(ed) { ed.failed = true; return }
+    let end = umin(r + times, last_row(ed))
+    let out = ed.lines[r].clone()
+    let at = 0u64
+    for i in (r + 1)..=end {
+        let next = ed.lines[i].clone()
+        at = out.len()
+        if spaced {
+            next = tail(next, indent_end(next))
+            if next.len() > 0 && out.len() > 0 && !out.ends_with(" ") && !out.ends_with("\t") && !next.starts_with(")") { out.push(" ") }
+        }
+        out.push(next)
+    }
+    let one: Vec<str> = [out]
+    replace_lines(mut ed, r, end, move one)
+    goto(mut ed, pos(r, at))
+}
+
+fn bump_number(mut ed: Editor, r: u64, from: u64, to: u64, n: u64, up: bool) -> bool {
+    let l = ed.lines[r].clone()
+    let lim = umin(to, l.len())
+    let c = from
+    while c > 0 && c < lim && is_digit(cp_at(l, c)) && is_digit(cp_at(l, c - 1)) { c -= 1 }
+    while c < lim && !is_digit(cp_at(l, c)) { c += 1 }
+    if c >= lim { return false }
+    let e = c
+    while e < lim && is_digit(cp_at(l, e)) { e += 1 }
+    if e - c > 17 { return false }
+    let v = (std.num.parse_i64(l[c..e]) ?? 0)
+    let s = c
+    if c > 0 && l.byte(c - 1) == 45 { s = c - 1; v = -v }
+    let d = n.to_i64()
+    let out = "${if up { v + d } else { v - d }}"
+    let end = edit(mut ed, pos(r, s), pos(r, e), out)
+    goto(mut ed, pos(r, end.c - 1))
+    true
+}
+
+// ---------- visual ----------
+
+fn enter_visual(mut ed: Editor, m: EdMode) {
+    ed.mode = m
+    ed.anchor = cur(ed)
+    ed.soft_sel = false
+}
+
+fn exit_visual(mut ed: Editor) {
+    if !visual(ed) { return }
+    ed.last_vis = ed.mode
+    ed.last_a = ed.anchor
+    ed.last_b = cur(ed)
+    ed.last_eol = ed.want >= EOL_WANT
+    let a = if before(cur(ed), ed.anchor) { cur(ed) } else { ed.anchor }
+    let b = if before(cur(ed), ed.anchor) { ed.anchor } else { cur(ed) }
+    mark_set(mut ed, 60, a)
+    mark_set(mut ed, 62, b)
+    ed.mode = .Normal
+    ed.soft_sel = false
+    clamp_cursor(mut ed)
+}
+
+/// Leaves visual mode and remembers the shape for dot repeat.
+fn take_visual(mut ed: Editor) -> Region {
+    let g = sel_region(ed)
+    if !ed.replaying {
+        let a = if before(cur(ed), ed.anchor) { cur(ed) } else { ed.anchor }
+        let b = if before(cur(ed), ed.anchor) { ed.anchor } else { cur(ed) }
+        ed.cur_vis = ed.mode
+        ed.cur_keys = ed.vis_keys.clone()
+        ed.cur_rows = b.r - a.r
+        ed.cur_cols = if ed.mode is .VBlock { sat(g.right, g.left + 1) } else if a.r == b.r { count_chars(sub(ed.lines[a.r], a.c, b.c)) } else { b.c }
+        ed.changed = false
+        ed.group_before = a
+    }
+    exit_visual(mut ed)
+    g
+}
+
+fn vis_op(mut ed: Editor, op: u32) {
+    let pd = ed.pend
+    ed.pend = Pending {}
+    let g = take_visual(mut ed)
+    apply_op(mut ed, op, g, pd.reg, umax(total(pd), 1))
+}
+
+fn select_region(mut ed: Editor, g: Region) {
+    if g.kind is .Lines {
+        ed.mode = .VLine
+        ed.anchor = pos(g.a.r, 0)
+        goto(mut ed, pos(g.b.r, 0))
+        return
+    }
+    if g.a == g.b { return }
+    ed.mode = .Visual
+    ed.anchor = g.a
+    let e = back1(ed, g.b)
+    goto(mut ed, e)
+}
+
+fn vis_put(mut ed: Editor, reg: u32, keep: bool) {
+    let r = reg_get(ed, reg)
+    if !reg_has(ed, reg) { oops(mut ed, "Nothing in register"); return }
+    let g = take_visual(mut ed)
+    let old = region_text(ed, g)
+    if !keep { store(mut ed, 0, old, g.kind, false) }
+    match g.kind {
+        .Lines => {
+            replace_lines(mut ed, g.a.r, g.b.r, split_nl(r.text))
+            goto(mut ed, pos(g.a.r, fnb(ed, g.a.r)))
+        },
+        .Block => {
+            delete_region(mut ed, g)
+            if r.kind is .Block {
+                insert_block(mut ed, g.a.r, g.left, r.text, 1)
+            } else {
+                let at = pos(g.a.r, bcol(ed, g.a.r, g.left))
+                put(mut ed, at, at, r.text)
+            }
+            goto(mut ed, pos(g.a.r, bcol(ed, g.a.r, g.left)))
+        },
+        .Chars => {
+            let t = if r.kind is .Lines { "\n${r.text}\n" } else { r.text.clone() }
+            let e = edit(mut ed, g.a, g.b, t)
+            goto(mut ed, if r.kind is .Lines { pos(g.a.r + 1, 0) } else { back1(ed, e) })
+        },
+    }
+}
+
+fn visual_key(mut ed: Editor, k: u32, pd: Pending) {
+    let n = umax(total(pd), 1)
+    if k == terminal.KEY_BACKSPACE || k == terminal.KEY_DELETE || k == 120 { vis_op(mut ed, OP_DEL); return }
+    if k == 115 { vis_op(mut ed, OP_CHANGE); return }
+    let op = op_for(k)
+    if op != 0 { vis_op(mut ed, op); return }
+    let gop = gop_for(k)
+    if gop != 0 { vis_op(mut ed, gop); return }
+    if k == 114 { ed.pend.prefix = 114; return }
+    ed.pend = Pending {}
+    if k == 118 || k == 86 || k == ctrl(118) {
+        let m: EdMode = if k == 118 { .Visual } else if k == 86 { .VLine } else { .VBlock }
+        if ed.mode == m { exit_visual(mut ed) } else { ed.mode = m }
+        return
+    }
+    if k == 111 || k == 79 {
+        let a = ed.anchor
+        if k == 79 && ed.mode is .VBlock {
+            let xa = vcol(ed, a)
+            let xb = vcol(ed, cur(ed))
+            ed.anchor = pos(a.r, bcol(ed, a.r, xb))
+            goto(mut ed, pos(ed.row, bcol(ed, ed.row, xa)))
+            return
+        }
+        ed.anchor = cur(ed)
+        goto(mut ed, a)
+        return
+    }
+    if k == 88 || k == 68 || k == 89 || k == 83 || k == 82 || k == 67 {
+        let g = sel_region(ed)
+        let _ = take_visual(mut ed)
+        let h = if g.kind is .Block && (k == 68 || k == 67) { Region { right: EOL_WANT, ..g } } else if g.kind is .Block && k != 83 && k != 82 { g } else { lines_region(g.a.r, g.b.r) }
+        let o = if k == 89 { OP_YANK } else if k == 88 || k == 68 { OP_DEL } else { OP_CHANGE }
+        apply_op(mut ed, o, h, pd.reg, 1)
+        return
+    }
+    if k == 74 {
+        let g = take_visual(mut ed)
+        join_lines(mut ed, g.a.r, umax(g.b.r - g.a.r, 1), true)
+        return
+    }
+    if k == 112 || k == 80 { vis_put(mut ed, pd.reg, k == 80); return }
+    if k == 58 {
+        exit_visual(mut ed)
+        open_cmd(mut ed, 58, "'<,'>")
+        return
+    }
+    if k == ctrl(97) || k == ctrl(120) {
+        let g = take_visual(mut ed)
+        for r in g.a.r..=g.b.r {
+            let (lo, hi) = row_span(ed, g, r)
+            let _ = bump_number(mut ed, r, lo, hi, n, k == ctrl(97))
+        }
+        goto(mut ed, g.a)
+        return
+    }
+    if k == 73 || k == 65 {
+        let g = take_visual(mut ed)
+        ed.mode = .Insert
+        if g.kind is .Block {
+            let right = k == 65
+            let x = if right { g.right } else { g.left }
+            let eol = right && g.right >= EOL_WANT
+            if right && !eol && line_w(ed, g.a.r) < x {
+                let line = "${ed.lines[g.a.r]}${spaces(x - line_w(ed, g.a.r))}"
+                set_line(mut ed, g.a.r, move line)
+            }
+            goto(mut ed, pos(g.a.r, bcol(ed, g.a.r, x)))
+            enter_insert(mut ed, 1)
+            start_block_insert(mut ed, g.b.r, x, eol)
+            ed.blk_start = if right { g.left + 1 } else { 0 }
+            return
+        }
+        if k == 73 {
+            goto(mut ed, if g.kind is .Lines { pos(g.a.r, fnb(ed, g.a.r)) } else { g.a })
+        } else {
+            goto(mut ed, if g.kind is .Lines { pos(g.b.r, llen(ed, g.b.r)) } else { g.b })
+        }
+        enter_insert(mut ed, 1)
+        return
+    }
+    do_motion(mut ed, pd, k)
+}
+
+// ---------- insert ----------
+
+fn enter_insert(mut ed: Editor, n: u64) {
+    ed.mode = .Insert
+    ed.ins_keys = []
+    ed.ins_count = n
+    ed.ins_open = false
+    ed.ins_reg = false
+    ed.repl_stack = []
+    ed.blk_on = false
+    ed.want = vcol(ed, cur(ed))
+}
+
+fn start_block_insert(mut ed: Editor, to: u64, x: u64, eol: bool) {
+    ed.blk_on = to > ed.row
+    ed.blk_from = ed.row
+    ed.blk_to = to
+    ed.blk_col = x
+    ed.blk_eol = eol
+    ed.blk_len = llen(ed, ed.row)
+    ed.blk_start = 0
+}
+
+fn finish_block_insert(mut ed: Editor) {
+    if !ed.blk_on { return }
+    ed.blk_on = false
+    if ed.row != ed.blk_from || ed.blk_to > last_row(ed) { return }
+    let now = llen(ed, ed.row)
+    if now <= ed.blk_len { return }
+    let grown = now - ed.blk_len
+    if grown > ed.col { return }
+    let text = sub(ed.lines[ed.row], ed.col - grown, ed.col)
+    let add = Vec.new<str>()
+    for r in (ed.row + 1)..=ed.blk_to {
+        let l = ed.lines[r].clone()
+        let w = line_w(ed, r)
+        if ed.blk_eol {
+            l.push(text)
+        } else if w < ed.blk_col {
+            if ed.blk_start > 0 { l.push("${spaces(ed.blk_col - w)}${text}") }
+        } else {
+            let at = bcol(ed, r, ed.blk_col)
+            l = "${head(l, at)}${text}${tail(l, at)}"
+        }
+        add.push(l)
+    }
+    replace_lines(mut ed, ed.row + 1, ed.blk_to, move add)
+}
+
+fn leave_insert(mut ed: Editor) {
+    if !inserting(ed) { return }
+    if ed.ins_count > 1 {
+        let keys = ed.ins_keys.clone()
+        let times = umin(ed.ins_count, 1000)
+        ed.ins_count = 1
+        for _ in 1..times {
+            if ed.ins_open { open_line(mut ed, true) }
+            for k in keys { insert_edit(mut ed, k) }
+        }
+    }
+    let typed = ""
+    for k in ed.ins_keys {
+        if is_text(k) { std.text.push_scalar(mut typed, k) } else if k == terminal.KEY_ENTER { typed.push("\n") } else if k == terminal.KEY_TAB { typed.push("\t") }
+    }
+    if typed.len() > 0 { ed.ins_text = typed }
+    finish_block_insert(mut ed)
+    mark_set(mut ed, 94, cur(ed))
+    ed.mode = .Normal
+    ed.ins_keys = []
+    goto(mut ed, pos(ed.row, pv(ed.lines[ed.row], ed.col)))
+}
+
+fn open_line(mut ed: Editor, below: bool) {
+    let r = ed.row
+    let ind = ""
+    if ed.opts.autoindent {
+        let w = indent_w(ed, r)
+        if below && opens_block(ed.lines[r]) { ind = make_indent(ed, w + ed.opts.shiftwidth) } else { ind = head(ed.lines[r], fnb(ed, r)) }
+    }
+    let at = if below { r + 1 } else { r }
+    let c = ind.len()
+    let one: Vec<str> = [ind]
+    ins_lines(mut ed, at, move one)
+    ed.mode = .Insert
+    goto(mut ed, pos(at, c))
+}
+
+fn type_text(mut ed: Editor, s: str) {
+    let p = cur(ed)
+    let e = edit(mut ed, p, p, s)
+    goto(mut ed, e)
+}
+
+fn insert_key(mut ed: Editor, k: u32) {
+    if ed.ins_reg {
+        ed.ins_reg = false
+        if k == terminal.KEY_ESCAPE { return }
+        let r = reg_get(ed, k)
+        let t = clip_external(r)
+        type_text(mut ed, t)
+        return
+    }
+    if k == terminal.KEY_ESCAPE || k == ctrl(99) { leave_insert(mut ed); return }
+    if k == ctrl(114) { ed.ins_reg = true; return }
+    if k == ctrl(111) {
+        ed.one_shot = true
+        ed.mode = .Normal
+        clamp_cursor(mut ed)
+        return
+    }
+    if is_nav(k) {
+        finish_block_insert(mut ed)
+        commit(mut ed)
+        ed.ins_keys = []
+        ed.ins_count = 1
+        let p = cur(ed)
+        let want = ed.want
+        if k == terminal.KEY_LEFT { goto(mut ed, pos(p.r, pv(ed.lines[p.r], p.c))) }
+        if k == terminal.KEY_RIGHT { goto(mut ed, after_ch(ed, p)) }
+        if k == terminal.KEY_HOME { goto(mut ed, pos(p.r, 0)) }
+        if k == terminal.KEY_END { goto(mut ed, pos(p.r, llen(ed, p.r))) }
+        if k == terminal.KEY_UP || k == terminal.KEY_DOWN || k == terminal.KEY_PAGE_UP || k == terminal.KEY_PAGE_DOWN {
+            let d = if k == terminal.KEY_UP || k == terminal.KEY_DOWN { 1u64 } else { umax(ed.view_rows, 1) }
+            let r = if k == terminal.KEY_UP || k == terminal.KEY_PAGE_UP { sat(p.r, d) } else { umin(p.r + d, last_row(ed)) }
+            goto(mut ed, pos(r, bcol(ed, r, want)))
+            ed.want = want
+        }
+        ed.group_before = cur(ed)
+        if !ed.replaying {
+            ed.cur_keys = [105]
+            ed.cur_vis = .Normal
+            ed.changed = false
+        }
+        return
+    }
+    ed.ins_keys.push(k)
+    insert_edit(mut ed, k)
+}
+
+fn insert_edit(mut ed: Editor, k: u32) {
+    let p = cur(ed)
+    let l = ed.lines[p.r].clone()
+    if k == terminal.KEY_ENTER || k == ctrl(106) || k == ctrl(109) {
+        if ed.mode is .Replace {
+            ed.repl_stack.push(10)
+            type_text(mut ed, "\n")
+            return
+        }
+        if !ed.opts.autoindent { type_text(mut ed, "\n"); return }
+        let ind = head(l, umin(indent_end(l), p.c))
+        let left = head(l, p.c)
+        let rest = tail(l, p.c)
+        let skip = indent_end(rest)
+        let opener = opens_block(left)
+        if opener {
+            let deeper = make_indent(ed, vx(ind, ind.len(), ed.opts.tabstop) + ed.opts.shiftwidth)
+            let o = cp_at(left.trim_end_view(), sat(left.trim_end_view().len(), 1))
+            let next = cp_at(rest, skip)
+            let body = "\n${deeper}"
+            if next == pair_of(o) {
+                put(mut ed, p, pos(p.r, p.c + skip), "${body}\n${ind}")
+                goto(mut ed, pos(p.r + 1, deeper.len()))
+            } else {
+                let e = edit(mut ed, p, pos(p.r, p.c + skip), body)
+                goto(mut ed, e)
+            }
+            return
+        }
+        let e = edit(mut ed, p, pos(p.r, p.c + skip), "\n${ind}")
+        goto(mut ed, e)
+        return
+    }
+    if k == terminal.KEY_BACKSPACE || k == ctrl(104) {
+        if ed.mode is .Replace {
+            let prev = try { ed.repl_stack.pop()? } catch { std.NotFound { .. } => {
+                goto(mut ed, pos(p.r, pv(l, p.c)))
+                return
+            } }
+            if prev == 10 {
+                let b = pos(p.r - 1, llen(ed, p.r - 1))
+                put(mut ed, b, p, "")
+                goto(mut ed, b)
+            } else {
+                let b = pos(p.r, pv(l, p.c))
+                put(mut ed, b, p, if prev == 0 { "" } else { chs(prev) })
+                goto(mut ed, b)
+            }
+            return
+        }
+        if p.c == 0 {
+            if p.r == 0 { return }
+            let b = pos(p.r - 1, llen(ed, p.r - 1))
+            put(mut ed, b, p, "")
+            goto(mut ed, b)
+            return
+        }
+        let b = pv(l, p.c)
+        if ed.opts.expandtab && l.byte(b) == 32 && indent_end(l) >= p.c {
+            let sw = umax(ed.opts.shiftwidth, 1)
+            let x = vcol(ed, p)
+            let target = (x - 1) / sw * sw
+            while b > 0 && l.byte(b - 1) == 32 && vcol(ed, pos(p.r, b)) > target { b -= 1 }
+        }
+        put(mut ed, pos(p.r, b), p, "")
+        goto(mut ed, pos(p.r, b))
+        return
+    }
+    if k == terminal.KEY_DELETE {
+        put(mut ed, p, fwd1(ed, p), "")
+        return
+    }
+    if k == ctrl(119) {
+        if p.c == 0 { insert_edit(mut ed, terminal.KEY_BACKSPACE); return }
+        let b = p.c
+        while b > 0 && is_blank(cp_at(l, pv(l, b))) { b -= 1 }
+        if b > 0 { b = run_start(l, pv(l, b), false) }
+        put(mut ed, pos(p.r, b), p, "")
+        goto(mut ed, pos(p.r, b))
+        return
+    }
+    if k == ctrl(117) {
+        if p.c == 0 { insert_edit(mut ed, terminal.KEY_BACKSPACE); return }
+        let ind = indent_end(l)
+        let b = if p.c > ind { ind } else { 0 }
+        put(mut ed, pos(p.r, b), p, "")
+        goto(mut ed, pos(p.r, b))
+        return
+    }
+    if k == ctrl(116) || k == ctrl(100) || k == K_STAB {
+        let sw = umax(ed.opts.shiftwidth, 1)
+        let w = indent_w(ed, p.r)
+        let old = indent_end(l)
+        let nw = if k == ctrl(116) { (w / sw + 1) * sw } else { sat(w, 1) / sw * sw }
+        set_indent(mut ed, p.r, nw)
+        let now = fnb(ed, p.r)
+        goto(mut ed, pos(p.r, if p.c >= old { p.c - old + now } else { now }))
+        return
+    }
+    if k == terminal.KEY_TAB {
+        if ed.opts.expandtab {
+            let sw = umax(ed.opts.shiftwidth, 1)
+            type_text(mut ed, spaces(sw - vcol(ed, p) % sw))
+        } else {
+            type_text(mut ed, "\t")
+        }
+        return
+    }
+    if is_text(k) {
+        if ed.mode is .Replace {
+            ed.repl_stack.push(cp_at(l, p.c))
+            let e = edit(mut ed, p, after_ch(ed, p), chs(k))
+            goto(mut ed, e)
+            return
+        }
+        type_text(mut ed, chs(k))
+    }
+}
+
+// ---------- mouse and desktop ----------
+
+fn soft_cut(mut ed: Editor) {
+    let g = sel_region(ed)
+    let start = if g.kind is .Lines { pos(g.a.r, 0) } else { region_start(ed, g) }
+    exit_visual(mut ed)
+    ed.pend = Pending {}
+    if g.kind is .Lines {
+        let one: Vec<str> = [""]
+        replace_lines(mut ed, g.a.r, g.b.r, move one)
+    } else {
+        delete_region(mut ed, g)
+    }
+    ed.mode = .Insert
+    goto(mut ed, start)
+    enter_insert(mut ed, 1)
+}
+
+fn shift_nav(mut ed: Editor, k: u32) {
+    if ed.mode is .Command { return }
+    if !visual(ed) {
+        let soft = inserting(ed)
+        if soft {
+            let left = k == terminal.KEY_LEFT
+            let right = k == terminal.KEY_RIGHT
+            if (left && ed.col == 0) || (right && ed.col >= llen(ed, ed.row)) { return }
+            finish_block_insert(mut ed)
+            commit(mut ed)
+            ed.mode = .Normal
+            if left { ed.col = pv(ed.lines[ed.row], ed.col) }
+            clamp_cursor(mut ed)
+        }
+        enter_visual(mut ed, .Visual)
+        ed.soft_sel = soft
+        if k == terminal.KEY_RIGHT || k == terminal.KEY_LEFT {
+            ed.cur_keys = []
+            return
+        }
+    }
+    ed.pend = Pending {}
+    if k == terminal.KEY_PAGE_UP || k == terminal.KEY_PAGE_DOWN {
+        let _ = scroll_key(mut ed, k, 0)
+        return
+    }
+    do_motion(mut ed, Pending {}, k)
+}
+
+fn mouse_pos(ed: Editor, r: u64, x: u64) -> Pos {
+    let row = umin(r, last_row(ed))
+    pos(row, bcol(ed, row, x))
+}
+
+fn mouse_press(mut ed: Editor, r: u64, x: u64, clicks: u64, extend: bool, block: bool) {
+    begin_group(mut ed)
+    ed.pend = Pending {}
+    ed.status = ""
+    if ed.mode is .Command { close_cmd(mut ed, true) }
+    if ed.one_shot { ed.one_shot = false }
+    let p = mouse_pos(ed, r, x)
+    let soft = inserting(ed) || ed.soft_sel
+    if inserting(ed) && !extend && !block && clicks == 1 {
+        finish_block_insert(mut ed)
+        commit(mut ed)
+        ed.ins_keys = []
+        ed.ins_count = 1
+        goto(mut ed, p)
+        ed.group_before = cur(ed)
+        return
+    }
+    if inserting(ed) {
+        finish_block_insert(mut ed)
+        commit(mut ed)
+        ed.mode = .Normal
+        clamp_cursor(mut ed)
+    }
+    ed.cur_keys = []
+    if extend {
+        if !visual(ed) { enter_visual(mut ed, if block { .VBlock } else { .Visual }) }
+        ed.soft_sel = soft
+        goto(mut ed, p)
+        return
+    }
+    exit_visual(mut ed)
+    goto(mut ed, p)
+    if clicks == 2 && llen(ed, p.r) > 0 {
+        let (a, b) = word_bounds(ed.lines[ed.row], ed.col)
+        select_region(mut ed, chars_region(pos(ed.row, a), pos(ed.row, b)))
+        ed.soft_sel = soft
+    } else if clicks >= 3 {
+        enter_visual(mut ed, .VLine)
+        ed.soft_sel = soft
+    } else if block {
+        enter_visual(mut ed, .VBlock)
+        ed.soft_sel = soft
+    } else if soft {
+        ed.soft_sel = true
+    }
+}
+
+fn mouse_drag(mut ed: Editor, r: u64, x: u64) {
+    let p = mouse_pos(ed, r, x)
+    if !visual(ed) {
+        let soft = inserting(ed)
+        if p == cur(ed) { return }
+        if soft {
+            ed.mode = .Normal
+            clamp_cursor(mut ed)
+        }
+        enter_visual(mut ed, .Visual)
+        ed.soft_sel = soft
+        ed.cur_keys = []
+    }
+    goto(mut ed, p)
+    keep_visible(mut ed)
+}
+
+fn mouse_release(mut ed: Editor) {
+    if ed.soft_sel && !visual(ed) {
+        ed.soft_sel = false
+        enter_insert(mut ed, 1)
+    }
+}
+
+fn select_all(mut ed: Editor) {
+    leave_insert(mut ed)
+    exit_visual(mut ed)
+    ed.mode = .VLine
+    ed.anchor = pos(0, 0)
+    goto(mut ed, pos(last_row(ed), 0))
+}
+
+fn current_region(ed: Editor) -> Region {
+    if visual(ed) { sel_region(ed) } else { lines_region(ed.row, ed.row) }
+}
+
+fn do_copy(mut ed: Editor, cut: bool) {
+    let g = current_region(ed)
+    let t = region_text(ed, g)
+    store(mut ed, 43, t, g.kind, !cut)
+    let what = describe(g, t)
+    if !cut {
+        say(mut ed, "Copied ${what}")
+        return
+    }
+    begin_group(mut ed)
+    if ed.soft_sel && visual(ed) {
+        soft_cut(mut ed)
+    } else {
+        let was = inserting(ed)
+        leave_insert(mut ed)
+        exit_visual(mut ed)
+        delete_region(mut ed, g)
+        goto(mut ed, if g.kind is .Lines { pos(umin(g.a.r, last_row(ed)), 0) } else { g.a })
+        if was { enter_insert(mut ed, 1) }
+    }
+    commit(mut ed)
+    say(mut ed, "Cut ${what}")
+}
+
+/// Pastes clipboard content at the cursor, replacing any selection.
+fn do_paste(mut ed: Editor) {
+    let r = ed.clip.clone()
+    if r.text.len() == 0 && !(r.kind is .Lines) {
+        oops(mut ed, "Clipboard is empty")
+        return
+    }
+    begin_group(mut ed)
+    ed.pend = Pending {}
+    if ed.mode is .Command {
+        field_insert(mut ed.cmd, mut ed.cmd_at, r.text)
+        return
+    }
+    if ed.soft_sel && visual(ed) { soft_cut(mut ed) }
+    if inserting(ed) {
+        type_text(mut ed, clip_external(r))
+        commit(mut ed)
+        return
+    }
+    if visual(ed) {
+        vis_put(mut ed, 43, true)
+    } else if r.kind is .Chars {
+        let p = cur(ed)
+        let e = edit(mut ed, p, p, r.text)
+        goto(mut ed, e)
+    } else if r.kind is .Block {
+        put_reg(mut ed, r, false, 1, false)
+    } else if nlines(ed) == 1 && llen(ed, 0) == 0 {
+        replace_lines(mut ed, 0, 0, split_nl(r.text))
+        goto(mut ed, pos(0, 0))
+    } else {
+        put_reg(mut ed, r, true, 1, false)
+    }
+    commit(mut ed)
+    ed.changed = false
+    keep_visible(mut ed)
+}
+
+fn paste_event(mut ed: Editor, raw: str) {
+    let text = clean_paste(raw)
+    if text.len() == 0 { return }
+    match ed.panel {
+        .Find => find_paste(mut ed, text),
+        .Palette => {
+            ed.pal.push(text.replace("\n", " "))
+            ed.pal_at = 0
+        },
+        .None => {
+            if ed.mode is .Command {
+                field_insert(mut ed.cmd, mut ed.cmd_at, text)
+                return
+            }
+            clip_adopt(mut ed, text)
+            do_paste(mut ed)
+        },
+        _ => (),
+    }
+}
+
+fn desktop(mut ed: Editor, c: u32) {
+    if ed.panel is .Confirm || ed.confirm_sub { return }
+    if c == 115 { ed.action = .Save; return }
+    if c == 119 {
+        ed.panel = .None
+        leave_insert(mut ed)
+        ed.action = .Quit
+        return
+    }
+    if ed.panel is .Find {
+        if c == 118 { find_paste(mut ed, clip_external(ed.clip)); return }
+        if c == 99 {
+            let t = if ed.find.field == 0 { ed.find.text.clone() } else { ed.find.repl.clone() }
+            clip_write(mut ed, t, .Chars)
+            return
+        }
+        if c == 122 { editor_undo(mut ed); update_find(mut ed, false); return }
+        if c == 102 { focus_field(mut ed, 0); ed.find.fresh = true; return }
+        if c == 103 { find_step(mut ed, false); return }
+        return
+    }
+    if ed.panel is .Palette {
+        if c == 118 { paste_event(mut ed, ed.clip.text.clone()); return }
+        if c == 112 || c == 107 { ed.panel = .None }
+        return
+    }
+    ed.panel = .None
+    if ed.mode is .Command && c != 118 { close_cmd(mut ed, true) }
+    ed.pend = Pending {}
+    if c == 99 { do_copy(mut ed, false) } else if c == 120 { do_copy(mut ed, true) } else if c == 118 { do_paste(mut ed) } else if c == 97 { select_all(mut ed) } else if c == 122 {
+        leave_insert(mut ed)
+        exit_visual(mut ed)
+        editor_undo(mut ed)
+    } else if c == 90 {
+        leave_insert(mut ed)
+        exit_visual(mut ed)
+        editor_redo(mut ed)
+    } else if c == 102 { open_find(mut ed, false) } else if c == 112 || c == 107 { open_palette(mut ed) } else if c == 103 {
+        let back = ed.search_back
+        if search_target(mut ed, cur(ed), back, 1) is .Some(t) { goto(mut ed, t) }
+    }
+}
+
+fn leader(mut ed: Editor, k: u32) {
+    if k == 102 || k == 47 { open_find(mut ed, false) } else if k == 114 { open_find(mut ed, true) } else if k == 112 || k == 32 { open_palette(mut ed) } else if k == 121 { do_copy(mut ed, false) } else if k == 120 { do_copy(mut ed, true) } else if k == 80 { do_paste(mut ed) } else if k == 97 { select_all(mut ed) } else if k == 119 { ed.action = .Save } else if k == 113 { ed.action = .Quit } else if k == 117 { editor_undo(mut ed) } else if k == 110 { ed.opts.relative = !ed.opts.relative } else if k == 104 { ed.find.shown = false } else if ed.ui.md && k == 116 { ed.ui.md_req = 1 } else if ed.ui.md && k == 115 { ed.ui.md_req = 2 } else if ed.ui.md && k == 101 { ed.ui.md_req = 3 } else { ed.failed = true }
+}

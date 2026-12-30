@@ -1,0 +1,855 @@
+namespace files
+
+@derive(std.Eq)
+pub enum Msg {
+    KeepBoth,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    CancelClash,
+    Sort { col: u64 },
+    FilterAll,
+    FilterFolders,
+    FilterFiles,
+    FilterImages,
+    FilterDocs,
+    FilterPdf,
+    FilterSheet,
+    ToggleHidden,
+    GoUp,
+    GoHere,
+    ConfirmOpen,
+    CancelOpen,
+    Quit,
+    PeekPrev,
+    PeekNext,
+    ClosePeek,
+    OpenExternal,
+    SplitLocal,
+    AskYes,
+    AskNo,
+    Wake,
+}
+
+@derive(std.Eq)
+pub enum Pending {
+    Stay,
+    Open { path: str },
+    GoHere,
+    Quit,
+}
+
+pub struct State {
+    pub dir: str,
+    pub home: str,
+    pub folder: Vec<Entry>,
+    pub tree: Vec<Entry>,
+    pub tree_ready: bool,
+    pub tree_hidden: bool,
+    pub entries: Vec<Entry>,
+    pub visible: Vec<u64>,
+    pub search: tui.TextInputState,
+    pub table: tui.kit.TableState,
+    pub filter: Filter,
+    pub show_hidden: bool,
+    pub sort_col: u64,
+    pub sort_desc: bool,
+    pub error: str,
+    pub pending: Pending,
+    pub confirm_path: str,
+    pub confirm_name: str,
+    pub view_rows: u64,
+    pub icons: IconStyle = .Nerd,
+    /// Shared with Next for drags across splits; empty outside the native window.
+    pub token: str = "",
+    pub outbox: str = "",
+    pub drag: Drag = Drag {},
+    pub clash: Clash = Clash {},
+    pub renaming: Renaming = Renaming {},
+    /// Cmd replaces Ctrl for renaming and toggling the preview (Next on macOS).
+    pub cmd_rename: bool = false,
+    pub notice: str = "",
+    pub notice_bad: bool = false,
+    pub confirm_external: bool = false,
+    pub width: u64 = 0,
+    pub now: u64 = 0,
+    pub peek: Peek = Peek {},
+    pub click_path: str = "",
+    pub click_at: u64 = 0,
+    /// Click modifier for opening externally; 0 disables it.
+    pub ext_mod: u8 = 0,
+    /// File waiting to be handed to its desktop app.
+    pub launch: str = "",
+    pub net: Net = Net {},
+}
+
+pub fn State.blank(move dir: str, move home: str) -> State {
+    State {
+        dir,
+        home,
+        folder: [],
+        tree: [],
+        tree_ready: false,
+        tree_hidden: false,
+        entries: [],
+        visible: [],
+        search: tui.TextInputState.single_line(),
+        table: tui.kit.TableState.new(),
+        filter: .All,
+        show_hidden: false,
+        sort_col: 0,
+        sort_desc: false,
+        error: "",
+        pending: .Stay,
+        confirm_path: "",
+        confirm_name: "",
+        view_rows: 12,
+    }
+}
+
+pub fn refresh(mut s: State) needs { std.sys.Fs } {
+    s.error = ""
+    s.notice = ""
+    s.tree = []
+    s.tree_ready = false
+    if on_remote(s) {
+        net_refresh(mut s)
+        return
+    }
+    match try { load_dir(s.dir)? } catch {
+        std.sys.IoError { .. } => {
+            s.folder = []
+            s.entries = []
+            s.visible = []
+            s.error = "Cannot read this folder"
+            return
+        },
+    } {
+        entries => {
+            s.folder = entries.clone()
+            s.entries = entries
+        },
+    }
+    apply_view(mut s)
+}
+
+fn ensure_tree(mut s: State) needs { std.sys.Fs } {
+    if s.tree_ready && s.tree_hidden == s.show_hidden { return }
+    s.tree = load_tree(s.dir, s.show_hidden)
+    s.tree_ready = true
+    s.tree_hidden = s.show_hidden
+}
+
+pub fn apply_view(mut s: State) needs { std.sys.Fs } {
+    let query = s.search.text()
+    if query.len() == 0 {
+        s.entries = s.folder.clone()
+        s.visible = visible_indices(s.entries, "", s.filter, s.show_hidden, s.sort_col, s.sort_desc)
+    } else if on_remote(s) {
+        net_search(mut s, query)
+        s.visible = visible_indices(s.entries, "", s.filter, true, s.sort_col, s.sort_desc)
+    } else {
+        ensure_tree(mut s)
+        s.entries = search_hits(s.tree, query)
+        s.visible = visible_indices(s.entries, "", s.filter, true, s.sort_col, s.sort_desc)
+    }
+    s.table.clamp(s.visible.len(), s.view_rows)
+}
+
+fn selected_entry(s: State) -> Option<Entry> {
+    if s.visible.len() == 0 { return .None }
+    let i = if s.table.selected >= s.visible.len() { s.visible.len() - 1 } else { s.table.selected }
+    .Some(s.entries[s.visible[i]].clone())
+}
+
+fn row_span(n: u64) -> u16 {
+    if n > 65535 { 65535 } else { n.to_u16() }
+}
+
+fn scroll_offset_y(s: State) -> u32 {
+    if s.table.offset > 4294967295 { 4294967295 } else { s.table.offset.to_u32() }
+}
+
+fn keep_selection_visible(mut s: State) {
+    if s.visible.len() == 0 {
+        s.table.selected = 0
+        s.table.offset = 0
+        return
+    }
+    let last_row = s.visible.len() - 1
+    if s.table.selected > last_row { s.table.selected = last_row }
+    let view_rows = if s.view_rows == 0 { 1 } else { s.view_rows }
+    let max_off = if s.visible.len() > view_rows { s.visible.len() - view_rows } else { 0 }
+    if s.table.offset > max_off { s.table.offset = max_off }
+    if s.table.selected < s.table.offset { s.table.selected = s.table.offset }
+    let last_visible = s.table.offset + view_rows - 1
+    if s.table.selected > last_visible { s.table.selected = last_visible }
+}
+
+fn scroll_visible(mut s: State, down: bool) -> bool {
+    let old_off = s.table.offset
+    let old_sel = s.table.selected
+    let view_rows = if s.view_rows == 0 { 1 } else { s.view_rows }
+    if s.visible.len() <= view_rows { return false }
+    let max_off = s.visible.len() - view_rows
+    if down {
+        if s.table.offset < max_off { s.table.offset += 1 }
+    } else if s.table.offset > 0 {
+        s.table.offset -= 1
+    }
+    keep_selection_visible(mut s)
+    s.table.offset != old_off || s.table.selected != old_sel
+}
+
+fn clear_confirm(mut s: State) {
+    s.confirm_path = ""
+    s.confirm_name = ""
+    s.confirm_external = false
+}
+
+pub fn open_selected(mut s: State) needs { std.sys.Fs } {
+    let .Some(entry) = selected_entry(s) else { return }
+    if entry.is_dir {
+        s.dir = entry.path.clone()
+        s.search.clear()
+        s.table = tui.kit.TableState.new()
+        clear_confirm(mut s)
+        refresh(mut s)
+        return
+    }
+    if on_remote(s) {
+        s.net.want_probe = entry.path.clone()
+        s.net.probe_name = entry.name.clone()
+        return
+    }
+    match open_ask(entry.path) {
+        .Open => {
+            clear_confirm(mut s)
+            s.error = ""
+            s.pending = .Open { path: entry.path.clone() }
+        },
+        .Confirm => {
+            s.error = ""
+            s.confirm_path = entry.path.clone()
+            s.confirm_name = entry.name.clone()
+        },
+        .Refuse => {
+            clear_confirm(mut s)
+            s.error = "Cannot open this binary file"
+        },
+    }
+}
+
+pub fn go_up(mut s: State) needs { std.sys.Fs } {
+    let parent = parent_path(s.dir)
+    if parent == s.dir { return }
+    s.dir = parent
+    s.search.clear()
+    s.table = tui.kit.TableState.new()
+    refresh(mut s)
+}
+
+fn filter_label(filter: Filter) -> str {
+    match filter {
+        .All => "All",
+        .Folders => "Folders",
+        .Files => "Files",
+        .Images => "Images",
+        .Docs => "Docs",
+        .Pdf => "PDF",
+        .Sheet => "Sheet",
+    }
+}
+
+fn sort_title(title: str, col: u64, s: State) -> str {
+    if s.sort_col != col { return title.clone() }
+    if s.sort_desc { "${title} ↓" } else { "${title} ↑" }
+}
+
+fn columns() -> Vec<tui.kit.TableCol> {
+    [
+        tui.kit.TableCol { title: "Name", width: .Fill },
+        tui.kit.TableCol { title: "Kind", width: .fixed(8) },
+        tui.kit.TableCol { title: "Size", width: .fixed(10), align: .End },
+        tui.kit.TableCol { title: "Modified", width: .fixed(14) },
+    ]
+}
+
+/// Narrow splits drop side columns so names stay readable.
+fn column_shown(col: u64, width: u16) -> bool {
+    match col {
+        1 => width >= 72,
+        2 => width >= 44,
+        3 => width >= 60,
+        _ => true,
+    }
+}
+
+fn draw_icon(mut v: tui.View<Msg>, i: Icon, style: IconStyle) {
+    if style is .Off { return }
+    // Emoji fill both cells, so they need one more for spacing.
+    let cells: u16 = if style is .Emoji { 3 } else { 2 }
+    v.box(width: .fixed(cells), min_width: cells, height: .fixed(1)) { mut v =>
+        v.text(icon_text(i, style), width: .fixed(2), height: .fixed(1), foreground: icon_color(i))
+    }
+}
+
+/// Drops the less needed hints in narrow splits so the rest stay readable.
+/// `peek_key` is empty when the side preview cannot be shown.
+fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: str) -> Vec<tui.kit.KeyHint> {
+    let hints: Vec<tui.kit.KeyHint> = []
+    if peeking {
+        hints.push(tui.kit.KeyHint { key: "↵", label: "open" })
+        hints.push(tui.kit.KeyHint { key: external_hint(ext), label: "open in app" })
+        hints.push(tui.kit.KeyHint { key: "pgup/pgdn", label: "scroll" })
+        hints.push(tui.kit.KeyHint { key: "drag │", label: "resize" })
+        let close = if width >= 104 { "${peek_key}/esc" } else { "esc" }
+        hints.push(tui.kit.KeyHint { key: close, label: "close preview" })
+        return hints
+    }
+    let can_peek = peek_key.len() > 0
+    // The preview hint takes the place of less needed ones until there is room for all.
+    let roomy = !can_peek || width >= 136
+    if width >= 52 && roomy { hints.push(tui.kit.KeyHint { key: "type", label: "search" }) }
+    if width >= 80 && ext == 0 && roomy { hints.push(tui.kit.KeyHint { key: "↑↓", label: "move" }) }
+    hints.push(tui.kit.KeyHint { key: "↵/→", label: "in" })
+    if width >= 60 { hints.push(tui.kit.KeyHint { key: "←/⌫", label: "up" }) }
+    if can_peek { hints.push(tui.kit.KeyHint { key: peek_key.clone(), label: "preview" }) }
+    if ext != 0 && width >= 70 && (!can_peek || width >= 122) { hints.push(tui.kit.KeyHint { key: external_hint(ext), label: "open in app" }) }
+    hints.push(tui.kit.KeyHint { key: "drag", label: "move item" })
+    if width >= 64 { hints.push(tui.kit.KeyHint { key: rename_hint(cmd_rename), label: "rename" }) }
+    if width >= 40 { hints.push(tui.kit.KeyHint { key: "g", label: "go here" }) }
+    if width >= (if can_peek { 96u16 } else { 70u16 }) { hints.push(tui.kit.KeyHint { key: "esc", label: "quit" }) }
+    if width >= (if can_peek { 150u16 } else if ext != 0 { 110u16 } else { 92u16 }) { hints.push(tui.kit.KeyHint { key: "wheel", label: "scroll" }) }
+    hints
+}
+
+/// Shows the dragged item beside the pointer when Next is not drawing it.
+fn draw_drag_label(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
+    if s.token.len() > 0 || s.drag.src.len() == 0 || width < 16 || rows < 4 { return }
+    let th = v.theme()
+    let verb = transfer_verb(s.drag.op)
+    let icon_w: u64 = match s.icons {
+        .Nerd => 2,
+        .Emoji => 3,
+        .Off => 0,
+    }
+    let fixed = icon_w + verb.len() + 3
+    let room = width.to_u64() - fixed
+    let name = ui.tokens.fit(terminal.sanitize(folder_name(s.drag.src, "")), if room > 32 { 32 } else { room }, .Middle)
+    let label = "${verb} ${name}"
+    let w = fixed + std.text.str_width(name)
+    let x = if s.drag.col + 2 + w <= width.to_u64() { s.drag.col + 2 } else { width.to_u64() - w }
+    let y = if s.drag.row + 3 < rows.to_u64() { s.drag.row + 1 } else if s.drag.row > 0 { s.drag.row - 1 } else { 0 }
+    let bg = ui.tokens.PackedColor.hex(0x3A3F4B)
+    v.overlay("drag_label", tui.Overlay {
+        anchor: .Absolute, offset_x: x.to_i16(), offset_y: y.to_i16(),
+        width: .fixed(w.to_u16()), height: .fixed(1), background: bg,
+        backdrop: false, trap_focus: false,
+    }) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1), background: bg) { mut v =>
+            draw_icon(mut v, s.drag.icon, s.icons)
+            v.text(label, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+        }
+    }
+}
+
+/// A click target that leaves keyboard focus in the search box.
+fn bar_button(mut v: tui.View<Msg>, label: str, gap: str, ink: ui.tokens.PackedColor, move msg: Msg) {
+    let th = v.theme()
+    v.text(gap, .{})
+    v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: ink, background: th.selected)
+    v.on_click(msg)
+}
+
+/// A filter that only answers clicks. A focusable `v.button` would keep keyboard
+/// focus after a click and take the next Enter away from the list.
+fn filter_button(mut v: tui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let th = v.theme()
+    v.row_keyed(key, height: .fixed(1), padding: .x(1), selected: active) { mut v =>
+        v.text(label, height: .fixed(1), foreground: th.text.foreground, bold: active)
+    }
+    v.on_click(msg)
+}
+
+fn step_filter(filter: Filter, back: bool) -> Filter {
+    let order: Vec<Filter> = [.All, .Folders, .Files, .Images, .Docs, .Pdf, .Sheet]
+    for i in 0..order.len() {
+        if order[i] == filter {
+            return order[(i + if back { order.len() - 1 } else { 1 }) % order.len()]
+        }
+    }
+    .All
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
+    let chrome = 8u16
+    let rows = v.height()
+    let width = v.width()
+    s.view_rows = if rows > chrome { (rows - chrome).to_u64() } else { 1 }
+    s.table.clamp(s.visible.len(), s.view_rows)
+    size_peek(mut s, width.to_u64())
+    let th = v.theme()
+    let dragging = s.drag.src.len() > 0
+    let renaming = s.renaming.path.len() > 0
+    let style = s.icons
+    let drop_bg = ui.tokens.PackedColor.hex(0x2F5D8A)
+    let into_here = dragging && s.drag.remote && s.drag.dest.len() > 0 && s.drag.target is .None
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { mut v =>
+        v.row_keyed("path", width: .Fill, height: .fixed(1), padding: .x(1), background: if s.drag.on_path || into_here { drop_bg } else { th.raised }) { mut v =>
+            v.text(bar_title(s), foreground: if on_remote(s) { th.ok.foreground } else { th.accent.foreground }, bold: true)
+            v.text("  ", .{})
+            draw_icon(mut v, ic(0xF0770, C_SKY, E_OPEN), s.icons)
+            if s.token.len() > 0 && width >= 24 {
+                v.text_untrusted(shown_path(s), width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground)
+                if width >= 56 { v.text(" ${s.visible.len()} items", foreground: th.quiet.foreground) }
+                let nerd = s.icons is .Nerd
+                let right = if nerd { std.text.from_scalar(0xF0BCC) } else { "◫" }
+                let down = if nerd { std.text.from_scalar(0xF0BCB) } else { "⊟" }
+                let close = if nerd { std.text.from_scalar(0xF0156) } else { "✕" }
+                let words = width >= (if on_remote(s) { 80u16 } else { 72u16 })
+                let gap = if width >= 32 { "  " } else { " " }
+                if on_remote(s) && width >= 40 { bar_button(mut v, "Local", gap, th.text.foreground, .SplitLocal) }
+                bar_button(mut v, if words { "${right} Split right" } else { right }, gap, th.text.foreground, .SplitRight)
+                bar_button(mut v, if words { "${down} Split down" } else { down }, gap, th.text.foreground, .SplitDown)
+                bar_button(mut v, close, gap, th.danger.foreground, .ClosePane)
+            } else {
+                v.text_untrusted(shown_path(s), foreground: th.text.foreground)
+                v.spacer(.Fill, .fixed(1))
+                v.text("${s.visible.len()} items", foreground: th.quiet.foreground)
+            }
+        }
+        tui.text_input_themed(mut v, "search", mut s.search, "Search names", height: .Hug, width: .Fill, border: .Rounded, padding: .x(1), disabled: renaming)
+        v.row_keyed("filters", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.sunken) { mut v =>
+            filter_button(mut v, "all", "All", s.filter is .All, .FilterAll)
+            filter_button(mut v, "folders", "Folders", s.filter is .Folders, .FilterFolders)
+            filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
+            filter_button(mut v, "images", "Images", s.filter is .Images, .FilterImages)
+            filter_button(mut v, "docs", "Docs", s.filter is .Docs, .FilterDocs)
+            filter_button(mut v, "pdf", "PDF", s.filter is .Pdf, .FilterPdf)
+            filter_button(mut v, "sheet", "Sheet", s.filter is .Sheet, .FilterSheet)
+            v.spacer(.Fill, .fixed(1))
+            filter_button(mut v, "hidden", if s.show_hidden { "Hidden on" } else { "Hidden off" }, s.show_hidden, .ToggleHidden)
+            v.text("  ${filter_label(s.filter)}", foreground: th.quiet.foreground)
+        }
+        let lw = list_width(s).to_u16()
+        v.row_keyed("split", width: .Fill, height: .Fill) { mut v =>
+            v.col_keyed("left", width: .fixed(lw), height: .Fill) { mut v =>
+                let cols = columns()
+                v.row_keyed("hdr", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { mut v =>
+                    for c in 0..cols.len() {
+                        if !column_shown(c, lw) { continue }
+                        v.text(sort_title(cols[c].title, c, s), width: cols[c].width, height: .fixed(1), foreground: th.accent.foreground, bold: true, align: cols[c].align)
+                        v.on_click(.Sort { col: c })
+                    }
+                }
+                let bounds = s.table.visible_bounds(s.visible.len(), s.view_rows)
+                v.scroll("list", width: .Fill, height: .Fill, offset_y: scroll_offset_y(s), background: if into_here { ui.tokens.PackedColor.hex(0x1B2C3F) } else { th.base }) { mut v =>
+                    if s.error.len() > 0 {
+                        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+                            v.text(s.error, foreground: th.danger.foreground)
+                        }
+                    } else if s.visible.len() == 0 {
+                        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+                            v.text("No matching items", foreground: th.quiet.foreground)
+                        }
+                    } else {
+                        if bounds.0 > 0 {
+                            v.box_keyed("above", width: .Fill, height: .fixed(row_span(bounds.0))) { mut v => }
+                        }
+                        for row in bounds.0..bounds.1 {
+                            let entry = s.entries[s.visible[row]]
+                            let is_target = dragging && s.drag.target == .Some(row)
+                            let is_source = dragging && entry.path == s.drag.src && same_machine(s.drag.from, s.net.at)
+                            let selected = !dragging && row == s.table.selected
+                            let bg = if is_target { drop_bg } else { ui.tokens.PackedColor.default() }
+                            v.indexed(row) { mut v =>
+                                v.row_keyed("tr", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: selected, background: bg) { mut v =>
+                                    v.row(width: .Fill, height: .fixed(1)) { mut v =>
+                                        draw_icon(mut v, if is_target { open_folder_icon() } else { icon_for(entry) }, s.icons)
+                                        if renaming && entry.path == s.renaming.path {
+                                            let icon_w: u16 = match style {
+                                                .Nerd => 2,
+                                                .Emoji => 3,
+                                                .Off => 0,
+                                            }
+                                            // Leave a cell for the scrollbar.
+                                            let room: u16 = if lw > icon_w + 4 { lw - icon_w - 3 } else { 1 }
+                                            s.renaming.input.sync_scroll(room, 1)
+                                            tui.text_input_themed(mut v, "rename", mut s.renaming.input, "New name", width: .Fill, height: .fixed(1), background: ui.tokens.PackedColor.hex(0x24405F))
+                                        } else {
+                                            v.text_untrusted(if entry.is_dir { "${entry.name}/" } else { entry.name.clone() }, width: .Fill, height: .fixed(1), foreground: if is_target { th.title.foreground } else if entry.is_dir { th.accent.foreground } else { th.text.foreground }, bold: is_target, dim: is_source)
+                                        }
+                                    }
+                                    // The name being edited gets the whole row.
+                                    let side: u16 = if renaming && entry.path == s.renaming.path { 0 } else { lw }
+                                    if column_shown(1, side) { tui.kit.table_cell(mut v, kind_label(entry.kind), cols[1], th.quiet.foreground, th.quiet.attributes) }
+                                    if column_shown(2, side) { tui.kit.table_cell(mut v, format_size(entry.size, entry.is_dir), cols[2], th.quiet.foreground, th.quiet.attributes) }
+                                    if column_shown(3, side) { tui.kit.table_cell(mut v, format_modified(entry.modified_ns), cols[3], th.quiet.foreground, th.quiet.attributes) }
+                                }
+                            }
+                        }
+                        let below = s.visible.len() - bounds.1
+                        if below > 0 {
+                            v.box_keyed("below", width: .Fill, height: .fixed(row_span(below))) { mut v => }
+                        }
+                    }
+                }
+            }
+            if peek_shown(s) { draw_peek(s, mut v) }
+        }
+        if renaming {
+            let bad = s.renaming.problem.len() > 0
+            v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
+                v.text_untrusted(if bad { s.renaming.problem.clone() } else { "Renaming ${folder_name(s.renaming.path, "")}" }, foreground: if bad { th.danger.foreground } else { th.text.foreground }, bold: bad)
+            }
+            tui.kit.key_hints(mut v, "hints", [
+                tui.kit.KeyHint { key: "↵", label: "save" },
+                tui.kit.KeyHint { key: "esc", label: "cancel" },
+                tui.kit.KeyHint { key: "ctrl+u", label: "erase before cursor" },
+            ])
+        } else if dragging {
+            tui.kit.status_bar(mut v, "status", terminal.sanitize(drag_status(s)), "")
+            tui.kit.key_hints(mut v, "hints", [
+                tui.kit.KeyHint { key: "release", label: "drop" },
+                tui.kit.KeyHint { key: "⌥/ctrl", label: "copy" },
+                tui.kit.KeyHint { key: "esc", label: "cancel" },
+            ])
+        } else if s.net.progress.len() > 0 && s.notice.len() == 0 {
+            v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
+                v.text_untrusted(s.net.progress, foreground: th.accent.foreground, bold: true)
+            }
+            tui.kit.key_hints(mut v, "hints", [tui.kit.KeyHint { key: "esc", label: "cancel" }])
+        } else {
+            if s.notice.len() > 0 {
+                v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
+                    v.text_untrusted(s.notice, foreground: if s.notice_bad { th.danger.foreground } else { th.ok.foreground }, bold: true)
+                }
+            } else {
+                let left = if s.error.len() > 0 { s.error.clone() } else { terminal.sanitize(shown_path(s)) }
+                tui.kit.status_bar(mut v, "status", left, if on_remote(s) { "over SSH" } else { "in this terminal" })
+            }
+            if s.peek.resizing {
+                tui.kit.key_hints(mut v, "hints", [
+                    tui.kit.KeyHint { key: "drag", label: "resize preview" },
+                    tui.kit.KeyHint { key: "double-click", label: "reset" },
+                    tui.kit.KeyHint { key: "shift+←/→", label: "resize with keys" },
+                ])
+            } else {
+                let peek_key = if peek_fits(s) { peek_hint(s.cmd_rename, s.search.text().len() > 0) } else { "" }
+                tui.kit.key_hints(mut v, "hints", browse_hints(width, s.ext_mod, peek_shown(s), s.cmd_rename, peek_key))
+            }
+        }
+        draw_drag_label(s, mut v, width, rows)
+        draw_ask(s, mut v)
+        if s.clash.src.len() > 0 {
+            let name = terminal.sanitize(folder_name(s.clash.src, ""))
+            let dir = terminal.sanitize(folder_name(s.clash.dir, s.home))
+            tui.kit.confirm_dialog(
+                mut v,
+                "clash",
+                "Name already taken",
+                "${dir} already has an item named ${name}. Keep both by numbering the new one?",
+                .KeepBoth,
+                .CancelClash,
+                ok_label: "Keep both",
+            )
+        }
+        if s.confirm_path.len() > 0 {
+            tui.kit.confirm_dialog(
+                mut v,
+                "exec",
+                if s.confirm_external { "Open in external app?" } else { "Open executable?" },
+                if s.confirm_external { "Open ${terminal.sanitize(s.confirm_name)}? Opening this file outside the terminal may run it." } else { "Open ${s.confirm_name}? This file is executable." },
+                .ConfirmOpen,
+                .CancelOpen,
+            )
+        }
+    }
+}
+
+fn key_event(ev: terminal.Event) -> Option<tui.KeyEvent> {
+    if ev is .Key { code, mods, kind, .. } {
+        .Some(tui.KeyEvent { code, mods, kind })
+    } else {
+        .None
+    }
+}
+
+pub fn on_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
+    let act = handle_msg(mut s, move msg)
+    if !(act is .Quit) { follow_peek(mut s) }
+    act
+}
+
+fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
+    if msg is .Wake { return if s.pending is .Stay { .Redraw } else { .Quit } }
+    // Clicking another control abandons the edit.
+    if s.renaming.path.len() > 0 { end_rename(mut s) }
+    match move msg {
+        .Wake => .None,
+        .AskYes => { settle_ask(mut s, true); .Redraw },
+        .AskNo => { settle_ask(mut s, false); .Redraw },
+        .SplitLocal => {
+            if s.drag.src.len() == 0 { send_wire(mut s, "op=split;side=right;local=1;path=2f") }
+            .None
+        },
+        .SplitRight => {
+            request_split(mut s, false)
+            .None
+        },
+        .SplitDown => {
+            request_split(mut s, true)
+            .None
+        },
+        .ClosePane => {
+            request_close(mut s)
+            .None
+        },
+        .KeepBoth => {
+            settle_clash(mut s, true)
+            .Redraw
+        },
+        .CancelClash => {
+            settle_clash(mut s, false)
+            .Redraw
+        },
+        .Sort { col } => {
+            if s.sort_col == col { s.sort_desc = !s.sort_desc } else {
+                s.sort_col = col
+                s.sort_desc = col != 0
+            }
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterAll => {
+            s.filter = .All
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterFolders => {
+            s.filter = .Folders
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterFiles => {
+            s.filter = .Files
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterImages => {
+            s.filter = .Images
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterDocs => {
+            s.filter = .Docs
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterPdf => {
+            s.filter = .Pdf
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterSheet => {
+            s.filter = .Sheet
+            apply_view(mut s)
+            .Redraw
+        },
+        .ToggleHidden => {
+            s.show_hidden = !s.show_hidden
+            apply_view(mut s)
+            .Redraw
+        },
+        .GoUp => {
+            go_up(mut s)
+            .Redraw
+        },
+        .GoHere => leave_view(mut s, true),
+        .ConfirmOpen => accept_confirm(mut s),
+        .PeekPrev => { let _ = turn_peek(mut s, false); .Redraw },
+        .PeekNext => { let _ = turn_peek(mut s, true); .Redraw },
+        .ClosePeek => { close_peek(mut s); .Redraw },
+        .OpenExternal => { open_external(mut s); .Redraw },
+        .CancelOpen => {
+            clear_confirm(mut s)
+            .Redraw
+        },
+        .Quit => leave_view(mut s, false),
+    }
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    let act = handle_event(mut s, ev, rx)
+    if !(act is .Quit) { follow_peek(mut s) }
+    act
+}
+
+fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Paste { span } {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end > rx.len() { return .None }
+        let text = std.text.from_utf8_lossy(rx[start..end])
+        if !on_wire(mut s, text) {
+            if s.renaming.path.len() == 0 { return .None }
+            if s.renaming.input.paste(text.trim()) { s.renaming.problem = "" }
+            return .Redraw
+        }
+        return if s.pending is .Quit { .Quit } else { .Redraw }
+    }
+    if !(s.net.ask is .None) { return ask_key(mut s, ev) }
+    if s.renaming.path.len() > 0 {
+        if ev is .Mouse { kind, row, .. } && kind == terminal.MOUSE_PRESS && list_row_at(s, row.to_u64()) != .Some(s.table.selected) {
+            end_rename(mut s)
+            return .Redraw
+        }
+        return rename_key(mut s, ev)
+    }
+    if s.clash.src.len() > 0 {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            settle_clash(mut s, false)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            settle_clash(mut s, true)
+            return .Redraw
+        }
+        return .None
+    }
+    if s.drag.src.len() > 0 {
+        if ev is .Key { .. } {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                cancel_drag(mut s)
+                return .Redraw
+            }
+            return .None
+        }
+    }
+    if ev is .Key { kind, .. } && kind != terminal.KEY_RELEASE && s.notice.len() > 0 {
+        s.notice = ""
+        let act = on_input(mut s, ev)
+        return if act is .None { .Redraw } else { act }
+    }
+    on_input(mut s, ev)
+}
+
+fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if s.confirm_path.len() > 0 {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            clear_confirm(mut s)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            return accept_confirm(mut s)
+        }
+        return .None
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        if net_escape(mut s) { return .Redraw }
+        if s.search.text().len() > 0 {
+            s.search.clear()
+            apply_view(mut s)
+            return .Redraw
+        }
+        if peek_shown(s) {
+            close_peek(mut s)
+            return .Redraw
+        }
+        return leave_view(mut s, false)
+    }
+    if is_external_key(ev, s.ext_mod) {
+        open_external(mut s)
+        return .Redraw
+    }
+    if is_peek_key(s, ev) {
+        // Holding the key down should not flicker the pane.
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        toggle_peek(mut s)
+        return .Redraw
+    }
+    if peek_shown(s) {
+        if tui.matches_chord(tui.chord(terminal.KEY_LEFT, terminal.MOD_SHIFT), ev) { nudge_split(mut s, false); return .Redraw }
+        if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, terminal.MOD_SHIFT), ev) { nudge_split(mut s, true); return .Redraw }
+        let step = std.num.max(s.peek.rows, 2) - 1
+        if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) { scroll_peek(mut s, true, step); return .Redraw }
+        if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) { scroll_peek(mut s, false, step); return .Redraw }
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        open_selected(mut s)
+        return if s.pending is .Open { .. } { .Quit } else { .Redraw }
+    }
+    if is_rename_key(ev, s.cmd_rename) {
+        start_rename(mut s)
+        return .Redraw
+    }
+    let back = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
+    if back || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.filter = step_filter(s.filter, back)
+        apply_view(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) && s.search.text().len() == 0 {
+        go_up(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) {
+        go_up(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
+        open_selected(mut s)
+        return if s.pending is .Open { .. } { .Quit } else { .Redraw }
+    }
+    if ev is .Mouse { kind, button, col, row, mods, .. } {
+        if over_peek(s, col.to_u64()) && s.drag.src.len() == 0 {
+            let side = (mods & terminal.MOD_SHIFT) != 0 && s.peek.kind is .Table
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                let down = kind == terminal.MOUSE_SCROLL_DOWN
+                if side { pan_peek(mut s, down) } else { scroll_peek(mut s, down, 3) }
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT {
+                pan_peek(mut s, kind == terminal.MOUSE_SCROLL_RIGHT)
+                return .Redraw
+            }
+        }
+        if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+            if !scroll_visible(mut s, kind == terminal.MOUSE_SCROLL_DOWN) { return .None }
+            if s.drag.src.len() > 0 && !s.drag.away {
+                let (c, r) = (s.drag.col, s.drag.row)
+                aim(mut s, c, r)
+            }
+            return .Redraw
+        }
+        return on_mouse(mut s, kind, button, col.to_u64(), row.to_u64(), mods)
+    }
+    if s.search.text().len() == 0 {
+        if tui.matches_chord(tui.chord('q', 0), ev) { return leave_view(mut s, false) }
+        if tui.matches_chord(tui.chord('g', 0), ev) { return leave_view(mut s, true) }
+        if tui.matches_chord(tui.chord('.', 0), ev) {
+            s.show_hidden = !s.show_hidden
+            apply_view(mut s)
+            return .Redraw
+        }
+    }
+    let .Some(key) = key_event(ev) else {
+        if s.table.handle_key(ev, s.visible.len(), s.view_rows) { return .Redraw }
+        return .None
+    }
+    match s.search.handle_key(key) {
+        .Changed => {
+            apply_view(mut s)
+            .Redraw
+        },
+        .Submit => {
+            open_selected(mut s)
+            if s.pending is .Open { .. } { .Quit } else { .Redraw }
+        },
+        .Cancel => .None,
+        .None => {
+            if s.table.handle_key(ev, s.visible.len(), s.view_rows) { .Redraw } else { .None }
+        },
+    }
+}

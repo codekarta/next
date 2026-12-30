@@ -1,0 +1,359 @@
+namespace files
+
+// A thin layer over the system `ssh`. The wrapper prepares arguments that share
+// the connection, records the session, and tells Next about it. `.zshrc` runs
+// the real `ssh` so signals and job control behave as usual.
+
+/// One live SSH session, stored in a private folder while `ssh` runs.
+@derive(std.Eq, std.Json)
+pub struct Session {
+    pub id: str = "",
+    /// What the user typed, such as `me@host`.
+    pub dest: str = "",
+    /// Resolved `user@hostname:port`; two sessions with the same host are one machine.
+    pub host: str = "",
+    pub socket: str = "",
+    pub owned: bool = true,
+    pub opts: Vec<str> = [],
+    /// The local folder `ssh` was started from.
+    pub cwd: str = "",
+    /// Set by tests: run `program` directly as the SFTP server and use the local shell.
+    pub direct: str = "",
+}
+
+pub fn Session.is_remote(s: Session) -> bool { s.id.len() > 0 }
+
+pub fn same_machine(a: Session, b: Session) -> bool { a.host == b.host }
+
+pub struct SshArgs {
+    pub ok: bool = false,
+    pub dest: str = "",
+    /// Options worth repeating on a second channel.
+    pub opts: Vec<str> = [],
+    /// The user's arguments with a trailing `--` removed.
+    pub args: Vec<str> = [],
+    /// A command follows the destination.
+    pub has_command: bool = false,
+}
+
+fn byte_in(set: str, b: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+/// Reads `ssh` arguments. `ok` is false unless this is a plain interactive login.
+pub fn parse_ssh_args(args: Vec<str>) -> SshArgs { read_ssh_args(args, false) }
+
+/// Reads `ssh` arguments for naming the tab. A remote command is allowed here.
+pub fn parse_ssh_target(args: Vec<str>) -> SshArgs { read_ssh_args(args, true) }
+
+fn read_ssh_args(args: Vec<str>, allow_command: bool) -> SshArgs {
+    let out = SshArgs {}
+    let i = 0u64
+    let ended = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !ended && a == "--" {
+            ended = true
+            continue
+        }
+        if !ended && a.len() > 1 && a.byte(0) == '-' {
+            out.args.push(a.clone())
+            let j = 1u64
+            while j < a.len() {
+                let f = a.byte(j)
+                j += 1
+                if byte_in("1246AaCgKkMqtvXxYy", f) { continue }
+                if !byte_in("BbcDEeFIiJLlmOopPQRSwW", f) { return SshArgs {} }
+                if byte_in("OQW", f) { return SshArgs {} }
+                let value = ""
+                if j < a.len() {
+                    value = a[j..a.len()].clone()
+                } else {
+                    if i >= args.len() { return SshArgs {} }
+                    value = args[i].clone()
+                    i += 1
+                    out.args.push(value.clone())
+                }
+                // The shared connection already carries proxies and keys.
+                if byte_in("FlpP", f) {
+                    let flag = std.bytes.Bytes.new()
+                    flag.push_byte('-')
+                    flag.push_byte(f)
+                    out.opts.push(flag.to_str() ?? "")
+                    out.opts.push(value)
+                }
+                break
+            }
+            continue
+        }
+        if out.dest.len() > 0 {
+            if !allow_command { return SshArgs {} }
+            out.has_command = true
+            break
+        }
+        out.dest = a.clone()
+        out.args.push(a)
+    }
+    out.ok = out.dest.len() > 0 && out.dest.byte(0) != '-'
+    out
+}
+
+/// The value of `key` in `ssh -G` output.
+pub fn ssh_config_value(config: str, key: str) -> str {
+    let prefix = "${key} "
+    for line in config.lines() {
+        if line.starts_with(prefix) { return line[prefix.len()..line.len()].clone() }
+    }
+    ""
+}
+
+fn config_set(config: str, key: str, usual: str) -> bool {
+    let v = ssh_config_value(config, key)
+    v.len() > 0 && v != usual && v != "none"
+}
+
+pub fn ssh_config_interactive(config: str) -> bool {
+    if ssh_config_value(config, "hostname").len() == 0 { return false }
+    if config_set(config, "remotecommand", "none") { return false }
+    if config_set(config, "sessiontype", "default") { return false }
+    if config_set(config, "forkafterauthentication", "no") { return false }
+    if config_set(config, "stdinnull", "no") { return false }
+    let tty = ssh_config_value(config, "requesttty")
+    tty != "false" && tty != "no"
+}
+
+/// Whether `ssh` will open an interactive terminal, even with a remote command.
+pub fn ssh_config_has_tty(config: str, has_command: bool) -> bool {
+    if ssh_config_value(config, "hostname").len() == 0 { return false }
+    if config_set(config, "sessiontype", "default") { return false }
+    if config_set(config, "forkafterauthentication", "no") { return false }
+    if config_set(config, "stdinnull", "no") { return false }
+    let tty = ssh_config_value(config, "requesttty")
+    if tty == "true" || tty == "yes" || tty == "force" { return true }
+    if tty == "false" || tty == "no" { return false }
+    !has_command && !config_set(config, "remotecommand", "none")
+}
+
+/// Quotes one word for a POSIX shell.
+pub fn sh_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+/// Wraps a script so any login shell, including fish and csh, hands it to `/bin/sh`.
+pub fn sh_wrap(script: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(script.len() * 2)
+    out.push_str("exec /bin/sh -c 'eval \"$(printf %b \"$1\")\"' sh '")
+    let data = std.bytes.of_str(script)
+    for b in data {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || byte_in(" _-./=:,+@%(){}[]<>|&;*?$#\"~^", b)
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\0")
+            out.push_byte('0' + (b >> 6))
+            out.push_byte('0' + ((b >> 3) & 7u8))
+            out.push_byte('0' + (b & 7u8))
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? ""
+}
+
+pub fn is_hex_id(text: str) -> bool {
+    if text.len() < 8 || text.len() > 64 || text.len() % 2 != 0 { return false }
+    for i in 0..text.len() {
+        if !byte_in("0123456789abcdef", text.byte(i)) { return false }
+    }
+    true
+}
+
+fn ssh_wire(fields: str) -> str { "\x1b]3008;start=next-ssh;${fields}\x1b\\" }
+
+/// A private folder for session records. `ssh` adds a suffix to socket paths,
+/// which must stay under about 100 bytes.
+pub fn session_root() -> str needs { std.sys.Env } {
+    let custom = env_or_empty("TERMINAL_SSH_DIR")
+    if custom.len() > 0 { return custom }
+    let candidates: Vec<str> = [env_or_empty("XDG_RUNTIME_DIR"), home_dir(), env_or_empty("TMPDIR")]
+    for c in candidates {
+        let dir = std.path.join(c, ".next-ssh")
+        if c.starts_with("/") && dir.len() <= 60 && !dir.contains("%") && !dir.contains(" ") { return dir }
+    }
+    ""
+}
+
+fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { std.sys.IoError { .. } => () }
+    let st = try { std.sys.Fs.lstat(dir)? } catch { std.sys.IoError { .. } => return false }
+    (st.kind is .Dir) && (st.mode & 0o077) == 0
+}
+
+pub fn save_session(root: str, s: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(root, "${s.id}.json"), std.json.encode(s))?
+}
+
+pub fn load_session(root: str, id: str) -> Session needs { std.sys.Fs } {
+    if root.len() == 0 || !is_hex_id(id) { return Session {} }
+    let text = try { std.sys.Fs.read_text(std.path.join(root, "${id}.json"))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Session {},
+    }
+    let s = try { std.json.decode<Session>(text)? } catch { std.json.Bad { .. } => return Session {} }
+    if s.id != id { return Session {} }
+    s
+}
+
+fn drop_session(root: str, s: Session) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(std.path.join(root, "${s.id}.json"))? } catch { std.sys.IoError { .. } => () }
+    if s.owned && s.socket.len() > 0 {
+        try { std.sys.Fs.remove(s.socket)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// `ssh` for another channel on the shared connection. It never prompts or opens a new login.
+pub fn session_command(s: Session, subsystem: bool, remote: str) -> std.sys.Command {
+    if s.direct.len() > 0 {
+        if subsystem { return std.sys.command(s.direct) }
+        let sh = std.sys.command("/bin/sh")
+        sh.args = ["-c", remote.clone()]
+        return sh
+    }
+    let cmd = std.sys.command("ssh")
+    cmd.args = [
+        "-o", "ControlMaster=no", "-o", "ControlPath=${s.socket}", "-o", "ControlPersist=no",
+        "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none",
+        "-o", "ProxyCommand=false", "-T", "-q",
+    ]
+    for o in s.opts {
+        cmd.args.push(o.clone())
+    }
+    if subsystem { cmd.args.push("-s") }
+    cmd.args.push("--")
+    cmd.args.push(s.dest.clone())
+    cmd.args.push(remote.clone())
+    cmd
+}
+
+fn run_quiet(move cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(out.stdout)
+}
+
+/// Prepares a session and returns the arguments for `ssh`, or nothing to pass through.
+fn prepare_ssh(args: Vec<str>) -> Vec<str> needs { std.sys.Host } {
+    let parsed = parse_ssh_args(args)
+    if !parsed.ok { return [] }
+    let root = session_root()
+    if root.len() == 0 || !ensure_private_dir(root) { return [] }
+    let probe = std.sys.command("ssh")
+    probe.args.push("-G")
+    for a in parsed.args { probe.args.push(a.clone()) }
+    let .Some(config) = run_quiet(move probe) else { return [] }
+    if !ssh_config_interactive(config) { return [] }
+    let id = new_token()
+    if !is_hex_id(id) { return [] }
+    let host = "${ssh_config_value(config, "user")}@${ssh_config_value(config, "hostname")}:${ssh_config_value(config, "port")}"
+    let s = Session { id: id.clone(), dest: parsed.dest.clone(), host: host.clone(), opts: parsed.opts.clone(), cwd: cwd() }
+    let argv: Vec<str> = [id.clone()]
+    let shared = ssh_config_value(config, "controlpath")
+    let master = ssh_config_value(config, "controlmaster")
+    let reuse = false
+    if shared.len() > 0 && shared != "none" {
+        if master.len() > 0 && master != "false" && master != "no" {
+            reuse = true
+        } else {
+            let check = std.sys.command("ssh")
+            check.args = ["-o", "ControlPath=${shared}", "-O", "check", "--", parsed.dest.clone()]
+            reuse = run_quiet(move check) is .Some(_)
+        }
+    }
+    if reuse {
+        s.socket = shared
+        s.owned = false
+    } else {
+        s.socket = std.path.join(root, "${id[0..12]}.s")
+        argv.push("-o")
+        argv.push("ControlMaster=yes")
+        argv.push("-o")
+        argv.push("ControlPath=${s.socket}")
+        argv.push("-o")
+        argv.push("ControlPersist=no")
+    }
+    let script = ""
+    if env_or_empty("TERMINAL_SSH_HELPERS") != "0" {
+        let path = std.path.join(env_or_empty("TERMINAL_ROOT"), "files/ssh_shell.sh")
+        script = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => "",
+        }
+    }
+    if script.len() > 0 { argv.push("-t") }
+    for a in parsed.args { argv.push(a.clone()) }
+    if script.len() > 0 { argv.push(sh_wrap(script.replace("@TOKEN@", id))) }
+    try { save_session(root, s)? } catch { std.sys.IoError { .. } => return [] }
+    write_wire(ssh_wire("op=start;token=${id};host=${hex_encode(host)};dest=${hex_encode(s.dest)};cwd=${hex_encode(s.cwd)}"))
+    argv
+}
+
+const LABEL_PREFIX: str = "label-"
+
+/// For other interactive logins, such as `ssh -t host tmux a`, passes the
+/// arguments through unchanged and only names the tab.
+fn label_ssh(args: Vec<str>) -> Vec<str> needs { std.sys.Host } {
+    let parsed = parse_ssh_target(args)
+    if !parsed.ok { return [] }
+    let probe = std.sys.command("ssh")
+    probe.args.push("-G")
+    for a in parsed.args { probe.args.push(a.clone()) }
+    let .Some(config) = run_quiet(move probe) else { return [] }
+    if !ssh_config_has_tty(config, parsed.has_command) { return [] }
+    let id = new_token()
+    if !is_hex_id(id) { return [] }
+    let argv: Vec<str> = ["${LABEL_PREFIX}${id}"]
+    for a in args { argv.push(a.clone()) }
+    write_wire(ssh_wire("op=label;token=${id};dest=${hex_encode(parsed.dest)}"))
+    argv
+}
+
+/// `files --ssh-begin OUT ARGS...` writes NUL-separated `id, ssh args` to OUT.
+/// `files --ssh-end ID` forgets the session.
+pub fn ssh_main() -> u8 needs { std.sys.Host } {
+    let all = std.os.args()
+    if all.len() < 2 { return 2 }
+    if all[0] == "--ssh-begin" {
+        let args: Vec<str> = []
+        for i in 2..all.len() { args.push(all[i].clone()) }
+        let argv = prepare_ssh(args)
+        if argv.len() == 0 { argv = label_ssh(args) }
+        if argv.len() == 0 { return 1 }
+        let out = std.bytes.Bytes.new()
+        for a in argv {
+            out.push_str(a)
+            out.push_byte(0)
+        }
+        try { std.sys.Fs.write(all[1], out.into_vec())? } catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if all[0] == "--ssh-end" {
+        if all[1].starts_with(LABEL_PREFIX) {
+            let id = all[1][LABEL_PREFIX.len()..all[1].len()]
+            if is_hex_id(id) { write_wire(ssh_wire("op=unlabel;token=${id}")) }
+            return 0
+        }
+        let root = session_root()
+        let s = load_session(root, all[1])
+        if s.is_remote() {
+            write_wire(ssh_wire("op=end;token=${s.id}"))
+            drop_session(root, s)
+        }
+        return 0
+    }
+    2
+}

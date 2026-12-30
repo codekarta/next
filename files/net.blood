@@ -1,0 +1,735 @@
+namespace files
+
+// Connects the browser to remote machines. Input handlers only record what they
+// need in `s.net`; the event loop carries it out in `settle_net`.
+
+const BIG_FILE: u64 = 52_428_800
+const PEEK_LIMIT: u64 = 20_971_520
+
+@derive(std.Eq)
+pub enum Work {
+    Idle,
+    Search { at: Session, dir: str, hidden: bool },
+    Carry { from: Session, to: Session, src: str, dir: str, op: Transfer, keep_both: bool, scratch: str },
+    Fetch { at: Session, path: str, hold: str, external: bool, checked: bool },
+    Save { at: Session, file: Fetched, force: bool },
+}
+
+pub enum Report {
+    Found { dir: str, hidden: bool, tree: Vec<Entry>, ok: bool },
+    Carried { from: Session, src: str, dir: str, op: Transfer, result: Moved },
+    Got { file: Fetched, external: bool, problem: str, risky: str },
+    Stored { file: Fetched, result: Saved },
+}
+
+@derive(std.Eq, Copy)
+pub enum AskKind {
+    None,
+    Big,
+    Overwrite,
+}
+
+pub struct Net {
+    /// The machine this view shows; empty for the local one.
+    pub at: Session = Session {},
+    /// Folder holding session records.
+    pub root: str = "",
+    /// Private local folder for downloads.
+    pub hold: str = "",
+    /// Parent for private folders used between two hosts.
+    pub scratch: str = "",
+    pub self_bin: str = "",
+    /// This view belongs to an SSH session's files mode and stays alive when hidden.
+    pub paired: bool = false,
+    pub can_cd: bool = false,
+
+    // Requests left by input handlers.
+    pub want_list: bool = false,
+    pub keep_scroll: bool = false,
+    pub select: str = "",
+    pub after: str = "",
+    pub after_bad: bool = false,
+    pub want_probe: str = "",
+    pub probe_name: str = "",
+    pub want_rename: str = "",
+
+    pub search: Work = .Idle,
+    pub searching: bool = false,
+    pub search_off: bool = false,
+    pub stop_search: bool = false,
+    pub work: Work = .Idle,
+    pub working: Work = .Idle,
+    pub stop_work: bool = false,
+    pub progress: str = "",
+
+    pub ask: AskKind = .None,
+    pub ask_path: str = "",
+    pub ask_external: bool = false,
+    pub ask_checked: bool = false,
+    pub ask_size: u64 = 0,
+    pub file: Fetched = Fetched {},
+    /// Downloads kept because they could not be uploaded.
+    pub kept: bool = false,
+}
+
+fn on_remote(s: State) -> bool { s.net.at.is_remote() }
+
+fn say(mut s: State, move text: str, bad: bool) {
+    s.notice = text
+    s.notice_bad = bad
+}
+
+pub fn shown_path(s: State) -> str {
+    let path = display_path(s.dir, s.home)
+    if on_remote(s) { "${s.net.at.dest}:${path}" } else { path }
+}
+
+fn bar_title(s: State) -> str {
+    if on_remote(s) { return "Remote" }
+    if s.net.paired { return "Local" }
+    "files"
+}
+
+fn queue_work(mut s: State, move w: Work) {
+    if !(s.net.work is .Idle) || !(s.net.working is .Idle) {
+        say(mut s, "Wait for the current transfer to finish", true)
+        return
+    }
+    s.net.work = w
+}
+
+fn queue_fetch(mut s: State, path: str, external: bool) {
+    fetch_as(mut s, path, external, false)
+}
+
+fn fetch_as(mut s: State, path: str, external: bool, checked: bool) {
+    let w = Work.Fetch { at: s.net.at.clone(), path: path.clone(), hold: s.net.hold.clone(), external, checked }
+    queue_work(mut s, move w)
+}
+
+fn queue_carry(mut s: State, from: Session, src: str, dir: str, op: Transfer, keep_both: bool) {
+    let w = Work.Carry { from: from.clone(), to: s.net.at.clone(), src: src.clone(), dir: dir.clone(), op: allowed_op(from, s.net.at, op), keep_both, scratch: s.net.scratch.clone() }
+    queue_work(mut s, move w)
+}
+
+fn net_refresh(mut s: State) {
+    s.net.want_list = true
+    s.net.search_off = false
+    if s.net.searching { s.net.stop_search = true }
+    s.net.search = .Idle
+}
+
+fn net_search(mut s: State, query: str) {
+    if s.tree_ready && s.tree_hidden == s.show_hidden {
+        s.entries = remote_search_hits(s.tree, query)
+        return
+    }
+    // Show matches from this folder while the rest loads.
+    let here = Vec.new<Entry>()
+    for e in s.folder {
+        if s.show_hidden || !e.hidden { here.push(e.clone()) }
+    }
+    s.entries = remote_search_hits(here, query)
+    if s.net.search_off { return }
+    let w = Work.Search { at: s.net.at.clone(), dir: s.dir.clone(), hidden: s.show_hidden }
+    if s.net.searching {
+        if s.net.search != w { s.net.stop_search = true }
+        return
+    }
+    s.net.search = w
+}
+
+fn net_external(mut s: State, entry: Entry) {
+    if entry.is_dir {
+        say(mut s, "Remote folders open only here", true)
+        return
+    }
+    if risky_suffix(suffix_of(entry.path)) || (entry.exec && !is_preview_suffix(suffix_of(entry.path))) {
+        s.confirm_path = entry.path.clone()
+        s.confirm_name = entry.name.clone()
+        s.confirm_external = true
+        return
+    }
+    if entry.size > BIG_FILE {
+        ask_big(mut s, entry.path, entry.size, true)
+        return
+    }
+    queue_fetch(mut s, entry.path, true)
+}
+
+fn ask_big(mut s: State, path: str, size: u64, external: bool) {
+    s.net.ask = .Big
+    s.net.ask_path = path.clone()
+    s.net.ask_size = size
+    s.net.ask_external = external
+    s.net.ask_checked = false
+}
+
+fn settle_ask(mut s: State, yes: bool) {
+    let kind = s.net.ask
+    s.net.ask = .None
+    match kind {
+        .None => (),
+        .Big => if yes {
+            let path = s.net.ask_path.clone()
+            let ext = s.net.ask_external
+            let checked = s.net.ask_checked
+            fetch_as(mut s, path, ext, checked)
+        },
+        .Overwrite => {
+            if yes {
+                let w = Work.Save { at: s.net.at.clone(), file: s.net.file.clone(), force: true }
+                queue_work(mut s, move w)
+            } else {
+                keep_copy(mut s, "Not uploaded")
+            }
+        },
+    }
+}
+
+fn keep_copy(mut s: State, why: str) {
+    s.net.kept = true
+    let spot = s.net.file.local.clone()
+    say(mut s, "${why}. Your edits are in ${spot}", true)
+    s.net.file = Fetched {}
+}
+
+fn draw_ask(s: State, mut v: tui.View<Msg>) {
+    match s.net.ask {
+        .None => (),
+        .Big => tui.kit.confirm_dialog(mut v, "ask", "Download large file?", "${terminal.sanitize(folder_name(s.net.ask_path, ""))} is ${format_size(s.net.ask_size, false)}. Download it to open?", .AskYes, .AskNo, ok_label: "Download"),
+        .Overwrite => tui.kit.confirm_dialog(mut v, "ask", "File changed on the server", "${terminal.sanitize(folder_name(s.net.file.remote, ""))} changed since you opened it. Overwrite it with your edits?", .AskYes, .AskNo, ok_label: "Overwrite"),
+    }
+}
+
+fn ask_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        settle_ask(mut s, false)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        settle_ask(mut s, true)
+        return .Redraw
+    }
+    .None
+}
+
+/// Esc stops background work first. Returns true when it did.
+fn net_escape(mut s: State) -> bool {
+    if !(s.net.working is .Idle) && !(s.net.working is .Save { .. }) {
+        s.net.stop_work = true
+        return true
+    }
+    if s.net.searching && s.search.text().len() > 0 {
+        s.net.stop_search = true
+        s.net.search_off = true
+        say(mut s, "Search stopped. Showing this folder only", false)
+        return true
+    }
+    false
+}
+
+/// Leaving a paired view hides it so its state survives.
+fn leave_view(mut s: State, go: bool) -> tui.Action {
+    if !s.net.paired {
+        if go && on_remote(s) {
+            say(mut s, "This shell is on another machine", true)
+            return .Redraw
+        }
+        s.pending = if go { .GoHere } else { .Quit }
+        return .Quit
+    }
+    if !go {
+        send_wire(mut s, "op=back")
+        return .Redraw
+    }
+    if !on_remote(s) {
+        say(mut s, "Use g in the remote view to change the remote shell's folder", true)
+        return .Redraw
+    }
+    if !s.net.can_cd {
+        say(mut s, "g needs an idle bash or zsh prompt in the remote terminal", true)
+        return .Redraw
+    }
+    let dir = hex_encode(s.dir)
+    send_wire(mut s, "op=back;path=${dir}")
+    .Redraw
+}
+
+fn net_wire(mut s: State, parts: Vec<str>) needs { std.sys.Fs } {
+    match parts[1] {
+        "show" => {
+            if parts.len() != 4 { return }
+            s.net.can_cd = parts[3] == "1"
+            let dir = hex_decode(parts[2])
+            if dir.starts_with("/") && dir != s.dir {
+                end_drag(mut s)
+                end_rename(mut s)
+                clear_confirm(mut s)
+                close_peek(mut s)
+                s.dir = std.path.normalize(dir)
+                s.search.clear()
+                s.table = tui.kit.TableState.new()
+                refresh(mut s)
+            } else if s.renaming.path.len() == 0 {
+                reload(mut s)
+            }
+        },
+        "cancd" => if parts.len() == 3 { s.net.can_cd = parts[2] == "1" },
+        _ => (),
+    }
+}
+
+// ---- background work ----
+
+pub fn do_work(w: Work, m: Meter) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match w {
+        .Search { at, dir, hidden } => {
+            try {
+                let tree = remote_load_tree(at, dir, hidden, m)?
+                .Found { dir: dir.clone(), hidden, tree, ok: true }
+            } catch {
+                std.sys.IoError { .. } => .Found { dir: dir.clone(), hidden, tree: [], ok: false },
+            }
+        },
+        .Carry { from, to, src, dir, op, keep_both, scratch } => {
+            let result = remote_transfer(from, to, src, dir, op, keep_both, scratch, m)
+            .Carried { from: from.clone(), src: src.clone(), dir: dir.clone(), op, result }
+        },
+        .Fetch { at, path, hold, external, checked } => {
+            try {
+                let file = fetch_file(at, path, hold, m)?
+                let risky = if external && !checked && external_risky(file.local) { path.clone() } else { "" }
+                if risky.len() > 0 { discard_copy(parent_path(file.local)) }
+                .Got { file, external, problem: "", risky }
+            } catch {
+                std.sys.IoError { kind, .. } => .Got { file: Fetched {}, external, problem: if m.stopped() { "Cancelled" } else { "Cannot download: ${io_reason(kind)}" }, risky: "" },
+            }
+        },
+        .Save { at, file, force } => .Stored { file: file.clone(), result: save_edit(at, file, force) },
+        .Idle => .Got { file: Fetched {}, external: false, problem: "", risky: "" },
+    }
+}
+
+fn worker(jobs: std.sync.Channel<Work>, out: std.sync.Channel<Report>, m: Meter) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    while true {
+        let w = try { jobs.recv()? } catch { _ => return }
+        let r = do_work(w, m)
+        let _ = out.send(move r)
+    }
+}
+
+pub struct Hub {
+    link: std.sync.Mutex<Vec<Sftp>>,
+    jobs: std.sync.Channel<Work>,
+    done: std.sync.Channel<Report>,
+    meter: Meter,
+    finds: std.sync.Channel<Work>,
+    found: std.sync.Channel<Report>,
+    find_meter: Meter,
+}
+
+fn Hub.new() -> Hub {
+    Hub {
+        link: std.sync.Mutex.new<Vec<Sftp>>(Vec.new_linear<Sftp>()),
+        jobs: std.sync.Channel.new<Work>(0),
+        done: std.sync.Channel.new<Report>(0),
+        meter: Meter.new(),
+        finds: std.sync.Channel.new<Work>(0),
+        found: std.sync.Channel.new<Report>(0),
+        find_meter: Meter.new(),
+    }
+}
+
+fn Hub.close(move h: Hub) needs { std.sys.Process } {
+    let Hub { link, jobs, done, finds, found, .. } = move h
+    let conns = std.sync.Mutex.into_inner(move link)
+    conns.drain_with { move c => Sftp.close(move c) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move finds)
+    std.sync.Channel.release(move found)
+}
+
+fn Hub.stop(h: Hub) {
+    h.meter.cancel()
+    h.find_meter.cancel()
+    std.sync.Channel.close(h.jobs)
+    std.sync.Channel.close(h.finds)
+}
+
+/// Takes this view's connection out of the hub, opening one when needed.
+fn take_link(h: Hub, at: Session) -> Sftp needs { std.sys.Process } fails { std.sys.IoError } {
+    let held = h.link.with { mut conns => conns.len() > 0 }
+    if held {
+        let c = try { h.link.with { mut conns => conns.pop_linear()? } } catch { std.NotFound { .. } => fail std.sys.io(.BrokenPipe, "sftp") }
+        if c.alive() { return c }
+        Sftp.close(move c)
+    }
+    Sftp.open(at)?
+}
+
+fn give_link(h: Hub, move c: Sftp) {
+    h.link.with { mut conns => conns.push_linear(move c) }
+}
+
+fn list_over(h: Hub, at: Session, dir: str) -> Vec<Entry> needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = take_link(h, at)?
+    let r = try remote_load_dir(mut c, dir)
+    if c.alive() {
+        give_link(h, move c)
+        return r?
+    }
+    // The connection dropped while idle, so try once more.
+    Sftp.close(move c)
+    let again = Sftp.open(at)?
+    defer give_link(h, move again)
+    remote_load_dir(mut again, dir)?
+}
+
+fn probe_over(h: Hub, at: Session, path: str) -> Probe needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = take_link(h, at)?
+    let r = try remote_probe(mut c, path)
+    if c.alive() {
+        give_link(h, move c)
+        return r?
+    }
+    Sftp.close(move c)
+    let again = Sftp.open(at)?
+    defer give_link(h, move again)
+    remote_probe(mut again, path)?
+}
+
+fn rename_over(h: Hub, at: Session, src: str, name: str) -> Outcome needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = take_link(h, at)?
+    defer give_link(h, move c)
+    remote_rename(mut c, src, name)
+}
+
+fn load_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    s.net.want_list = false
+    let keep = s.table
+    let dir = s.dir.clone()
+    let at = s.net.at.clone()
+    match try list_over(h, at, dir) {
+        .Ok(entries) => {
+            s.error = ""
+            s.folder = entries.clone()
+            s.entries = entries
+            apply_view(mut s)
+            if s.net.keep_scroll {
+                s.table = keep
+                s.table.clamp(s.visible.len(), s.view_rows)
+            }
+        },
+        .Err(e) => {
+            s.folder = []
+            s.entries = []
+            s.visible = []
+            s.error = match e.kind {
+                .Denied | .NotFound | .NotDir => "Cannot read this folder",
+                _ => "Cannot reach ${at.dest} over SFTP. The connection may have ended or SFTP may be off",
+            }
+        },
+    }
+    s.net.keep_scroll = false
+    if s.net.select.len() > 0 {
+        let p = s.net.select.clone()
+        select_path(mut s, p)
+        s.net.select = ""
+        if s.renaming.path == p && (selected_entry(s) is .None) { end_rename(mut s) }
+        if s.renaming.path == p && selected_entry(s) is .Some(e) && e.path != p { end_rename(mut s) }
+    }
+    if s.net.after.len() > 0 {
+        s.notice = s.net.after.clone()
+        s.notice_bad = s.net.after_bad
+        s.net.after = ""
+    }
+    follow_peek(mut s)
+}
+
+fn probe_remote(mut s: State, h: Hub) needs { std.sys.Process } {
+    let path = s.net.want_probe.clone()
+    s.net.want_probe = ""
+    let at = s.net.at.clone()
+    let p = try { probe_over(h, at, path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            say(mut s, "Cannot open: ${io_reason(kind)}", true)
+            return
+        },
+    }
+    clear_confirm(mut s)
+    match p.ask {
+        .Refuse => s.error = "Cannot open this binary file",
+        .Confirm => {
+            s.error = ""
+            s.confirm_path = path
+            s.confirm_name = s.net.probe_name.clone()
+        },
+        .Open => {
+            s.error = ""
+            if p.size > BIG_FILE { ask_big(mut s, path, p.size, false) } else { queue_fetch(mut s, path, false) }
+        },
+    }
+}
+
+fn rename_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    let name = s.net.want_rename.clone()
+    s.net.want_rename = ""
+    let src = s.renaming.path.clone()
+    if src.len() == 0 { return }
+    let at = s.net.at.clone()
+    let result = try { rename_over(h, at, src, name)? } catch {
+        std.sys.IoError { kind, .. } => failed("Cannot rename: ${io_reason(kind)}"),
+    }
+    match result {
+        .Done { dest } => {
+            end_rename(mut s)
+            reload(mut s)
+            s.net.select = dest
+            s.net.after = "Renamed ${folder_name(src, "")} to ${name}"
+            s.net.after_bad = false
+            send_wire(mut s, "op=changed")
+        },
+        .Failed { reason } => s.renaming.problem = reason,
+    }
+}
+
+fn work_label(w: Work, done: u64, total: u64) -> str {
+    let what = match w {
+        .Carry { src, op, .. } => "${if op is .Move { "Moving" } else { "Copying" }} ${folder_name(src, "")}",
+        .Fetch { path, .. } => "Downloading ${folder_name(path, "")}",
+        .Save { file, .. } => "Uploading ${folder_name(file.remote, "")}",
+        _ => "",
+    }
+    if total == 0 { return "${what}…" }
+    "${what}… ${format_size(done, false)} of ${format_size(std.num.max(total, done), false)}"
+}
+
+/// Applies the result of background work.
+pub fn take_report(mut s: State, move r: Report) needs { std.sys.Fs } {
+    match move r {
+        .Found { dir, hidden, tree, ok } => {
+            s.net.searching = false
+            s.net.search = .Idle
+            let stale = s.net.stop_search || dir != s.dir || hidden != s.show_hidden
+            s.net.stop_search = false
+            if !stale {
+                if ok {
+                    s.tree = tree
+                    s.tree_ready = true
+                    s.tree_hidden = hidden
+                } else {
+                    s.net.search_off = true
+                    say(mut s, "Could not search subfolders. Showing this folder only", true)
+                }
+            }
+            if s.search.text().len() > 0 { apply_view(mut s) }
+        },
+        .Carried { from, src, dir, op, result } => {
+            s.net.working = .Idle
+            match result {
+                .Clash => s.clash = Clash { src, dir, op, from },
+                .Done { dest } => {
+                    reload(mut s)
+                    let text = "${transfer_done(op)} ${folder_name(dest, "")} to ${folder_name(dir, s.home)}"
+                    note_after(mut s, dest, move text, false)
+                    send_wire(mut s, "op=changed")
+                },
+                .Failed { reason } => {
+                    reload(mut s)
+                    note_after(mut s, "", move reason, true)
+                },
+            }
+        },
+        .Got { file, external, problem, risky } => {
+            s.net.working = .Idle
+            if problem.len() > 0 {
+                say(mut s, move problem, true)
+            } else if risky.len() > 0 {
+                s.confirm_name = folder_name(risky, "")
+                s.confirm_path = risky
+                s.confirm_external = true
+            } else if external {
+                // The other app may still be reading it after this view closes.
+                s.net.kept = true
+                s.launch = file.local
+            } else {
+                s.pending = .Open { path: file.local.clone() }
+                s.net.file = file
+            }
+        },
+        .Stored { file, result } => {
+            s.net.working = .Idle
+            s.net.file = file
+            match result {
+                .Unchanged => forget_file(mut s),
+                .Uploaded => {
+                    let name = folder_name(s.net.file.local, "")
+                    forget_file(mut s)
+                    reload(mut s)
+                    note_after(mut s, "", "Saved ${name} to ${s.net.at.dest}", false)
+                    send_wire(mut s, "op=changed")
+                },
+                .Changed => s.net.ask = .Overwrite,
+                .Failed => keep_copy(mut s, "Could not upload"),
+            }
+        },
+    }
+}
+
+fn forget_file(mut s: State) needs { std.sys.Fs } {
+    if s.net.file.local.len() > 0 { discard_copy(parent_path(s.net.file.local)) }
+    s.net.file = Fetched {}
+}
+
+fn note_after(mut s: State, move select: str, move text: str, bad: bool) {
+    if on_remote(s) {
+        s.net.select = select
+        s.net.after = text
+        s.net.after_bad = bad
+    } else {
+        if select.len() > 0 { select_path(mut s, select) }
+        say(mut s, move text, bad)
+    }
+}
+
+/// After the viewer closes, uploads any edits.
+fn after_viewing(mut s: State) needs { std.sys.Fs } {
+    if s.net.file.local.len() == 0 { return }
+    if file_digest(s.net.file.local) == s.net.file.digest {
+        forget_file(mut s)
+        return
+    }
+    s.net.work = .Save { at: s.net.at.clone(), file: s.net.file.clone(), force: false }
+}
+
+/// Carries out recorded requests and collects finished work.
+fn settle_net(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    if s.net.root.len() == 0 { return }
+    match h.found.try_recv() {
+        .Ok(r) => take_report(mut s, move r),
+        .Err(_) => (),
+    }
+    match h.done.try_recv() {
+        .Ok(r) => {
+            s.net.stop_work = false
+            take_report(mut s, move r)
+        },
+        .Err(_) => (),
+    }
+    if s.net.want_rename.len() > 0 { rename_remote(mut s, h) }
+    if s.net.want_list { load_remote(mut s, h) }
+    if s.net.want_probe.len() > 0 { probe_remote(mut s, h) }
+    if s.net.searching {
+        if s.net.stop_search { h.find_meter.cancel() }
+    } else if !(s.net.search is .Idle) {
+        h.find_meter.reset()
+        s.net.stop_search = false
+        s.net.searching = true
+        let _ = h.finds.send(s.net.search.clone())
+    }
+    if s.net.working is .Idle && !(s.net.work is .Idle) {
+        s.net.working = std.mem.replace(mut s.net.work, .Idle)
+        s.net.stop_work = false
+        h.meter.reset()
+        let _ = h.jobs.send(s.net.working.clone())
+    }
+    if s.net.stop_work { h.meter.cancel() }
+    s.net.progress = if !(s.net.working is .Idle) {
+        work_label(s.net.working, h.meter.done.load(.Relaxed), h.meter.total.load(.Relaxed))
+    } else if s.net.searching && !s.net.stop_search && s.search.text().len() > 0 {
+        "Searching subfolders…"
+    } else {
+        ""
+    }
+}
+
+/// `files --remote-peek ID LOADER --peek DIR ... PATH` fetches a remote file and previews it.
+fn remote_peek_main() -> u8 needs { std.sys.Host } {
+    let all = std.os.args()
+    if all.len() < 6 { return 2 }
+    let at = load_session(session_root(), all[1])
+    let dir = all[4].clone()
+    let path = all[all.len() - 1].clone()
+    let out = std.path.join(dir, "out")
+    let cache = std.path.join(dir, "remote")
+    let local = std.path.join(cache, leaf_of(path))
+    let have = try { std.sys.Fs.exists(local)? } catch { _ => false }
+    if !have {
+        let note = fetch_peek(at, path, cache, local)
+        if note.len() > 0 {
+            let _ = try std.sys.write_text(out, "note 0 1 \n${note}\n")
+            return 0
+        }
+    }
+    let cmd = std.sys.command(all[2])
+    for i in 3..all.len() - 1 { cmd.args.push(all[i].clone()) }
+    cmd.args.push(local)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try std.sys.Process.run_status(cmd)
+    0
+}
+
+fn fetch_peek(at: Session, path: str, cache: str, local: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !at.is_remote() || !safe_name(leaf_of(path)) { return "Could not preview this file" }
+    try {
+        let c = Sftp.open(at)?
+        defer Sftp.close(move c)
+        let a = c.stat(path)?
+        if !(a.kind() is .File) { return "No preview for this item" }
+        if a.size > PEEK_LIMIT { return "This remote file is ${format_size(a.size, false)}. Press Enter to open it." }
+        let _ = try std.sys.Fs.make_dir_all(cache)
+        let part = std.path.join(cache, ".part")
+        let _ = try std.sys.Fs.remove(part)
+        c.download(path, part, Meter.new())?
+        std.sys.Fs.rename(part, local)?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "Could not download this file",
+    }
+}
+
+// ---- startup ----
+
+/// Reads the settings Next gives a view opened from SSH files mode.
+fn net_from_env() -> Net needs { std.sys.Env, std.sys.Fs } {
+    let n = Net {}
+    if env_or_empty("TERMINAL_SSH") != "1" { return n }
+    n.root = session_root()
+    let tmp = env_or_empty("TMPDIR")
+    n.scratch = if tmp.starts_with("/") { tmp } else { "/tmp" }
+    n.paired = env_or_empty("TERMINAL_FILES_PAIRED") == "1"
+    n.can_cd = env_or_empty("TERMINAL_FILES_CANCD") == "1"
+    n.self_bin = absolute_path(std.path.join(parent_path(viewer_path()), "files"), cwd())
+    let id = env_or_empty("TERMINAL_FILES_REMOTE")
+    if id.len() > 0 {
+        n.at = load_session(n.root, id)
+        // A session that already ended must not turn into a local view.
+        if !n.at.is_remote() { n.at = Session { id: "gone", dest: "remote", host: "gone", socket: "/nonexistent/next" } }
+    }
+    n
+}
+
+fn start_remote(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match try std.r#test.TempDir.with_prefix("files-remote") {
+        .Ok(tmp) => s.net.hold = std.r#test.TempDir.keep(move tmp),
+        .Err(_) => (),
+    }
+    let at = s.net.at.clone()
+    s.home = try {
+        let c = Sftp.open(at)?
+        defer Sftp.close(move c)
+        c.realpath(".")?
+    } catch { std.sys.IoError { .. } => "" }
+    let dir = env_or_empty("TERMINAL_FILES_DIR")
+    s.dir = if dir.starts_with("/") { std.path.normalize(dir) } else if s.home.len() > 0 { s.home.clone() } else { "/" }
+}
+
+fn after_input(mut s: State, h: Hub, act: tui.Action) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if s.net.root.len() == 0 || (act is .Quit) { return act }
+    settle_net(mut s, h)
+    if !(s.pending is .Stay) { return .Quit }
+    act
+}

@@ -1,0 +1,107 @@
+namespace patch.tab
+
+const MARKER: str = "Folder name stays the tab heading even when a program sets a window title."
+
+const OLD_LABEL: str = "        let title = ch_sanitize_title(m.panes[pi].title)
+        if !title.is_empty() && title != dm_DEFAULT_TITLE {
+            return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
+        }
+        let cwd = ch_sanitize_title(bt_short_cwd(m.panes[pi].cwd, m.home))
+        if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+"
+
+const NEW_LABEL: str = "        // Folder name stays the tab heading even when a program sets a window title.
+        let cwd = ch_sanitize_title(bt_short_cwd(m.panes[pi].cwd, m.home))
+        if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+        let title = ch_sanitize_title(m.panes[pi].title)
+        if !title.is_empty() && title != dm_DEFAULT_TITLE {
+            return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
+        }
+"
+
+const OLD_TEST_NAME: str = "test \"chrome tab labels sanitize each source and fall back through pane title, folder and tab number\""
+const NEW_TEST_NAME: str = "test \"chrome tab labels sanitize each source and fall back through folder, pane title and tab number\""
+
+const OLD_TEST_BODY: str = "    assert ly_rename_tab(mut m.ws, 0, .Some(\"\\r\\u{2028}\\u{2068}\"))
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == \"build log\"
+    m.panes[0].title = \"Blood Terminal\"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == \"dir name\"
+"
+
+const NEW_TEST_BODY: str = "    assert ly_rename_tab(mut m.ws, 0, .Some(\"\\r\\u{2028}\\u{2068}\"))
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == \"dir name\"
+    m.panes[0].cwd = \"\"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == \"build log\"
+    m.panes[0].title = \"Blood Terminal\"
+    m.panes[0].cwd = \"/work/dir name/\"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == \"dir name\"
+"
+
+const OLD_LONG: str = "    m.panes[0].title = long.clone()
+    m.panes[0].cwd = \"other\"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == expected
+"
+
+const NEW_LONG: str = "    m.panes[0].title = long.clone()
+    m.panes[0].cwd = \"\"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == expected
+"
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn patch_chrome(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try { read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("missing ${path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${path}: not valid text")
+            return 1
+        },
+    }
+    if text.contains(MARKER) { return 0 }
+    if !text.contains(OLD_LABEL) {
+        std.sys.Stdio.eprintln("${path}: missing tab label fallback")
+        return 1
+    }
+    try { std.sys.write_text(path, text.replace(OLD_LABEL, NEW_LABEL))? } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+fn patch_tests(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return 0 }
+    let text = try { read_text(path)? } catch {
+        std.sys.IoError { .. } => return 1,
+        std.Malformed { .. } => return 1,
+    }
+    if text.contains(NEW_TEST_NAME) { return 0 }
+    if !text.contains(OLD_TEST_NAME) || !text.contains(OLD_TEST_BODY) || !text.contains(OLD_LONG) {
+        std.sys.Stdio.eprintln("${path}: missing tab label tests")
+        return 1
+    }
+    let next = text.replace(OLD_TEST_NAME, NEW_TEST_NAME).replace(OLD_TEST_BODY, NEW_TEST_BODY).replace(OLD_LONG, NEW_LONG)
+    try { std.sys.write_text(path, next)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let source = match std.sys.Env.arg(0) {
+        .Some(path) => path,
+        .None => ".blood/source/apps/bterm",
+    }
+    let chrome = std.path.join(source, "chrome.blood")
+    let tests = std.path.join(source, "chrome_tests.blood")
+    let chrome_code = patch_chrome(chrome)
+    if chrome_code != 0 { return chrome_code }
+    patch_tests(tests)
+}
+
+test "tab patch marker is stable" {
+    assert MARKER.contains("Folder name")
+}

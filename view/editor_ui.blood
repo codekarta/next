@@ -1,0 +1,1401 @@
+namespace view
+
+/// Interface state that lives beside the editing core.
+pub struct EdUi {
+    pub cols: u64 = 80,
+    pub rows: u64 = 24,
+    pub nerd: bool = false,
+    pub folder: str = "",
+    pub dragging: bool = false,
+    pub bar_drag: bool = false,
+    pub click_ns: u64 = 0,
+    pub click_x: u64 = 0,
+    pub click_y: u64 = 0,
+    pub clicks: u64 = 0,
+    /// Markdown session state.
+    pub md: bool = false,
+    pub md_hidden: bool = false,
+    pub md_req: u64 = 0,
+    pub blur: bool = false,
+}
+
+// ---------- palette ----------
+
+pub struct Pal {
+    pub rich: bool = true,
+    pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub bar: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub seg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub float: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub field: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub line: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub dim: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub faint: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub guide: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub border: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub on: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub blue: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub green: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub red: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub yellow: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub purple: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub cyan: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub orange: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub sel: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub hit: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub hit_now: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub pair: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub same: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub tint: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+}
+
+fn hx(v: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(v) }
+
+fn editor_pal(th: tui.Theme) -> Pal {
+    if th.depth is .Mono | .C16 {
+        return Pal {
+            rich: false, bg: th.base, bar: th.sunken, seg: th.raised, float: th.overlay, field: th.raised, line: th.raised,
+            fg: th.text.foreground, dim: th.quiet.foreground, faint: th.faint.foreground, guide: th.faint.foreground,
+            border: th.border, on: th.base, blue: th.accent.foreground, green: th.ok.foreground, red: th.danger.foreground,
+            yellow: th.warn.foreground, purple: th.accent.foreground, cyan: th.link.foreground, orange: th.warn.foreground,
+            sel: th.selected, hit: th.selected, hit_now: th.warn.foreground, pair: th.selected, same: th.raised,
+        }
+    }
+    if th.mode is .Light {
+        return Pal {
+            bg: hx(0xfafafa), bar: hx(0xe8eaf0), seg: hx(0xd6dae5), float: hx(0xf0f1f6), field: hx(0xffffff), line: hx(0xeef0f6),
+            fg: hx(0x383a42), dim: hx(0x696c77), faint: hx(0xa0a1a7), guide: hx(0xdcdde3), border: hx(0x8f9bc0), on: hx(0xffffff),
+            blue: hx(0x2f6fdb), green: hx(0x3f8a3e), red: hx(0xd03c3c), yellow: hx(0xa86f00), purple: hx(0x9a2aa0),
+            cyan: hx(0x0a7fa8), orange: hx(0xb85c00), sel: hx(0xc5d8f8), hit: hx(0xf6e3a1), hit_now: hx(0xf0a23c),
+            pair: hx(0xd3e8d0), same: hx(0xe2e4ec), tint: hx(0xc9dcc9),
+        }
+    }
+    Pal {
+        bg: hx(0x1a1b26), bar: hx(0x16161e), seg: hx(0x2a2e42), float: hx(0x1f2335), field: hx(0x16161e), line: hx(0x222536),
+        fg: hx(0xc0caf5), dim: hx(0x8a93bd), faint: hx(0x4a5173), guide: hx(0x2c3045), border: hx(0x5a6aa0), on: hx(0x15161e),
+        blue: hx(0x7aa2f7), green: hx(0x9ece6a), red: hx(0xf7768e), yellow: hx(0xe0af68), purple: hx(0xbb9af7),
+        cyan: hx(0x7dcfff), orange: hx(0xff9e64), sel: hx(0x34477a), hit: hx(0x5c4a2a), hit_now: hx(0xff9e64),
+        pair: hx(0x2f4f4f), same: hx(0x2e3348), tint: hx(0x3e4c3a),
+    }
+}
+
+fn tone_color(t: syntax.Tone, p: Pal) -> ui.tokens.PackedColor {
+    if !p.rich {
+        return match t {
+            .Keyword | .Type | .Function | .Info => p.blue,
+            .StringLit | .Number | .Constant | .Addition => p.green,
+            .Comment => p.dim,
+            .Operator | .Punctuation => p.cyan,
+            .Property | .Parameter | .Variable => p.yellow,
+            .Deletion => p.red,
+            .Plain | .Space => p.fg,
+        }
+    }
+    match t {
+        .Keyword => p.purple,
+        .StringLit | .Addition => p.green,
+        .Comment => p.faint,
+        .Number | .Constant => p.orange,
+        .Type => p.yellow,
+        .Function => p.blue,
+        .Property | .Operator | .Info => p.cyan,
+        .Parameter | .Deletion => p.red,
+        .Punctuation => p.dim,
+        .Variable | .Plain | .Space => p.fg,
+    }
+}
+
+fn mode_color(m: EdMode, p: Pal) -> ui.tokens.PackedColor {
+    match m {
+        .Normal => p.blue,
+        .Insert => p.green,
+        .Replace => p.red,
+        .Visual | .VLine | .VBlock => p.purple,
+        .Command => p.yellow,
+    }
+}
+
+fn mode_label(m: EdMode) -> str {
+    match m {
+        .Normal => "NORMAL",
+        .Insert => "INSERT",
+        .Replace => "REPLACE",
+        .Visual => "VISUAL",
+        .VLine => "V-LINE",
+        .VBlock => "V-BLOCK",
+        .Command => "COMMAND",
+    }
+}
+
+// ---------- text measuring ----------
+
+fn glyph_w(c: u32) -> u64 {
+    if c >= 0xe000 && c < 0xf900 { return 1 }
+    if c >= 0xf0000 { return 1 }
+    cell_w(c, 0, 4)
+}
+
+fn width_of(s: str) -> u64 {
+    let i = 0u64
+    let w = 0u64
+    while i < s.len() {
+        w += glyph_w(cp_at(s, i))
+        i = nx(s, i)
+    }
+    w
+}
+
+/// Makes outside text safe to draw, one cell per replaced character.
+fn safe(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let e = nx(s, i)
+        let c = cp_at(s, i)
+        if c == 9 { out.push(" ") } else if terminal.is_term_hazard(c) { out.push("?") } else { out.push(s[i..e]) }
+        i = e
+    }
+    out
+}
+
+fn fit(s: str, limit: u64) -> str {
+    if limit == 0 { return "" }
+    let t = safe(s)
+    if width_of(t) <= limit { return t }
+    let i = 0u64
+    let w = 0u64
+    while i < t.len() {
+        let g = glyph_w(cp_at(t, i))
+        if w + g + 1 > limit { break }
+        w += g
+        i = nx(t, i)
+    }
+    "${head(t, i)}…"
+}
+
+fn fit_left(s: str, limit: u64) -> str {
+    if limit == 0 { return "" }
+    let t = safe(s)
+    if width_of(t) <= limit { return t }
+    let i = t.len()
+    let w = 0u64
+    while i > 0 {
+        let b = pv(t, i)
+        let g = glyph_w(cp_at(t, b))
+        if w + g + 1 > limit { break }
+        w += g
+        i = b
+    }
+    "…${tail(t, i)}"
+}
+
+fn icon(ed: Editor, nerd: u32, plain: str) -> str {
+    if ed.ui.nerd { chs(nerd) } else { plain.clone() }
+}
+
+// ---------- rows of styled, clickable segments ----------
+
+struct Seg {
+    text: str,
+    style: tui.Style,
+    act: u64 = 0,
+}
+
+struct Line {
+    segs: Vec<Seg> = [],
+    w: u64 = 0,
+}
+
+fn st(fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground: fg, background: bg } }
+fn stb(fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground: fg, background: bg, bold: true } }
+
+fn add(mut l: Line, text: str, style: tui.Style) { add_act(mut l, text, style, 0) }
+
+fn add_act(mut l: Line, text: str, style: tui.Style, act: u64) {
+    if text.len() == 0 { return }
+    l.w += width_of(text)
+    l.segs.push(Seg { text: text.clone(), style, act })
+}
+
+fn pad_to(mut l: Line, w: u64, bg: ui.tokens.PackedColor) {
+    if w > l.w { add(mut l, spaces(w - l.w), st(ui.tokens.PackedColor.default(), bg)) }
+}
+
+fn append(mut l: Line, other: Line) {
+    for s in other.segs { l.segs.push(s.clone()) }
+    l.w += other.w
+}
+
+fn act_at(l: Line, x: u64) -> u64 {
+    let at = 0u64
+    for s in l.segs {
+        at += width_of(s.text)
+        if x < at { return s.act }
+    }
+    0
+}
+
+fn draw_line(mut v: tui.View<Msg>, l: Line, w: u64, bg: ui.tokens.PackedColor) {
+    v.rich(width: .fixed(w.to_u16()), height: .fixed(1), background: bg) { mut v =>
+        for s in l.segs { v.span(s.text, s.style) }
+        if w > l.w { v.span(spaces(w - l.w), st(ui.tokens.PackedColor.default(), bg)) }
+    }
+}
+
+// ---------- layout ----------
+
+@derive(Copy)
+struct Layout {
+    cols: u64,
+    rows: u64,
+    top: u64,
+    body: u64,
+    digits: u64,
+    left: u64,
+    text: u64,
+    bar: bool,
+}
+
+fn layout(ed: Editor) -> Layout {
+    let cols = umax(ed.ui.cols, 1)
+    let rows = umax(ed.ui.rows, 3)
+    let digits = 0u64
+    let left = 1u64
+    if (ed.opts.number || ed.opts.relative) && cols >= 24 {
+        digits = umax("${nlines(ed)}".len(), 2)
+        left = digits + 4
+    }
+    let bar = cols >= 30
+    let text = umax(sat(cols, left + (if bar { 1 } else { 0 })), 1)
+    Layout { cols, rows, top: 1, body: rows - 2, digits, left, text, bar }
+}
+
+fn apply_layout(mut ed: Editor, cols: u64, rows: u64) {
+    let resized = cols != ed.ui.cols || rows != ed.ui.rows
+    ed.ui.cols = cols
+    ed.ui.rows = rows
+    let lay = layout(ed)
+    ed.view_rows = lay.body
+    ed.view_cols = lay.text
+    if resized { keep_visible(mut ed) }
+}
+
+// ---------- header ----------
+
+const A_FIND: u64 = 1
+const A_PALETTE: u64 = 2
+const A_CLOSE: u64 = 3
+const A_PREVIEW: u64 = 4
+const A_FIELD: u64 = 10
+const A_TOGGLE: u64 = 20
+const A_PREV: u64 = 30
+const A_NEXT: u64 = 31
+const A_SHUT: u64 = 32
+const A_ONE: u64 = 33
+const A_ALL: u64 = 34
+const A_CONFIRM: u64 = 40
+const A_ITEM: u64 = 100
+
+fn lang_name(ed: Editor) -> str {
+    let s = suffix_of(ed.path)
+    if s == ".md" || s == ".markdown" { return "Markdown" }
+    if s == ".ts" || s == ".tsx" { return "TypeScript" }
+    if s == ".js" || s == ".jsx" || s == ".mjs" { return "JavaScript" }
+    if s == ".toml" { return "TOML" }
+    if s == ".yml" || s == ".yaml" { return "YAML" }
+    if s == ".cpp" || s == ".cc" || s == ".hpp" { return "C++" }
+    if s == ".go" { return "Go" }
+    if s == ".html" { return "HTML" }
+    if s == ".css" { return "CSS" }
+    match syntax.lang_from_name(ed.lang) {
+        .Plain | .Generic => "Text",
+        .Blood => "Blood",
+        .Rust => "Rust",
+        .Swift => "Swift",
+        .Kotlin => "Kotlin",
+        .WebScript => "JavaScript",
+        .Python => "Python",
+        .Shell => "Shell",
+        .Json => "JSON",
+        .C => "C",
+        .Sql => "SQL",
+        .Config => "Config",
+        .Diff => "Diff",
+    }
+}
+
+fn file_glyph(ed: Editor) -> str {
+    let g: u32 = match lang_name(ed) {
+        "Blood" => 0xF058C,
+        "Rust" => 0xF1617,
+        "Python" => 0xF0320,
+        "JavaScript" => 0xF031E,
+        "TypeScript" => 0xF06E6,
+        "Markdown" => 0xF0354,
+        "Shell" => 0xF018D,
+        "JSON" => 0xF0626,
+        "C" => 0xF0671,
+        "C++" => 0xF0672,
+        "Go" => 0xF07D3,
+        "HTML" => 0xF031D,
+        "CSS" => 0xF031C,
+        "TOML" | "YAML" | "Config" => 0xF0493,
+        "Swift" | "Kotlin" | "SQL" => 0xF022E,
+        _ => 0xF0219,
+    }
+    icon(ed, g, "▣")
+}
+
+fn header_buttons(ed: Editor, lay: Layout, p: Pal) -> Line {
+    let r = Line {}
+    let open = ed.panel is .Find
+    let find_st = if open { stb(p.blue, p.seg) } else { st(p.dim, p.bar) }
+    if ed.ui.md && ed.ui.md_hidden { add_act(mut r, " ${icon(ed, 0xF0208, "◉")} Preview ", st(p.blue, p.bar), A_PREVIEW) }
+    add_act(mut r, if lay.cols >= 44 { " ${icon(ed, 0xF0349, "⌕")} Find " } else { " ${icon(ed, 0xF0349, "⌕")} " }, find_st, A_FIND)
+    add_act(mut r, " ${icon(ed, 0xF0633, "⌘")} ", st(p.dim, p.bar), A_PALETTE)
+    add_act(mut r, " ${icon(ed, 0xF0156, "×")} ", st(p.dim, p.bar), A_CLOSE)
+    r
+}
+
+fn header_line(ed: Editor, lay: Layout, p: Pal) -> Line {
+    let r = header_buttons(ed, lay, p)
+    let l = Line {}
+    let room = sat(lay.cols, r.w + 1)
+    add(mut l, " ${file_glyph(ed)} ", st(p.blue, p.bar))
+    add(mut l, fit(file_name(ed.path), sat(room, 5)), stb(p.fg, p.bar))
+    if ed.dirty { add(mut l, " ●", st(p.orange, p.bar)) }
+    if ed.new_file && room > l.w + 7 { add(mut l, " [new]", st(p.green, p.bar)) }
+    if lay.cols >= 60 && ed.ui.folder.len() > 0 && room > l.w + 10 {
+        let f = fit_left(ed.ui.folder, umin(room - l.w - 3, 60))
+        add(mut l, "  ${f}", st(p.faint, p.bar))
+    }
+    pad_to(mut l, sat(lay.cols, r.w), p.bar)
+    append(mut l, r)
+    l
+}
+
+// ---------- status line ----------
+
+fn pending_text(ed: Editor) -> str {
+    let pd = ed.pend
+    let out = ""
+    if pd.count > 0 { out.push("${pd.count}") }
+    if pd.reg != 0 { out.push("\"${chs(pd.reg)}") }
+    if pd.op == OP_DEL { out.push("d") } else if pd.op == OP_CHANGE { out.push("c") } else if pd.op == OP_YANK { out.push("y") } else if pd.op == OP_RIGHT { out.push(">") } else if pd.op == OP_LEFT { out.push("<") } else if pd.op == OP_INDENT { out.push("=") } else if pd.op == OP_TOGGLE { out.push("g~") } else if pd.op == OP_LOWER { out.push("gu") } else if pd.op == OP_UPPER { out.push("gU") }
+    if pd.count2 > 0 { out.push("${pd.count2}") }
+    if pd.prefix == 32 { out.push("␣") } else if pd.prefix == P_GOP { out.push("g") } else if pd.prefix != 0 { out.push(chs(pd.prefix)) }
+    if ed.ins_reg && inserting(ed) { out.push("^R") }
+    out
+}
+
+fn sel_label(ed: Editor) -> str {
+    if !visual(ed) { return "" }
+    let g = sel_region(ed)
+    let rows = g.b.r - g.a.r + 1
+    match g.kind {
+        .Lines => "${rows} ${plural(rows, "line", "lines")}",
+        .Block => if g.right >= EOL_WANT { "${rows}×$$" } else { "${rows}×${g.right - g.left}" },
+        .Chars => {
+            if rows > 1 { return "${rows} lines" }
+            let n = count_chars(sub(ed.lines[g.a.r], g.a.c, g.b.c))
+            "${n} ${plural(n, "char", "chars")}"
+        },
+    }
+}
+
+fn status_line(ed: Editor, lay: Layout, p: Pal) -> Line {
+    let mc = mode_color(ed.mode, p)
+    let l = Line {}
+    add(mut l, " ${mode_label(ed.mode)} ", stb(p.on, mc))
+    let r = Line {}
+    let pend = pending_text(ed)
+    if pend.len() > 0 { add(mut r, " ${pend} ", stb(p.yellow, p.bar)) }
+    if ed.rec != 0 { add(mut r, " ● @${chs(ed.rec)} ", stb(p.red, p.bar)) }
+    let sl = sel_label(ed)
+    if sl.len() > 0 && lay.cols >= 50 { add(mut r, " ${sl} ", st(p.purple, p.bar)) }
+    let pct = if nlines(ed) <= 1 { 100 } else { (ed.row + 1) * 100 / nlines(ed) }
+    let spot = "${ed.row + 1}:${vcol(ed, cur(ed)) + 1}"
+    add(mut r, if lay.cols >= 50 { " ${spot}  ${pct}% " } else { " ${spot} " }, st(p.fg, p.seg))
+    if lay.cols >= 80 {
+        let ind = if ed.opts.expandtab { "${ed.opts.shiftwidth} spaces" } else { "tab ${ed.opts.tabstop}" }
+        add(mut r, " ${ind} ", st(p.dim, p.bar))
+    }
+    if lay.cols >= 64 { add(mut r, " ${lang_name(ed)} ", st(mc, p.seg)) }
+    if lay.cols >= 96 { add(mut r, if ed.crlf { " utf-8 crlf " } else { " utf-8 " }, st(p.dim, p.bar)) }
+    let room = sat(lay.cols, l.w + r.w)
+    if ed.status.len() > 0 && room > 4 {
+        add(mut l, " ${fit(ed.status, room - 2)}", st(if ed.status_err { p.red } else { p.fg }, p.bar))
+    } else if lay.cols >= 56 && room > 8 {
+        let name = fit(file_name(ed.path), umin(room - 5, 32))
+        add(mut l, if ed.dirty { " ${name} ● " } else { " ${name} " }, st(mc, p.seg))
+        let left = sat(lay.cols, l.w + r.w)
+        if ed.one_shot && left > 14 { add(mut l, " (insert)", st(p.green, p.bar)) }
+    }
+    if l.w + r.w > lay.cols { return l }
+    pad_to(mut l, lay.cols - r.w, p.bar)
+    append(mut l, r)
+    l
+}
+
+// ---------- body ----------
+
+/// Per-frame facts shared by every visible row.
+struct Frame {
+    sel_on: bool = false,
+    sel: Region = Region {},
+    pair_on: bool = false,
+    pair: Pos = Pos {},
+    now_hit: u64 = 0,
+    word: str = "",
+    marks: Vec<bool> = [],
+    thumb_a: u64 = 0,
+    thumb_b: u64 = 0,
+}
+
+fn frame_for(ed: Editor, lay: Layout) -> Frame {
+    let f = Frame {}
+    let mode = if ed.mode is .Command { ed.cmd_back } else { ed.mode }
+    if mode is .Visual | .VLine | .VBlock {
+        f.sel_on = true
+        f.sel = sel_region(ed)
+    }
+    if !inserting(ed) {
+        if match_bracket(ed, cur(ed), 20000) is .Some(m) {
+            f.pair_on = true
+            f.pair = m
+        }
+        let l = ed.lines[ed.row]
+        if (ed.mode is .Normal) && l.len() < 4000 && is_word(cp_at(l, ed.col)) {
+            let (a, b) = word_bounds(l, ed.col)
+            if b - a >= 2 && b - a <= 64 { f.word = sub(l, a, b) }
+        }
+    }
+    f.now_hit = hit_here(ed)
+    let n = nlines(ed)
+    if n > lay.body {
+        let size = umax(lay.body * lay.body / n, 1)
+        let span = umax(n - lay.body, ed.scroll)
+        f.thumb_a = umin(ed.scroll * (lay.body - size) / span, lay.body - size)
+        f.thumb_b = f.thumb_a + size
+    }
+    f.marks = Vec.filled<bool>(lay.body, false)
+    if ed.find.shown && n > 0 {
+        let total_n = umax(n, lay.body)
+        let i = 0u64
+        while i < ed.find.hits.len() {
+            let slot = umin(ed.find.hits[i].a.r * lay.body / total_n, lay.body - 1)
+            f.marks[slot] = true
+            i = umax(i + 1, hit_from(ed, pos((slot + 1) * total_n / lay.body + 1, 0)))
+        }
+    }
+    f
+}
+
+fn guide_width(ed: Editor, r: u64) -> u64 {
+    if !blank_line(ed.lines[r]) { return indent_w(ed, r) }
+    let up = 0u64
+    let down = 0u64
+    let k = r
+    while k > 0 && r - k < 20 {
+        k -= 1
+        if !blank_line(ed.lines[k]) { up = indent_w(ed, k); break }
+    }
+    k = r + 1
+    while k <= last_row(ed) && k - r < 20 {
+        if !blank_line(ed.lines[k]) { down = indent_w(ed, k); break }
+        k += 1
+    }
+    umax(up, down)
+}
+
+/// Collects cells into runs of one style.
+struct Run {
+    text: str = "",
+    style: tui.Style = tui.Style {},
+}
+
+fn run_put(mut v: tui.View<Msg>, mut run: Run, s: str, style: tui.Style) {
+    if run.text.len() > 0 && run.style != style {
+        v.span(run.text, run.style)
+        run.text = ""
+    }
+    run.style = style
+    run.text.push(s)
+}
+
+fn cursor_style(ed: Editor, p: Pal) -> tui.Style {
+    let mc = mode_color(ed.mode, p)
+    if inserting(ed) { return tui.Style { foreground: mc, background: if p.rich { p.tint } else { p.line }, underline: true, bold: true } }
+    tui.Style { foreground: p.on, background: mc }
+}
+
+fn draw_bar(mut v: tui.View<Msg>, f: Frame, i: u64, p: Pal) {
+    let thumb = i >= f.thumb_a && i < f.thumb_b
+    if f.marks[i] {
+        v.span(if thumb { "┃" } else { "▪" }, st(p.hit_now, p.bg))
+    } else if thumb {
+        v.span("┃", st(p.faint, p.bg))
+    } else {
+        v.span("┊", st(p.guide, p.bg))
+    }
+}
+
+fn draw_row(mut v: tui.View<Msg>, ed: Editor, lay: Layout, p: Pal, f: Frame, i: u64, spans: Vec<syntax.Span>) {
+    let r = ed.scroll + i
+    let here = r == ed.row
+    let base = if here { p.line } else { p.bg }
+    v.rich(width: .fixed(lay.cols.to_u16()), height: .fixed(1), background: base) { mut v =>
+        if r > last_row(ed) {
+            v.span(" ~${spaces(sat(lay.cols, if lay.bar { 3 } else { 2 }))}", st(p.guide, p.bg))
+            if lay.bar { draw_bar(mut v, f, i, p) }
+        } else {
+            if lay.digits > 0 {
+                let d = if r > ed.row { r - ed.row } else { ed.row - r }
+                let num = if ed.opts.relative && !(here && ed.opts.number) { "${d}" } else { "${r + 1}" }
+                let gutter = " ${spaces(sat(lay.digits, num.len()))}${num}"
+                v.span(gutter, if here { stb(mode_color(ed.mode, p), base) } else { st(p.faint, base) })
+                v.span(" ┊ ", st(p.guide, base))
+            } else {
+                v.span(" ", st(p.fg, base))
+            }
+            draw_cells(mut v, ed, lay, p, f, r, base, spans)
+            if lay.bar { draw_bar(mut v, f, i, p) }
+        }
+    }
+}
+
+fn draw_cells(mut v: tui.View<Msg>, ed: Editor, lay: Layout, p: Pal, f: Frame, r: u64, base: ui.tokens.PackedColor, spans: Vec<syntax.Span>) {
+    let l = ed.lines[r]
+    let tab = ed.opts.tabstop
+    let from = ed.hscroll
+    let to = from + lay.text
+    let show_cur = r == ed.row && !(ed.mode is .Command) && (ed.panel is .None) && !ed.ui.blur
+    let cst = cursor_style(ed, p)
+
+    // selection on this row
+    let sel_on = f.sel_on && r >= f.sel.a.r && r <= f.sel.b.r
+    let s_lo = 0u64
+    let s_hi = 0u64
+    let sel_tail = 0u64
+    if sel_on {
+        let (a, b) = row_span(ed, f.sel, r)
+        s_lo = a
+        s_hi = b
+        if f.sel.kind is .Lines { sel_tail = 1 } else if f.sel.kind is .Chars && r < f.sel.b.r { sel_tail = 1 } else if f.sel.kind is .Chars && b == a { sel_on = false }
+    }
+    let h = 0u64
+    let hits_on = ed.find.shown && ed.find.hits.len() > 0
+    if hits_on {
+        h = hit_from(ed, pos(r, 0))
+        if h > 0 && before(pos(r, 0), ed.find.hits[h - 1].b) { h -= 1 }
+    }
+    let words_on = f.word.len() > 0 && l.len() < 4000
+    let w_at = l.len()
+    if words_on { w_at = next_word(l, f.word, 0) }
+    let sw = umax(ed.opts.shiftwidth, 1)
+    let gw = guide_width(ed, r)
+    let ind = indent_end(l)
+
+    let run = Run {}
+    let c = 0u64
+    let x = 0u64
+    let k = 0u64
+    while c < l.len() && x < to {
+        let b = l.byte(c)
+        let ch = if b < 128 { b.to_u32() } else { cp_at(l, c) }
+        let e = if b < 128 { c + 1 } else { nx(l, c) }
+        let w = cell_w(ch, x, tab)
+        if x + w <= from && !(w == 0 && x >= from) {
+            x += w
+            c = e
+            continue
+        }
+        while k < spans.len() && spans[k].end <= c { k += 1 }
+        let style = st(p.fg, base)
+        if k < spans.len() && spans[k].start <= c {
+            style.foreground = tone_color(spans[k].tone, p)
+            style.italic = spans[k].tone is .Comment
+        }
+        let at = pos(r, c)
+        if words_on {
+            while w_at < l.len() && w_at + f.word.len() <= c { w_at = next_word(l, f.word, w_at + f.word.len()) }
+            if c >= w_at && !(r == ed.row && ed.col >= w_at && ed.col < w_at + f.word.len()) { style.background = p.same }
+        }
+        if f.pair_on && (at == f.pair || at == cur(ed)) {
+            style.background = p.pair
+            style.bold = true
+        }
+        if hits_on {
+            while h < ed.find.hits.len() && !before(at, ed.find.hits[h].b) { h += 1 }
+            if h < ed.find.hits.len() && !before(at, ed.find.hits[h].a) {
+                if h == f.now_hit { style = stb(p.on, p.hit_now) } else { style.background = p.hit }
+            }
+        }
+        if sel_on && c >= s_lo && c < s_hi {
+            style.background = p.sel
+            if !p.rich { style.reverse = true }
+        }
+        if show_cur && c == ed.col { style = cst }
+        if ch == 9 {
+            for t in 0..w {
+                let cx = x + t
+                if cx < from || cx >= to { continue }
+                if c < ind && cx % sw == 0 && !(show_cur && c == ed.col) { run_put(mut v, mut run, "│", st(p.guide, style.background)) } else { run_put(mut v, mut run, " ", style) }
+            }
+        } else if x < from || x + w > to {
+            run_put(mut v, mut run, spaces(umin(x + w, to) - umax(x, from)), style)
+        } else if terminal.is_term_hazard(ch) {
+            run_put(mut v, mut run, "?", style)
+        } else if c < ind && x % sw == 0 && !(show_cur && c == ed.col) {
+            run_put(mut v, mut run, "│", st(p.guide, style.background))
+        } else {
+            run_put(mut v, mut run, l[c..e], style)
+        }
+        x += w
+        c = e
+    }
+    if c >= l.len() {
+        // Cells past the end of the line.
+        let stop = x + sel_tail
+        if show_cur && ed.col >= l.len() { stop = umax(stop, x + 1) }
+        if blank_line(l) { stop = umax(stop, gw) }
+        let blk = sel_on && f.sel.kind is .Block && f.sel.right < EOL_WANT
+        if blk { stop = umax(stop, f.sel.right) }
+        stop = umin(stop, to)
+        let end_x = x
+        let cx = umax(x, from)
+        while cx < stop {
+            let style = st(p.fg, base)
+            let g = " "
+            if cx < end_x + sel_tail || (blk && cx >= f.sel.left && cx < f.sel.right) { style.background = p.sel }
+            if show_cur && cx == end_x && ed.col >= l.len() {
+                style = cst
+            } else if cx < gw && cx % sw == 0 {
+                g = "│"
+                style.foreground = p.guide
+            }
+            run_put(mut v, mut run, g, style)
+            cx += 1
+        }
+        x = umax(x, cx)
+    }
+    let drawn = sat(umin(x, to), from)
+    if drawn < lay.text { run_put(mut v, mut run, spaces(lay.text - drawn), st(p.fg, base)) }
+    if run.text.len() > 0 { v.span(run.text, run.style) }
+}
+
+fn next_word(l: str, w: str, from: u64) -> u64 {
+    let i = from
+    while i < l.len() {
+        let at = l.find_from(w, i) ?? l.len()
+        if at >= l.len() { return l.len() }
+        let e = at + w.len()
+        if (at == 0 || !is_word(cp_at(l, pv(l, at)))) && !is_word(cp_at(l, e)) { return at }
+        i = nx(l, at)
+    }
+    l.len()
+}
+
+// ---------- floating panels ----------
+
+struct Float {
+    on: bool = false,
+    x: u64 = 0,
+    y: u64 = 0,
+    w: u64 = 0,
+    rows: Vec<Line> = [],
+    dim: bool = false,
+    passive: bool = false,
+    edge: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+}
+
+/// Adds a one-line text field of exactly `w` cells.
+fn add_field(mut l: Line, text: str, at: u64, w: u64, focused: bool, fresh: bool, hint: str, p: Pal, act: u64) {
+    let start = l.w
+    let inner = sat(w, 1)
+    let fs = st(p.fg, p.field)
+    let cs = st(p.on, p.blue)
+    add_act(mut l, " ", fs, act)
+    if text.len() == 0 {
+        let h = fit(hint, sat(inner, 1))
+        if focused {
+            let e = nx(h, 0)
+            add_act(mut l, if h.len() > 0 { head(h, e) } else { " " }, cs, act)
+            add_act(mut l, tail(h, e), st(p.faint, p.field), act)
+        } else {
+            add_act(mut l, h, st(p.faint, p.field), act)
+        }
+    } else if fresh && focused {
+        add_act(mut l, fit(text, inner), st(p.fg, p.sel), act)
+    } else {
+        let c = umin(at, text.len())
+        let s = c
+        let used = 0u64
+        while s > 0 {
+            let b = pv(text, s)
+            let g = glyph_w(cp_at(text, b))
+            if used + g + 2 > inner { break }
+            used += g
+            s = b
+        }
+        add_act(mut l, safe(sub(text, s, c)), fs, act)
+        let e = nx(text, c)
+        if focused {
+            let g = if c < text.len() { safe(sub(text, c, e)) } else { " " }
+            add_act(mut l, if width_of(g) > 1 && used + 2 > inner { " " } else { g }, cs, act)
+        } else { e = c }
+        let rest = ""
+        let left = sat(start + w, l.w)
+        while e < text.len() {
+            let g = glyph_w(cp_at(text, e))
+            if g > left { break }
+            left -= g
+            let n = nx(text, e)
+            rest.push(text[e..n])
+            e = n
+        }
+        add_act(mut l, safe(rest), fs, act)
+    }
+    if l.w < start + w { add_act(mut l, spaces(start + w - l.w), fs, act) }
+}
+
+fn find_float(ed: Editor, lay: Layout, p: Pal) -> Float {
+    let w = umin(58, sat(lay.cols, 2))
+    let inner = sat(w, 2)
+    let f = Float { on: true, x: sat(lay.cols, w + 1), y: 1, w, edge: p.border }
+    let fd = ed.find
+    let count = if fd.text.len() == 0 { "" } else if fd.error.len() > 0 { "Invalid" } else { hit_label(ed) }
+    let nav = Line {}
+    if inner >= 34 {
+        add(mut nav, " ${count} ", st(if fd.hits.len() == 0 { p.red } else { p.dim }, p.float))
+        add_act(mut nav, " ↑ ", st(p.fg, p.float), A_PREV)
+        add_act(mut nav, " ↓ ", st(p.fg, p.float), A_NEXT)
+    }
+    add_act(mut nav, " × ", st(p.dim, p.float), A_SHUT)
+    let a = Line {}
+    add_act(mut a, if fd.with_repl { " ▾ " } else { " ▸ " }, st(p.blue, p.float), A_TOGGLE + 4)
+    add_field(mut a, fd.text, fd.at, sat(inner, a.w + nav.w), fd.field == 0, fd.fresh, "Find", p, A_FIELD)
+    append(mut a, nav)
+    f.rows.push(a)
+
+    if fd.with_repl {
+        let b = Line {}
+        let btns = Line {}
+        add(mut btns, " ", st(p.fg, p.float))
+        add_act(mut btns, if inner >= 44 { " Replace " } else { " One " }, st(p.fg, p.seg), A_ONE)
+        add(mut btns, " ", st(p.fg, p.float))
+        add_act(mut btns, " All ", stb(p.on, p.blue), A_ALL)
+        add(mut btns, " ", st(p.fg, p.float))
+        add(mut b, " ⇄ ", st(p.dim, p.float))
+        add_field(mut b, fd.repl, fd.at, sat(inner, b.w + btns.w), fd.field == 1, false, "Replace", p, A_FIELD + 1)
+        append(mut b, btns)
+        f.rows.push(b)
+    }
+    let t = Line {}
+    add(mut t, "   ", st(p.fg, p.float))
+    let wide = inner >= 50
+    let labels: Vec<str> = if wide { [" Aa Case ", " W Word ", " .* Regex ", " ≡ In selection "] } else { [" Aa ", " W ", " .* ", " ≡ "] }
+    let ons: Vec<bool> = [fd.case, fd.word, fd.regex, fd.scoped]
+    for i in 0..4 {
+        let off = if i == 3 && !fd.has_scope { p.faint } else { p.dim }
+        add_act(mut t, labels[i], if ons[i] { stb(p.on, p.blue) } else { st(off, p.seg) }, A_TOGGLE + i)
+        add(mut t, " ", st(p.fg, p.float))
+    }
+    f.rows.push(t)
+    if fd.error.len() > 0 {
+        let e = Line {}
+        add(mut e, " ${fit(fd.error, sat(inner, 2))}", st(p.red, p.float))
+        f.rows.push(e)
+    }
+    f
+}
+
+/// The `:` and `/` prompt, drawn on the bottom row as in Vim.
+fn cmd_line(ed: Editor, lay: Layout, p: Pal) -> Line {
+    let l = Line {}
+    add(mut l, chs(ed.cmd_kind), stb(p.yellow, p.bg))
+    let note = ""
+    if ed.cmd_kind != 58 && ed.cmd.len() > 0 && lay.cols >= 40 {
+        note = " ${if ed.find.error.len() > 0 { "Invalid" } else { hit_label(ed) }} "
+    }
+    let room = sat(lay.cols, 1 + width_of(note))
+    let c = umin(ed.cmd_at, ed.cmd.len())
+    let s = c
+    let used = 0u64
+    while s > 0 {
+        let b = pv(ed.cmd, s)
+        let g = glyph_w(cp_at(ed.cmd, b))
+        if used + g + 2 > room { break }
+        used += g
+        s = b
+    }
+    add(mut l, safe(sub(ed.cmd, s, c)), st(p.fg, p.bg))
+    let e = nx(ed.cmd, c)
+    let g = if c < ed.cmd.len() { safe(sub(ed.cmd, c, e)) } else { " " }
+    add(mut l, if l.w + width_of(g) > 1 + room { " " } else { g }, st(p.on, p.yellow))
+    let rest = ""
+    let left = sat(1 + room, l.w)
+    while e < ed.cmd.len() {
+        let w = glyph_w(cp_at(ed.cmd, e))
+        if w > left { break }
+        left -= w
+        let n = nx(ed.cmd, e)
+        rest.push(ed.cmd[e..n])
+        e = n
+    }
+    add(mut l, safe(rest), st(p.fg, p.bg))
+    pad_to(mut l, sat(lay.cols, width_of(note)), p.bg)
+    add(mut l, note, st(p.dim, p.bg))
+    l
+}
+
+fn wild_on(ed: Editor) -> bool { (ed.mode is .Command) && ed.comp.len() > 1 }
+
+/// Tab completions in one row above the prompt, like Vim's wildmenu.
+fn wild_line(ed: Editor, lay: Layout, p: Pal) -> Line {
+    let l = Line {}
+    let first = ed.comp_at
+    let used = width_of(ed.comp[first]) + 2
+    while first > 0 && used + width_of(ed.comp[first - 1]) + 2 <= lay.cols {
+        first -= 1
+        used += width_of(ed.comp[first]) + 2
+    }
+    for i in first..ed.comp.len() {
+        let item = " ${ed.comp[i]} "
+        if l.w > 0 && l.w + width_of(item) > lay.cols { break }
+        add_act(mut l, item, if i == ed.comp_at { stb(p.on, p.yellow) } else { st(p.fg, p.seg) }, A_ITEM + i)
+    }
+    l
+}
+
+fn item_row(label: str, right: str, inner: u64, on: bool, p: Pal, act: u64) -> Line {
+    let bg = if on { p.sel } else { p.float }
+    let l = Line {}
+    add_act(mut l, if on { "▌ " } else { "  " }, st(p.blue, bg), act)
+    let rw = if inner > 30 { width_of(right) } else { 0 }
+    add_act(mut l, fit(label, sat(inner, rw + 5)), st(p.fg, bg), act)
+    add_act(mut l, spaces(sat(inner, l.w + rw + 1)), st(p.fg, bg), act)
+    if rw > 0 { add_act(mut l, right, st(p.dim, bg), act) }
+    add_act(mut l, " ", st(p.fg, bg), act)
+    l
+}
+
+fn list_room(lay: Layout) -> u64 { umax(umin(12, sat(lay.rows, 8)), 1) }
+
+fn palette_float(ed: Editor, lay: Layout, p: Pal) -> Float {
+    let w = umin(64, sat(lay.cols, 4))
+    let inner = sat(w, 2)
+    let f = Float { on: true, x: sat(lay.cols, w) / 2, y: umin(umax(lay.rows / 6, 1), sat(lay.rows, 6)), w, edge: p.blue, dim: true }
+    let a = Line {}
+    add(mut a, " › ", stb(p.blue, p.float))
+    add_field(mut a, ed.pal, ed.pal.len(), sat(inner, 4), true, false, "Type a command", p, 0)
+    f.rows.push(a)
+    let cmds = cmds_for(ed)
+    let idx = palette_matches(ed)
+    if idx.len() == 0 {
+        let l = Line {}
+        add(mut l, "  No matching commands", st(p.dim, p.float))
+        f.rows.push(l)
+    }
+    let room = list_room(lay)
+    let first = if ed.pal_at >= room { ed.pal_at + 1 - room } else { 0 }
+    for i in first..umin(idx.len(), first + room) {
+        let c = cmds[idx[i]]
+        f.rows.push(item_row(c.title, c.shortcut, inner, i == ed.pal_at, p, A_ITEM + i))
+    }
+    f
+}
+
+fn menu_items() -> Vec<str> { ["Cut", "Copy", "Paste", "Select All", "Block Select", "Find"] }
+
+fn menu_float(ed: Editor, lay: Layout, p: Pal) -> Float {
+    let items = menu_items()
+    let w = umin(20, lay.cols)
+    let h = items.len() + 2
+    let f = Float { on: true, x: umin(ed.menu_x, sat(lay.cols, w)), y: umin(ed.menu_y, sat(lay.rows, h)), w, edge: p.border }
+    for i in 0..items.len() { f.rows.push(item_row(items[i], "", sat(w, 2), i == ed.menu_at, p, A_ITEM + i)) }
+    f
+}
+
+fn info_float(ed: Editor, lay: Layout, p: Pal) -> Float {
+    let w = umin(76, sat(lay.cols, 4))
+    let inner = sat(w, 2)
+    let room = list_room(lay)
+    let shown = umin(room, ed.info.len())
+    let f = Float { on: true, x: sat(lay.cols, w) / 2, y: sat(lay.rows, shown + 3) / 2, w, edge: p.border, dim: true }
+    let t = Line {}
+    add(mut t, " ${ed.info_title}", stb(p.blue, p.float))
+    f.rows.push(t)
+    for i in ed.info_at..umin(ed.info.len(), ed.info_at + room) {
+        let l = Line {}
+        add(mut l, " ${fit(ed.info[i], sat(inner, 2))}", st(p.fg, p.float))
+        f.rows.push(l)
+    }
+    f
+}
+
+fn confirm_float(ed: Editor, lay: Layout, p: Pal) -> Float {
+    let w = umin(50, sat(lay.cols, 2))
+    let inner = sat(w, 2)
+    let f = Float { on: true, x: sat(lay.cols, w) / 2, y: sat(lay.rows, 6) / 2, w, edge: p.orange, dim: true }
+    let t = Line {}
+    add(mut t, "  Unsaved changes", stb(p.orange, p.float))
+    f.rows.push(t)
+    let m = Line {}
+    add(mut m, "  ${fit("Save changes to ${file_name(ed.path)}?", sat(inner, 4))}", st(p.fg, p.float))
+    f.rows.push(m)
+    f.rows.push(Line {})
+    let b = Line {}
+    let labels: Vec<str> = [" Save ", " Discard ", " Cancel "]
+    let colors: Vec<ui.tokens.PackedColor> = [p.green, p.red, p.blue]
+    pad_to(mut b, sat(inner, 26) / 2, p.float)
+    for i in 0..3 {
+        add_act(mut b, labels[i], if i == ed.confirm_at { stb(p.on, colors[i]) } else { st(colors[i], p.seg) }, A_CONFIRM + i)
+        add(mut b, " ", st(p.fg, p.float))
+    }
+    f.rows.push(b)
+    f
+}
+
+fn hints_for(ed: Editor) -> Vec<str> {
+    let pre = ed.pend.prefix
+    if pre == 32 {
+        let items: Vec<str> = ["f|Find", "r|Replace", "p|Commands", "y|Copy", "x|Cut", "P|Paste", "a|Select all", "u|Undo", "w|Save", "q|Close", "n|Relative numbers", "h|Clear highlight"]
+        if ed.ui.md {
+            items.push("t|Full preview")
+            items.push("s|Toggle split")
+            items.push("e|Focus preview")
+        }
+        return items
+    }
+    if pre == 122 { return ["z|Center line", "t|Line to top", "b|Line to bottom"] }
+    if pre == 103 {
+        if ed.pend.op != 0 { return ["g|First line", "e|Prev word end", "_|Last non-blank"] }
+        if visual(ed) { return ["g|First line", "e|Prev word end", "_|Last non-blank", "v|Swap selection", "J|Join raw", "~|Toggle case", "u|Lowercase", "U|Uppercase"] }
+        return ["g|First line", "e|Prev word end", "_|Last non-blank", "v|Reselect", "i|Last insert", "I|Insert at col 0", "J|Join raw", "p|Put after", "~|Toggle case", "u|Lowercase", "U|Uppercase"]
+    }
+    if pre == 34 {
+        let out: Vec<str> = ["+|Clipboard", "_|Black hole", "a-z|Named"]
+        for r in ed.regs {
+            if out.len() >= 12 { break }
+            out.push("${chs(r.name)}|${fit(r.text.replace("\n", "⏎"), 16)}")
+        }
+        return out
+    }
+    []
+}
+
+fn hint_float(ed: Editor, lay: Layout, p: Pal) -> Float {
+    if !(ed.mode is .Normal) && !visual(ed) { return Float {} }
+    let items = hints_for(ed)
+    if items.len() == 0 || lay.cols < 30 || lay.rows < 10 { return Float {} }
+    let cell = 22u64
+    let ncol = umax(umin(3, sat(lay.cols, 6) / cell), 1)
+    let nrow = umin((items.len() + ncol - 1) / ncol, sat(lay.rows, 6))
+    let w = ncol * cell + 3
+    let f = Float { on: true, x: sat(lay.cols, w + 2), y: sat(lay.rows, nrow + 3), w, edge: p.border, passive: true }
+    for r in 0..nrow {
+        let l = Line {}
+        add(mut l, " ", st(p.fg, p.float))
+        for c in 0..ncol {
+            let i = c * nrow + r
+            if i >= items.len() { break }
+            let cut = items[i].find("|") ?? 0
+            let key = head(items[i], cut)
+            let start = l.w
+            add(mut l, key, stb(p.orange, p.float))
+            add(mut l, " ${fit(tail(items[i], cut + 1), sat(cell, key.len() + 2))}", st(p.fg, p.float))
+            pad_to(mut l, start + cell, p.float)
+        }
+        f.rows.push(l)
+    }
+    f
+}
+
+fn float_for(ed: Editor, lay: Layout, p: Pal) -> Float {
+    match ed.panel {
+        .Find => find_float(ed, lay, p),
+        .Palette => palette_float(ed, lay, p),
+        .Menu => menu_float(ed, lay, p),
+        .Info => info_float(ed, lay, p),
+        .Confirm => confirm_float(ed, lay, p),
+        .None => if ed.mode is .Command { Float {} } else { hint_float(ed, lay, p) },
+    }
+}
+
+fn draw_float(mut v: tui.View<Msg>, f: Float, p: Pal) {
+    let inner = sat(f.w, 2)
+    v.overlay("ed_float", tui.Overlay {
+        anchor: .Absolute, offset_x: f.x.to_i16(), offset_y: f.y.to_i16(),
+        width: .fixed(f.w.to_u16()), height: .fixed((f.rows.len() + 2).to_u16()),
+        background: p.float, border: .Rounded, border_color: f.edge,
+        backdrop: f.dim, backdrop_alpha: if f.dim { 110 } else { 0 }, trap_focus: false,
+    }) { mut v =>
+        for l in f.rows { draw_line(mut v, l, inner, p.float) }
+    }
+}
+
+// ---------- drawing ----------
+
+fn cache_lexers(mut ed: Editor, upto: u64, mut spans: Vec<syntax.Span>) {
+    if ed.lexers.len() == 0 { ed.lexers.push(syntax.start(ed.lang)) }
+    while ed.lexers.len() <= upto {
+        let r = ed.lexers.len() - 1
+        let lx = ed.lexers[r]
+        syntax.lex_line(mut lx, lex_src(ed.lines[r]), mut spans)
+        ed.lexers.push(lx)
+    }
+}
+
+fn lex_src(l: str) -> str { if l.len() > 4000 { head(l, 4000) } else { l.clone() } }
+
+fn draw_editor(mut ed: Editor, mut v: tui.View<Msg>) {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    draw_editor_in(mut ed, mut v, cols, rows)
+}
+
+fn draw_editor_in(mut ed: Editor, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    apply_layout(mut ed, cols, rows)
+    if ed.find.shown { refresh_hits(mut ed) }
+    let lay = layout(ed)
+    let p = editor_pal(v.theme())
+    let spans = Vec.new<syntax.Span>()
+    let markdown = ed.lang == "markdown"
+    let colored = ed.lang.len() > 0 && !markdown
+    let start = umin(ed.scroll, last_row(ed))
+    ed.scroll = start
+    if markdown {
+        if ed.md_lex.len() == 0 { ed.md_lex.push(MdLex {}) }
+        while ed.md_lex.len() <= start {
+            let r = ed.md_lex.len() - 1
+            let mx = ed.md_lex[r].clone()
+            spans = []
+            lex_md(mut mx, ed.lines[r], mut spans)
+            ed.md_lex.push(mx)
+        }
+    }
+    let mx = if markdown { ed.md_lex[start].clone() } else { MdLex {} }
+    if colored { cache_lexers(mut ed, start, mut spans) }
+    let lx = if colored { ed.lexers[start] } else { syntax.start("") }
+    let f = frame_for(ed, lay)
+    let head_l = header_line(ed, lay, p)
+    let foot = if ed.mode is .Command { cmd_line(ed, lay, p) } else { status_line(ed, lay, p) }
+    let fl = float_for(ed, lay, p)
+    v.col_keyed("editor", width: .Fill, height: .Fill, background: p.bg) { mut v =>
+        draw_line(mut v, head_l, lay.cols, p.bar)
+        for i in 0..lay.body {
+            spans = []
+            if colored && start + i <= last_row(ed) {
+                syntax.lex_line(mut lx, lex_src(ed.lines[start + i]), mut spans)
+                if ed.lexers.len() == start + i + 1 { ed.lexers.push(lx) }
+            }
+            if markdown && start + i <= last_row(ed) {
+                lex_md(mut mx, ed.lines[start + i], mut spans)
+                if ed.md_lex.len() == start + i + 1 { ed.md_lex.push(mx.clone()) }
+            }
+            if i + 1 == lay.body && wild_on(ed) { draw_line(mut v, wild_line(ed, lay, p), lay.cols, p.seg) } else { draw_row(mut v, ed, lay, p, f, i, spans) }
+        }
+        draw_line(mut v, foot, lay.cols, p.bar)
+        if fl.on && fl.w > 4 { draw_float(mut v, fl, p) }
+    }
+}
+
+// ---------- palette and panel keys ----------
+
+fn pc(id: u32, title: str, keys_: str, group: str) -> tui.CommandSpec {
+    tui.CommandSpec { id, title: title.clone(), hint: "", shortcut: keys_.clone(), group: group.clone() }
+}
+
+fn palette_cmds() -> Vec<tui.CommandSpec> {
+    [
+        pc(0, "Save file", ":w", "File"),
+        pc(1, "Save and close", ":wq", "File"),
+        pc(2, "Close editor", "Space q", "File"),
+        pc(3, "Reload from disk", ":e", "File"),
+        pc(4, "Find", "Space f", "Search"),
+        pc(5, "Find and replace", "Space r", "Search"),
+        pc(6, "Clear search highlight", ":noh", "Search"),
+        pc(7, "Undo", "u", "Edit"),
+        pc(8, "Redo", "Ctrl-R", "Edit"),
+        pc(9, "Copy", "Space y", "Edit"),
+        pc(10, "Cut", "Space x", "Edit"),
+        pc(11, "Paste", "Space P", "Edit"),
+        pc(12, "Select all", "Space a", "Edit"),
+        pc(13, "Start block selection", "Ctrl-V", "Edit"),
+        pc(14, "Reindent file", "gg=G", "Edit"),
+        pc(15, "Sort lines", ":sort", "Edit"),
+        pc(16, "Toggle relative numbers", ":set rnu!", "View"),
+        pc(17, "Toggle line numbers", ":set nu!", "View"),
+        pc(18, "Toggle ignore case", ":set ic!", "Search"),
+        pc(19, "Toggle auto-indent", ":set ai!", "Edit"),
+        pc(20, "Toggle expand tabs", ":set et!", "Edit"),
+        pc(21, "Go to line", ":", "Go"),
+        pc(22, "Show registers", ":reg", "View"),
+        pc(23, "Show marks", ":marks", "View"),
+        pc(24, "Show options", ":set", "View"),
+    ]
+}
+
+fn cmds_for(ed: Editor) -> Vec<tui.CommandSpec> {
+    let cmds = palette_cmds()
+    if ed.ui.md {
+        cmds.push(pc(25, "Show full Markdown preview", "Ctrl-K", "Markdown"))
+        cmds.push(pc(26, "Toggle split preview", "Space s", "Markdown"))
+        cmds.push(pc(27, "Focus Markdown preview", "Ctrl-W", "Markdown"))
+        cmds.push(pc(28, "Toggle synchronized scrolling", "", "Markdown"))
+    }
+    cmds
+}
+
+fn palette_matches(ed: Editor) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    tui.filter_commands(cmds_for(ed), ed.pal, mut out)
+    out
+}
+
+fn open_palette(mut ed: Editor) {
+    leave_insert(mut ed)
+    ed.pend = Pending {}
+    ed.pal = ""
+    ed.pal_at = 0
+    ed.panel = .Palette
+}
+
+fn start_block(mut ed: Editor) {
+    leave_insert(mut ed)
+    if visual(ed) { ed.mode = .VBlock } else { enter_visual(mut ed, .VBlock) }
+    ed.soft_sel = false
+}
+
+fn run_palette(mut ed: Editor, i: u64) {
+    let idx = palette_matches(ed)
+    if i >= idx.len() { return }
+    ed.panel = .None
+    begin_group(mut ed)
+    let id = idx[i]
+    if id == 0 { ed.action = .Save } else if id == 1 { ed.quit_after_save = true; ed.action = .Save } else if id == 2 { ed.action = .Quit } else if id == 3 { run_ex(mut ed, "e") } else if id == 4 { open_find(mut ed, false) } else if id == 5 { open_find(mut ed, true) } else if id == 6 { ed.find.shown = false } else if id == 7 { exit_visual(mut ed); editor_undo(mut ed) } else if id == 8 { exit_visual(mut ed); editor_redo(mut ed) } else if id == 9 { do_copy(mut ed, false) } else if id == 10 { do_copy(mut ed, true) } else if id == 11 { do_paste(mut ed) } else if id == 12 { select_all(mut ed) } else if id == 13 { start_block(mut ed) } else if id == 14 {
+        exit_visual(mut ed)
+        reindent(mut ed, 0, last_row(ed))
+    } else if id == 15 {
+        if visual(ed) { exit_visual(mut ed); run_ex(mut ed, "'<,'>sort") } else { run_ex(mut ed, "sort") }
+    } else if id == 16 { ed.opts.relative = !ed.opts.relative } else if id == 17 {
+        let on = !(ed.opts.number || ed.opts.relative)
+        ed.opts.number = on
+        ed.opts.relative = on
+    } else if id == 18 { ed.opts.ignorecase = !ed.opts.ignorecase } else if id == 19 { ed.opts.autoindent = !ed.opts.autoindent } else if id == 20 { ed.opts.expandtab = !ed.opts.expandtab } else if id == 21 { exit_visual(mut ed); open_cmd(mut ed, 58, "") } else if id == 22 { show_regs(mut ed) } else if id == 23 { show_marks(mut ed, false) } else if id >= 25 { ed.ui.md_req = id - 24 } else { ex_set(mut ed, "") }
+    commit(mut ed)
+    ed.changed = false
+    clamp_cursor(mut ed)
+    keep_visible(mut ed)
+}
+
+fn run_menu(mut ed: Editor, i: u64) {
+    ed.panel = .None
+    if i == 0 { do_copy(mut ed, true) } else if i == 1 { do_copy(mut ed, false) } else if i == 2 { do_paste(mut ed) } else if i == 3 { select_all(mut ed) } else if i == 4 { start_block(mut ed) } else { open_find(mut ed, false) }
+    clamp_cursor(mut ed)
+}
+
+fn open_confirm(mut ed: Editor) {
+    close_cmd(mut ed, true)
+    leave_insert(mut ed)
+    commit(mut ed)
+    ed.panel = .Confirm
+    ed.confirm_at = 0
+}
+
+fn run_confirm(mut ed: Editor, i: u64) {
+    ed.panel = .None
+    if i == 0 { ed.quit_after_save = true; ed.action = .Save }
+    if i == 1 { ed.force_quit = true; ed.action = .Quit }
+}
+
+fn step_index(at: u64, n: u64, down: bool) -> u64 {
+    if n == 0 { return 0 }
+    if down { (at + 1) % n } else { (at + n - 1) % n }
+}
+
+fn panel_key(mut ed: Editor, k: u32) {
+    let esc = k == terminal.KEY_ESCAPE || k == ctrl(99)
+    let down = k == terminal.KEY_DOWN || k == ctrl(110) || k == terminal.KEY_TAB
+    let up = k == terminal.KEY_UP || k == ctrl(112) || k == K_STAB
+    let enter = k == terminal.KEY_ENTER
+    match ed.panel {
+        .Find => {
+            ed.status = ""
+            find_key(mut ed, k)
+        },
+        .Palette => {
+            if esc { ed.panel = .None; return }
+            if enter { run_palette(mut ed, ed.pal_at); return }
+            if down || up { ed.pal_at = step_index(ed.pal_at, palette_matches(ed).len(), down); return }
+            let at = ed.pal.len()
+            if field_key(mut ed.pal, mut at, k) { ed.pal_at = 0 }
+        },
+        .Menu => {
+            if down || up || k == 106 || k == 107 { ed.menu_at = step_index(ed.menu_at, 6, down || k == 106); return }
+            if enter { run_menu(mut ed, ed.menu_at); return }
+            if k == 120 { run_menu(mut ed, 0); return }
+            if k == 99 { run_menu(mut ed, 1); return }
+            if k == 112 { run_menu(mut ed, 2); return }
+            ed.panel = .None
+        },
+        .Info => {
+            let max_at = sat(ed.info.len(), list_room(layout(ed)))
+            if down || k == 106 { ed.info_at = umin(ed.info_at + 1, max_at) } else if up || k == 107 { ed.info_at = sat(ed.info_at, 1) } else { ed.panel = .None }
+        },
+        .Confirm => {
+            if esc || k == 99 { ed.panel = .None } else if enter { run_confirm(mut ed, ed.confirm_at) } else if k == 115 || k == 121 { run_confirm(mut ed, 0) } else if k == 100 || k == 110 { run_confirm(mut ed, 1) } else if down || k == terminal.KEY_RIGHT || k == 108 { ed.confirm_at = step_index(ed.confirm_at, 3, true) } else if up || k == terminal.KEY_LEFT || k == 104 { ed.confirm_at = step_index(ed.confirm_at, 3, false) }
+        },
+        .None => (),
+    }
+}
+
+// ---------- mouse ----------
+
+fn click_act(mut ed: Editor, a: u64) {
+    if a == A_FIND {
+        if ed.panel is .Find { close_find(mut ed) } else {
+            close_cmd(mut ed, true)
+            open_find(mut ed, false)
+        }
+    } else if a == A_PREVIEW {
+        ed.ui.md_req = if ed.ui.cols < SPLIT_MIN { 1 } else { 2 }
+    } else if a == A_PALETTE {
+        close_cmd(mut ed, true)
+        open_palette(mut ed)
+    } else if a == A_CLOSE {
+        close_cmd(mut ed, true)
+        ed.panel = .None
+        ed.action = .Quit
+    } else if a == A_FIELD || a == A_FIELD + 1 {
+        if ed.find.field != a - A_FIELD { focus_field(mut ed, a - A_FIELD) }
+    } else if a >= A_TOGGLE && a <= A_TOGGLE + 4 {
+        find_toggle(mut ed, a - A_TOGGLE)
+    } else if a == A_PREV { find_step(mut ed, true) } else if a == A_NEXT { find_step(mut ed, false) } else if a == A_SHUT { close_find(mut ed) } else if a == A_ONE { replace_one(mut ed) } else if a == A_ALL { replace_all(mut ed) } else if a >= A_CONFIRM && a <= A_CONFIRM + 2 {
+        run_confirm(mut ed, a - A_CONFIRM)
+    } else if a >= A_ITEM {
+        let i = a - A_ITEM
+        if ed.panel is .Palette { run_palette(mut ed, i) } else if ed.panel is .Menu { run_menu(mut ed, i) } else if ed.mode is .Command {
+            if ed.comp.len() == 0 { complete_cmd(mut ed, false) }
+            if i < ed.comp.len() {
+                ed.comp_at = i
+                ed.cmd = "${ed.comp_base}${ed.comp[i]}"
+                ed.cmd_at = ed.cmd.len()
+            }
+        }
+    }
+}
+
+fn bar_jump(mut ed: Editor, lay: Layout, y: u64) {
+    let i = umin(sat(y, lay.top), lay.body - 1)
+    let max_s = sat(nlines(ed), lay.body)
+    ed.scroll = if lay.body > 1 { i * max_s / (lay.body - 1) } else { 0 }
+}
+
+/// Handles one mouse event. Returns whether the screen should be redrawn.
+fn editor_mouse(mut ed: Editor, kind: u8, button: u8, x: u64, y: u64, mods: u8, now: u64) -> bool {
+    let lay = layout(ed)
+    let p = Pal {}
+    let fl = float_for(ed, lay, p)
+    let inside = fl.on && !fl.passive && x >= fl.x && x < fl.x + fl.w && y >= fl.y && y < fl.y + fl.rows.len() + 2
+    let in_body = y >= lay.top && y < lay.top + lay.body
+    let col = ed.hscroll + sat(x, lay.left)
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if ed.panel is .Palette || ed.panel is .Info { panel_key(mut ed, if down { terminal.KEY_DOWN } else { terminal.KEY_UP }); return true }
+        if ed.panel is .Confirm || ed.panel is .Menu { return false }
+        editor_scroll(mut ed, down, 3)
+        return true
+    }
+    if kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT {
+        ed.hscroll = if kind == terminal.MOUSE_SCROLL_LEFT { sat(ed.hscroll, 4) } else { ed.hscroll + 4 }
+        return true
+    }
+    if kind == terminal.MOUSE_MOVE {
+        if ed.panel is .Menu && inside && y > fl.y && y <= fl.y + fl.rows.len() {
+            ed.menu_at = y - fl.y - 1
+            return true
+        }
+        return false
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        let was = ed.ui.dragging || ed.ui.bar_drag
+        if ed.ui.dragging { mouse_release(mut ed) }
+        ed.ui.dragging = false
+        ed.ui.bar_drag = false
+        return was
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if ed.ui.bar_drag { bar_jump(mut ed, lay, y); return true }
+        if !ed.ui.dragging { return false }
+        let r = ed.scroll + sat(y, lay.top)
+        let c = col
+        if y < lay.top { r = sat(ed.scroll, 1) }
+        if y >= lay.top + lay.body { r = ed.scroll + lay.body }
+        if x < lay.left && ed.hscroll > 0 { c = sat(ed.hscroll, 2) }
+        if x >= lay.left + lay.text { c = ed.hscroll + lay.text }
+        mouse_drag(mut ed, r, c)
+        return true
+    }
+    if kind != terminal.MOUSE_PRESS { return false }
+    ed.ui.dragging = false
+    if ed.confirm_sub { return false }
+    if inside {
+        if y > fl.y && y <= fl.y + fl.rows.len() && x > fl.x {
+            click_act(mut ed, act_at(fl.rows[y - fl.y - 1], x - fl.x - 1))
+        }
+        return true
+    }
+    if ed.panel is .Confirm { return false }
+    if ed.panel is .Palette || ed.panel is .Menu || ed.panel is .Info {
+        ed.panel = .None
+        return true
+    }
+    if y == 0 {
+        click_act(mut ed, act_at(header_line(ed, lay, p), x))
+        return true
+    }
+    if !in_body { return false }
+    if y + 1 == lay.top + lay.body && wild_on(ed) {
+        click_act(mut ed, act_at(wild_line(ed, lay, p), x))
+        return true
+    }
+    if lay.bar && x == lay.cols - 1 {
+        ed.ui.bar_drag = true
+        bar_jump(mut ed, lay, y)
+        return true
+    }
+    if ed.panel is .Find { close_find(mut ed) }
+    let r = umin(ed.scroll + y - lay.top, last_row(ed))
+    if button == 2 {
+        let at = mouse_pos(ed, r, col)
+        let keep = false
+        if visual(ed) {
+            let g = sel_region(ed)
+            if r >= g.a.r && r <= g.b.r {
+                let (lo, hi) = row_span(ed, g, r)
+                keep = g.kind is .Lines || (at.c >= lo && at.c <= hi)
+            }
+        }
+        if !keep {
+            mouse_press(mut ed, r, col, 1, false, false)
+            mouse_release(mut ed)
+        }
+        ed.panel = .Menu
+        ed.menu_x = x
+        ed.menu_y = y
+        ed.menu_at = 0
+        return true
+    }
+    if button != 0 { return false }
+    let again = ed.ui.clicks > 0 && x == ed.ui.click_x && y == ed.ui.click_y && now >= ed.ui.click_ns && now - ed.ui.click_ns < 450000000
+    ed.ui.clicks = if again && ed.ui.clicks < 3 { ed.ui.clicks + 1 } else { 1 }
+    ed.ui.click_ns = now
+    ed.ui.click_x = x
+    ed.ui.click_y = y
+    ed.ui.dragging = true
+    mouse_press(mut ed, r, col, ed.ui.clicks, (mods & terminal.MOD_SHIFT) != 0, (mods & terminal.MOD_ALT) != 0)
+    true
+}

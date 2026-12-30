@@ -1,0 +1,93 @@
+namespace files
+
+test "rename keeps extensions and refuses bad names" {
+    assert stem_end("report.pdf", false) == 6
+    assert stem_end("site.tar.gz", false) == 4
+    assert stem_end(".zshrc", false) == 6
+    assert stem_end("v1.2", true) == 4
+    assert name_problem("notes.txt") == ""
+    assert name_problem("  ").len() > 0
+    assert name_problem("..").len() > 0
+    assert name_problem("a/b").len() > 0
+    assert name_problem("a\nb").len() > 0
+}
+
+test "ctrl+r and f2 rename in place without overwriting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-rename")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let a = std.path.join(root, "a.txt")
+            let b = std.path.join(root, "b.txt")
+            std.sys.write_text(a, "one")?
+            std.sys.write_text(b, "two")?
+            let s = State.blank(root.clone(), "")
+            s.token = "aa"
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(100, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            let ctrl_r = terminal.Event.Key { code: 'r', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+
+            s.cmd_rename = true
+            route(mut app, mut s, ctrl_r)
+            assert s.renaming.path == ""
+            assert app.contains("⌘R/f2")
+            let _ = wire(mut s, "aa;rename")
+            assert s.renaming.path == a
+            route(mut app, mut s, press('z'))
+            let _ = wire(mut s, "aa;rename")
+            assert s.renaming.input.text() == "az.txt"
+            end_rename(mut s)
+            s.cmd_rename = false
+
+            route(mut app, mut s, ctrl_r)
+            assert s.renaming.path == a && s.renaming.input.caret() == 1
+            let focused = false
+            app.draw { mut v =>
+                draw(mut s, mut v)
+                focused = v.is_focused(tui.Id.root().child("root").child("search"))
+            }
+            assert !focused
+            assert app.contains("Renaming a.txt")
+
+            // Keys edit the name and leave navigation alone.
+            route(mut app, mut s, press(terminal.KEY_BACKSPACE))
+            route(mut app, mut s, press('b'))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.renaming.problem.contains("already exists")
+            assert std.sys.Fs.read_text(b)? == "two"
+            route(mut app, mut s, press('q'))
+            assert s.pending is .Stay && s.renaming.problem == ""
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            let bq = std.path.join(root, "bq.txt")
+            assert s.renaming.path == "" && !path_taken(a) && path_taken(bq)
+            assert s.outbox == wire_message("op=changed")
+            if selected_entry(s) is .Some(e) { assert e.path == bq } else { assert false }
+
+            route(mut app, mut s, press(terminal.KEY_F1 + 1))
+            assert s.renaming.path == bq
+            let _ = wire(mut s, "x")
+            assert s.renaming.input.text() == "bqx.txt"
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            assert s.renaming.path == "" && s.pending is .Stay && path_taken(bq)
+
+            // Renaming a search result uses its own name.
+            std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+            std.sys.write_text(std.path.join(root, "sub/deep.md"), "")?
+            refresh(mut s)
+            let _ = s.search.insert("deep")
+            apply_view(mut s)
+            route(mut app, mut s, ctrl_r)
+            assert s.renaming.input.text() == "deep.md"
+            let _ = on_msg(mut s, .FilterAll)
+            assert s.renaming.path == ""
+
+            assert rename_item(b, "B.txt") is .Done { .. }
+            true
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

@@ -1,0 +1,155 @@
+namespace patch.dividers
+
+// Draws a divider line above each shell prompt in the native window, and adds a shortcut,
+// a command palette entry, and a setting that show or hide those lines.
+
+const BEGIN: str = "// ---- dividers patch begin ----\n"
+const END: str = "// ---- dividers patch end ----\n\n"
+const SECTION: str = "// ---- "
+const OPS_FILE: str = "pkg/vt/ops.blood"
+const SESSION_FILE: str = "pkg/ui/terminal/session.blood"
+const RENDER_FILE: str = "pkg/ui/terminal/render.blood"
+const CONFIG_FILE: str = "apps/bterm/config.blood"
+const KEYMAP_FILE: str = "apps/bterm/keymap.blood"
+const KTESTS_FILE: str = "apps/bterm/keymap_tests.blood"
+const CHROME_FILE: str = "apps/bterm/chrome.blood"
+const MAIN_FILE: str = "apps/bterm/main.blood"
+
+/// (file, old text, new text). Each new text is unique, so running this again changes nothing.
+fn edits() -> Vec<(str, str, str)> {
+    [
+        (OPS_FILE, "    let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }\n", "    if kind is .All { op_drop_erased_marks(mut s, mode) }\n    let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }\n"),
+        (SESSION_FILE, "    pub cursor_blink_enabled: bool = true,\n", "    pub cursor_blink_enabled: bool = true,\n    pub command_dividers: bool = false,\n"),
+        (RENDER_FILE, "        emit_prompt_gutter_marks(mut v, state, rows, pad_x, pad_y, ch)\n", "        emit_command_dividers(mut v, state, rows, base_fg, rn_safe_pos(state.view_width_pt, grid_w + pad_x * 2.0), pad_y, ch)\n        emit_prompt_gutter_marks(mut v, state, rows, pad_x, pad_y, ch)\n"),
+
+        (CONFIG_FILE, "    priv cursor_blink: bool = true,\n", "    priv cursor_blink: bool = true,\n    priv command_dividers: bool = true,\n"),
+        (CONFIG_FILE, "        \"cursor_blink\" => if", "        \"command_dividers\" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {\n            cfg.command_dividers = v\n        },\n        \"cursor_blink\" => if"),
+        (CONFIG_FILE, "        cursor_blink,\n", "        cursor_blink,\n        command_dividers,\n"),
+        (CONFIG_FILE, "        cursor_blink: d_cursor_blink,\n", "        cursor_blink: d_cursor_blink,\n        command_dividers: d_command_dividers,\n"),
+        (CONFIG_FILE, "    if include_defaults || quick_terminal_hotkey", "    if command_dividers != d_command_dividers || (include_defaults && !command_dividers) {\n        cfg_push_kv_bool(mut out, \"command_dividers\", command_dividers)\n    }\n    if include_defaults || quick_terminal_hotkey"),
+        ("apps/bterm/config_io.blood", "        cursor_blink: cfg.cursor_blink,\n", "        cursor_blink: cfg.cursor_blink,\n        command_dividers: cfg.command_dividers,\n"),
+
+        (KEYMAP_FILE, "    ClearScrollback,\n", "    ClearScrollback,\n    ToggleDividers,\n"),
+        (KEYMAP_FILE, "BT_CLI_ACTIONS: [(BtAction, str); 46]", "BT_CLI_ACTIONS: [(BtAction, str); 47]"),
+        (KEYMAP_FILE, "    (BtAction.ClearScrollback, \"clear_screen\"),\n", "    (BtAction.ClearScrollback, \"clear_screen\"),\n    (BtAction.ToggleDividers, \"toggle_command_dividers\"),\n"),
+        (KEYMAP_FILE, "            km_set_default(mut bindings, \"Cmd+K\", platform, .ClearScrollback)\n", "            km_set_default(mut bindings, \"Cmd+K\", platform, .ClearScrollback)\n            km_set_default(mut bindings, \"Cmd+L\", platform, .ToggleDividers)\n"),
+        (KEYMAP_FILE, "            km_set_default(mut bindings, \"Ctrl+Shift+K\", platform, .ClearScrollback)\n", "            km_set_default(mut bindings, \"Ctrl+Shift+K\", platform, .ClearScrollback)\n            km_set_default(mut bindings, \"Ctrl+Shift+L\", platform, .ToggleDividers)\n"),
+        (KEYMAP_FILE, "        | .ClearScrollback\n", "        | .ClearScrollback\n        | .ToggleDividers\n"),
+        (KEYMAP_FILE, "\"Reset Font Size\", \"View\", .FontReset)\n", "\"Reset Font Size\", \"View\", .FontReset)\n    km_push_palette_cmd(mut out, bindings, platform, \"Toggle Command Dividers\", \"View\", .ToggleDividers)\n"),
+        ("apps/bterm/cli_cmds.blood", "        .ClearScrollback => BtAction.ClearScrollback,\n", "        .ClearScrollback => BtAction.ClearScrollback,\n        .ToggleDividers => BtAction.ToggleDividers,\n"),
+        (KTESTS_FILE, "def_mac.bindings.len() == 48\n", "def_mac.bindings.len() == 49\n"),
+        (KTESTS_FILE, "def_other.bindings.len() == 38\n", "def_other.bindings.len() == 39\n"),
+        (KTESTS_FILE, "built.bindings.len() == 49\n", "built.bindings.len() == 50\n"),
+        (KTESTS_FILE, "mac_entries.len() == 34 +", "mac_entries.len() == 35 +"),
+        (KTESTS_FILE, "other_entries.len() == 34 +", "other_entries.len() == 35 +"),
+
+        (CHROME_FILE, "    ToggleCursorBlink,\n", "    ToggleCursorBlink,\n    ToggleDividers,\n"),
+        (CHROME_FILE, "        .ClearScrollback => \"trash\",\n", "        .ClearScrollback => \"trash\",\n        .ToggleDividers => \"square.split.1x2\",\n"),
+        (CHROME_FILE, "    v.col(\"panes\", ui.Box.col(8.0)) { mut v =>\n        ch_section_label(mut v, pal, \"New panes\")\n", "    v.col(\"output\", ui.Box.col(8.0)) { mut v =>\n        ch_section_label(mut v, pal, \"Output\")\n        v.col(\"rows\", ch_group_box(mut v, pal)) { mut v =>\n            ch_settings_toggle(mut v, \"dividers\", pal, \"Dividers between commands\", m.cfg.command_dividers, .ToggleDividers)\n        }\n    }\n    v.col(\"panes\", ui.Box.col(8.0)) { mut v =>\n        ch_section_label(mut v, pal, \"New panes\")\n"),
+
+        (MAIN_FILE, "    pane.state.cursor_blink_enabled = cfg.cursor_blink\n", "    pane.state.cursor_blink_enabled = cfg.cursor_blink\n    pane.state.command_dividers = cfg.command_dividers\n"),
+        (MAIN_FILE, "    state.cursor_blink_enabled = app.cfg.cursor_blink\n", "    state.cursor_blink_enabled = app.cfg.cursor_blink\n    state.command_dividers = app.cfg.command_dividers\n"),
+        (MAIN_FILE, "    pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)\n", "    pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)\n    pane.command_dividers = true\n"),
+        (MAIN_FILE, "        .ClearScrollback => {\n", "        .ToggleDividers => toggle_command_dividers(mut app, win_id, mux, now_ns),\n        .ClearScrollback => {\n"),
+        (MAIN_FILE, "        .ToggleCursorBlink => {\n", "        .ToggleDividers => toggle_command_dividers(mut app, win_id, mux, now_ns),\n        .ToggleCursorBlink => {\n"),
+    ]
+}
+
+/// (file, anchor). The matching section of `dividers.blood.inc` goes before the anchor.
+fn blocks() -> Vec<(str, str)> {
+    [
+        ("pkg/vt/ops.blood", "/// Erase scrollback (`CSI 3 J`)"),
+        ("pkg/ui/terminal/render.blood", "priv fn emit_prompt_tick_rect<Msg>("),
+        ("pkg/ui/terminal/render_tests.blood", "test \""),
+        ("apps/bterm/main.blood", "priv fn bt_step_scrollback("),
+        ("apps/bterm/main_tests.blood", "test \""),
+    ]
+}
+
+fn edit(text: str, old: str, new: str) -> str fails { std.NotFound } {
+    if text.contains(new) { return text.clone() }
+    if !text.contains(old) { fail std.NotFound {} }
+    text.replace(old, new)
+}
+
+/// The code that follows `file`'s heading in `source`.
+fn section(source: str, file: str) -> str fails { std.NotFound } {
+    let head = "${SECTION}${file} ----\n"
+    let from = (source.find(head)?) + head.len()
+    let to = source.find_from("\n${SECTION}", from) ?? source.len()
+    let stop = if to < source.len() { to + 1u64 } else { to }
+    source[from..stop].clone()
+}
+
+/// Puts `code` before `anchor`, replacing a block left by an earlier run.
+fn place(text: str, anchor: str, code: str) -> str fails { std.NotFound } {
+    let base = text.clone()
+    let from = base.find(BEGIN) ?? base.len()
+    if from < base.len() {
+        let to = (base.find_from(END, from)?) + END.len()
+        base = "${base[0..from]}${base[to..base.len()]}"
+    }
+    let at = base.find(anchor)?
+    "${base[0..at]}${BEGIN}${code.trim_end()}\n${END}${base[at..base.len()]}"
+}
+
+fn apply(root: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let source = std.sys.Fs.read_text(extra)?
+    let files = Vec.new<str>()
+    let texts = Vec.new<str>()
+    for (file, old, new) in edits() {
+        let at = files.len()
+        for i in 0u64..files.len() {
+            if files[i] == file { at = i }
+        }
+        if at == files.len() {
+            texts.push(std.sys.Fs.read_text(std.path.join(root, file))?)
+            files.push(file.clone())
+        }
+        texts[at] = edit(texts[at], old, new)?
+    }
+    for (file, anchor) in blocks() {
+        let code = section(source, file)?
+        let found = false
+        for i in 0u64..files.len() {
+            if files[i] == file {
+                texts[i] = place(texts[i], anchor, code)?
+                found = true
+            }
+        }
+        if !found {
+            let text = std.sys.Fs.read_text(std.path.join(root, file))?
+            texts.push(place(text, anchor, code)?)
+            files.push(file.clone())
+        }
+    }
+    for i in 0u64..files.len() {
+        std.sys.write_text(std.path.join(root, files[i]), texts[i])?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let root = std.sys.Env.arg(0) ?? ".blood/source"
+    let extra = std.sys.Env.arg(1) ?? "patch/dividers.blood.inc"
+    try { apply(root, extra)?; 0 } catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("${root}: missing divider patch anchors")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("${root}: cannot apply divider patch")
+            1
+        },
+    }
+}
+
+test "divider patch can run twice" {
+    let once = edit("a\n", "a\n", "a\nb\n") ?? ""
+    assert once == "a\nb\n"
+    assert (edit(once, "a\n", "a\nb\n") ?? "") == once
+    let source = "// ---- one ----\nX\n\n// ---- two ----\nY\n\n"
+    assert (section(source, "one") ?? "") == "X\n\n"
+    assert (section(source, "two") ?? "") == "Y\n\n"
+    let placed = place("a\nANCHOR", "ANCHOR", "one\n") ?? ""
+    assert (place(placed, "ANCHOR", "two\n") ?? "") == "a\n${BEGIN}two\n${END}ANCHOR"
+}

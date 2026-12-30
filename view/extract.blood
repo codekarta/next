@@ -1,0 +1,583 @@
+namespace view
+
+@derive(Show)
+pub enum Fail {
+    Io { err: std.sys.IoError },
+    Message { text: str },
+}
+
+fn message(text: str) -> Fail { Fail.Message { text: text.clone() } }
+
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.read(path)? } catch { err => fail Fail.Io { err } }
+}
+
+fn xml_local(token: xml.Token, buf: [u8]) -> str {
+    bytes_text(token.local(buf))
+}
+
+fn scan_xml(data: [u8]) -> xml.Scanner fails { Fail } {
+    let sc = xml.Scanner.new()
+    try { sc.try_push(data)? } catch { _ => fail message("Could not read this XML document") }
+    sc.finish()
+    sc
+}
+
+fn docx_text(data: [u8]) -> str fails { Fail } {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => fail message("Could not read this Word document") }
+    let xml_bytes = try { zip.Archive.bytes(archive, "word/document.xml", zip.Options.default())? } catch {
+        _ => fail message("This Word document has no readable body")
+    }
+    let sc = scan_xml(xml_bytes.view_of())?
+    let paragraphs: Vec<str> = Vec.new()
+    let para = ""
+    let in_text = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read this Word document") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => if xml_local(token, buf) == "t" { in_text = true },
+                    .EmptyTag => (),
+                    .Text => if in_text { para.push(xml.decode(token.content(buf))) },
+                    .Cdata => if in_text { para.push(bytes_text(token.content(buf))) },
+                    .EndTag => {
+                        let name = xml_local(token, buf)
+                        if name == "t" { in_text = false }
+                        if name == "p" {
+                            paragraphs.push(para.clone())
+                            para.clear()
+                        }
+                    },
+                    .Comment => (),
+                    .Pi => (),
+                    .Declaration => (),
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    if para.len() > 0 { paragraphs.push(para) }
+    if paragraphs.len() == 0 { return "(empty document)" }
+    std.text.join(paragraphs, "\n")
+}
+
+fn shared_strings(archive: zip.Archive) -> Vec<str> fails { Fail } {
+    let xml_bytes = try { zip.Archive.bytes(archive, "xl/sharedStrings.xml", zip.Options.default())? } catch {
+        _ => return []
+    }
+    let sc = scan_xml(xml_bytes.view_of())?
+    let values: Vec<str> = Vec.new()
+    let current = ""
+    let in_si = false
+    let in_text = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read workbook strings") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = xml_local(token, buf)
+                        if name == "si" { in_si = true; current.clear() }
+                        if name == "t" { in_text = true }
+                    },
+                    .Text => if in_si && in_text { current.push(xml.decode(token.content(buf))) },
+                    .EndTag => {
+                        let name = xml_local(token, buf)
+                        if name == "t" { in_text = false }
+                        if name == "si" {
+                            values.push(current.clone())
+                            current.clear()
+                            in_si = false
+                        }
+                    },
+                    .EmptyTag => (),
+                    .Cdata => (),
+                    .Comment => (),
+                    .Pi => (),
+                    .Declaration => (),
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    values
+}
+
+fn col_index(reference: str) -> u64 {
+    let index = 0u64
+    for ch in reference.chars() {
+        if ch >= 'A' && ch <= 'Z' {
+            index = index * 26 + (ch - 'A' + 1).to_u64()
+        } else if ch >= 'a' && ch <= 'z' {
+            index = index * 26 + (ch - 'a' + 1).to_u64()
+        } else {
+            break
+        }
+    }
+    if index == 0 { 0 } else { index - 1 }
+}
+
+fn sheet_rows(data: [u8], shared: [str]) -> Vec<Vec<str>> fails { Fail } {
+    let sc = scan_xml(data)?
+    let rows: Vec<Vec<str>> = Vec.new()
+    let cells = Map.new<u64, str>()
+    let in_row = false
+    let in_value = false
+    let in_inline = false
+    let cell_kind = ""
+    let cell_ref = ""
+    let cell_text = ""
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read this worksheet") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = xml_local(token, buf)
+                        if name == "row" {
+                            in_row = true
+                            cells = Map.new()
+                        }
+                        if name == "c" {
+                            cell_kind = ""
+                            cell_ref = ""
+                            cell_text = ""
+                            match token.attr(buf, "t") {
+                                .Some(attr) => cell_kind = attr.value(buf),
+                                .None => (),
+                            }
+                            match token.attr(buf, "r") {
+                                .Some(attr) => cell_ref = attr.value(buf),
+                                .None => (),
+                            }
+                        }
+                        if name == "v" { in_value = true }
+                        if name == "t" { in_inline = true }
+                    },
+                    .Text => {
+                        if in_value || in_inline { cell_text.push(xml.decode(token.content(buf))) }
+                    },
+                    .EndTag => {
+                        let name = xml_local(token, buf)
+                        if name == "v" { in_value = false }
+                        if name == "t" { in_inline = false }
+                        if name == "c" {
+                            let value = if cell_kind == "s" {
+                                try { shared[std.num.parse_u64(cell_text)?].clone() } catch {
+                                    std.Malformed { .. } => cell_text.clone(),
+                                    std.Overflow { .. } => cell_text.clone(),
+                                }
+                            } else {
+                                cell_text.clone()
+                            }
+                            cells.insert(col_index(cell_ref), value)
+                        }
+                        if name == "row" && in_row {
+                            let width = 0u64
+                            for key in cells.keys_view() {
+                                if key + 1 > width { width = key + 1 }
+                            }
+                            let row: Vec<str> = Vec.new()
+                            for i in 0..width {
+                                match cells.lookup(i) {
+                                    .Some(value) => row.push(value),
+                                    .None => row.push(""),
+                                }
+                            }
+                            rows.push(move row)
+                            in_row = false
+                        }
+                    },
+                    .EmptyTag => (),
+                    .Cdata => (),
+                    .Comment => (),
+                    .Pi => (),
+                    .Declaration => (),
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    rows
+}
+
+fn pad_cell(text: str, width: u64) -> str {
+    let clipped = if text.len() <= width { text.clone() } else {
+        let cut = text.floor_char_boundary(if width > 0 { width - 1 } else { 0 })
+        "${text[0..cut]}…"
+    }
+    let out = clipped.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn format_table(rows: [Vec<str>]) -> str {
+    if rows.len() == 0 { return "(empty table)" }
+    let width = 0u64
+    let limit_rows = if rows.len() < PREVIEW_ROWS { rows.len() } else { PREVIEW_ROWS }
+    for i in 0..limit_rows {
+        let cols = rows[i].len()
+        let use_cols = if cols < PREVIEW_COLS { cols } else { PREVIEW_COLS }
+        if use_cols > width { width = use_cols }
+    }
+    let sizes = Vec.filled<u64>(width, 0)
+    for i in 0..limit_rows {
+        let row = rows[i]
+        let use_cols = if row.len() < width { row.len() } else { width }
+        for c in 0..use_cols {
+            let n = row[c].len()
+            let capped = if n < 32 { n } else { 32 }
+            if capped > sizes[c] { sizes[c] = capped }
+        }
+    }
+    let lines: Vec<str> = Vec.new()
+    for i in 0..limit_rows {
+        let row = rows[i]
+        let parts: Vec<str> = Vec.new()
+        for c in 0..width {
+            let cell = if c < row.len() { row[c].clone() } else { "" }
+            parts.push(pad_cell(cell, sizes[c]))
+        }
+        let extra = if row.len() > width { "  …" } else { "" }
+        let joined = std.text.join(parts, "  ")
+        lines.push("${joined}${extra}")
+    }
+    if rows.len() > PREVIEW_ROWS {
+        lines.push("[${rows.len() - PREVIEW_ROWS} more rows]")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn extract_xlsx(data: [u8]) -> str fails { Fail } {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => fail message("Could not read this workbook") }
+    let shared = shared_strings(archive)?
+    let sheets: Vec<str> = Vec.new()
+    for entry in zip.Archive.entries(archive) {
+        if entry.path.starts_with("xl/worksheets/sheet") && entry.path.ends_with(".xml") {
+            sheets.push(entry.path.clone())
+        }
+    }
+    sheets.sort()
+    if sheets.len() == 0 { fail message("No worksheets found in this workbook") }
+    let blocks: Vec<str> = Vec.new()
+    let limit = if sheets.len() < 6 { sheets.len() } else { 6 }
+    for i in 0..limit {
+        let sheet = sheets[i].clone()
+        let xml_bytes = try { zip.Archive.bytes(archive, sheet, zip.Options.default())? } catch {
+            _ => fail message("Could not read a worksheet")
+        }
+        let rows = sheet_rows(xml_bytes.view_of(), shared.view_of())?
+        blocks.push("${file_name(sheet)}\n${format_table(rows.view_of())}")
+    }
+    if sheets.len() > 6 { blocks.push("[${sheets.len() - 6} more sheets]") }
+    clip_text(std.text.join(blocks, "\n\n"), TEXT_LIMIT)
+}
+
+fn extract_csv_bytes(data: [u8], tsv: bool) -> str fails { Fail } {
+    let opts = if tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cursor = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = Vec.new()
+    loop {
+        let next = try { cursor.next_record(data, opts, mut rec)? } catch { _ => fail message("Could not read this table") }
+        match next {
+            .Some(_) => {
+                let row: Vec<str> = Vec.new()
+                for i in 0..rec.len() { row.push(bytes_text(rec.field(i))) }
+                rows.push(move row)
+                rec.clear()
+            },
+            .None => break,
+        }
+        if rows.len() >= PREVIEW_ROWS + 1 { break }
+    }
+    clip_text(format_table(rows.view_of()), TEXT_LIMIT)
+}
+
+fn extract_json_text(text: str, lines: bool) -> str fails { Fail } {
+    if lines {
+        let pretty: Vec<str> = Vec.new()
+        for line in text.lines() {
+            if line.trim().len() == 0 { continue }
+            let formatted = try { std.json.format_pretty(line)? } catch { std.json.Bad { .. } => fail message("Could not read this JSON file") }
+            pretty.push(formatted)
+        }
+        return clip_text(std.text.join(pretty, "\n"), TEXT_LIMIT)
+    }
+    let formatted = try { std.json.format_pretty(text)? } catch { std.json.Bad { .. } => fail message("Could not read this JSON file") }
+    clip_text(formatted, TEXT_LIMIT)
+}
+
+fn sqlite_cell(value: bsqlite.OwnedVal) -> str {
+    match value {
+        .Null => "",
+        .Int(n) => "${n}",
+        .Real(n) => "${n}",
+        .Text(bytes) => bytes_text(bytes.view_of()),
+        .Blob(bytes) => "[blob ${bytes.len()}]",
+    }
+}
+
+fn quote_ident(name: str) -> str {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+fn extract_sqlite(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let db = try { bsqlite.Database.open(path)? } catch { _ => fail message("Could not open this SQLite database") }
+    defer bsqlite.Database.close(move db)
+    let tables_set = try { db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")? } catch {
+        _ => fail message("Could not read this SQLite database")
+    }
+    let tables: Vec<str> = Vec.new()
+    for i in 0..tables_set.len() {
+        match tables_set.cell(i, 0) {
+            .Some(value) => tables.push(sqlite_cell(value.clone())),
+            .None => (),
+        }
+    }
+    let names = if tables.len() == 0 { "(none)" } else { std.text.join(tables, ", ") }
+    let blocks: Vec<str> = Vec.new()
+    blocks.push("tables: ${names}")
+    let limit = if tables.len() < 8 { tables.len() } else { 8 }
+    for i in 0..limit {
+        let name = tables[i].clone()
+        let schema = try { db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name=${quote_ident(name)}")? } catch {
+            _ => fail message("Could not read table ${name}")
+        }
+        if schema.len() > 0 {
+            match schema.cell(0, 0) {
+                .Some(value) => blocks.push(sqlite_cell(value.clone())),
+                .None => blocks.push(name.clone()),
+            }
+        }
+        let sample = try { db.query("SELECT * FROM ${quote_ident(name)} LIMIT 20")? } catch {
+            _ => fail message("Could not read rows from ${name}")
+        }
+        let rows: Vec<Vec<str>> = Vec.new()
+        let headers: Vec<str> = Vec.new()
+        for col in sample.columns { headers.push(col.name.clone()) }
+        rows.push(move headers)
+        for r in 0..sample.len() {
+            let row: Vec<str> = Vec.new()
+            for c in 0..sample.columns.len() {
+                match sample.cell(r, c) {
+                    .Some(value) => row.push(sqlite_cell(value.clone())),
+                    .None => row.push(""),
+                }
+            }
+            rows.push(move row)
+        }
+        blocks.push(format_table(rows.view_of()))
+    }
+    if tables.len() > 8 { blocks.push("[${tables.len() - 8} more tables]") }
+    clip_text(std.text.join(blocks, "\n\n"), TEXT_LIMIT)
+}
+
+fn extract_zip_list(data: [u8]) -> str fails { Fail } {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => fail message("Could not read this archive") }
+    let entries = zip.Archive.entries(archive)
+    if entries.len() == 0 { return "(empty archive)" }
+    let lines: Vec<str> = Vec.new()
+    let limit = if entries.len() < PREVIEW_ROWS { entries.len() } else { PREVIEW_ROWS }
+    for i in 0..limit {
+        let entry = entries[i]
+        lines.push("${entry.uncompressed_size}  ${entry.path}")
+    }
+    if entries.len() > PREVIEW_ROWS { lines.push("[${entries.len() - PREVIEW_ROWS} more entries]") }
+    std.text.join(lines, "\n")
+}
+
+fn tar_bytes(data: [u8], suffix: str) -> Vec<u8> fails { Fail } {
+    if suffix == ".tar" { return data.to_vec() }
+    if suffix == ".tgz" {
+        return try { std.compress.gzip.decompress(data, 67_108_864)? } catch {
+            _ => fail message("Could not unpack this gzip archive")
+        }
+    }
+    fail message("This compressed tar needs gzip. Save as .tar or .tgz to preview here.")
+}
+
+fn extract_tar_list(data: [u8], suffix: str) -> str fails { Fail } {
+    let raw = tar_bytes(data, suffix)?
+    let reader = tar.Reader.new()
+    reader.push(raw.view_of())
+    reader.finish()
+    let lines: Vec<str> = Vec.new()
+    loop {
+        let step = try { reader.next()? } catch { _ => fail message("Could not read this archive") }
+        match step {
+            .Entry { header } => {
+                if lines.len() < PREVIEW_ROWS {
+                    lines.push("${header.size}  ${header.path}")
+                }
+            },
+            .Data { .. } => (),
+            .EntryEnd => (),
+            .NeedMore => break,
+            .End => break,
+        }
+    }
+    if lines.len() == 0 { return "(empty archive)" }
+    std.text.join(lines, "\n")
+}
+
+fn hex_digit(n: u8) -> str {
+    let digits = "0123456789abcdef"
+    digits[n.to_u64()..n.to_u64() + 1].clone()
+}
+
+fn hex_byte(n: u8) -> str {
+    "${hex_digit(n / 16)}${hex_digit(n % 16)}"
+}
+
+pub fn hex_dump(path: str, data: [u8], size: u64) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("${file_name(path)}  ·  ${size} bytes")
+    lines.push("")
+    let n = if data.len() < HEX_LIMIT { data.len() } else { HEX_LIMIT }
+    let offset = 0u64
+    while offset < n {
+        let hex = ""
+        let ascii = ""
+        for i in 0..16 {
+            if i > 0 { hex.push(" ") }
+            if offset + i < n {
+                let b = data[offset + i]
+                hex.push(hex_byte(b))
+                if b >= 32u8 && b < 127u8 {
+                    ascii.push(bytes_text([b]))
+                } else {
+                    ascii.push(".")
+                }
+            } else {
+                hex.push("  ")
+            }
+        }
+        let addr = ""
+        let value = offset
+        let width = 8u64
+        let raw = ""
+        let tmp = value
+        if tmp == 0 { raw.push("0") }
+        while tmp > 0 {
+            raw = "${hex_digit((tmp % 16).to_u8())}${raw}"
+            tmp = tmp / 16
+        }
+        while raw.len() < width { raw = "0${raw}" }
+        addr.push(raw)
+        lines.push("${addr}  ${hex}  ${ascii}")
+        offset += 16
+    }
+    if size > HEX_LIMIT { lines.push("\n[showing first ${HEX_LIMIT} bytes]") }
+    std.text.join(lines, "\n")
+}
+
+fn extract_pdf(data: [u8]) -> str fails { Fail } {
+    let doc = try { pdf.parse_doc(data)? } catch { _ => fail message("Could not read this PDF") }
+    let pages = try { pdf.collect_pages(data, mut doc)? } catch { _ => fail message("Could not read PDF pages") }
+    let out = std.bytes.Bytes.new()
+    let simple = true
+    try { pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)? } catch { _ => simple = false }
+    if simple {
+        let text = try { out.to_str()? } catch { std.Malformed { .. } => bytes_text(out.view_of()) }
+        if text.trim().len() > 0 { return clip_text(text, TEXT_LIMIT) }
+    }
+    let mapped = try { extract_pdf_unicode(data)? } catch { _ => "" }
+    if mapped.trim().len() == 0 {
+        return "This PDF has no extractable text. The viewer can read text, but it cannot draw pages."
+    }
+    clip_text(mapped, TEXT_LIMIT)
+}
+
+fn odt_text(data: [u8]) -> str fails { Fail } {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => fail message("Could not read this OpenDocument file") }
+    let xml_bytes = try { zip.Archive.bytes(archive, "content.xml", zip.Options.default())? } catch {
+        _ => fail message("This OpenDocument file has no readable body")
+    }
+    let sc = scan_xml(xml_bytes.view_of())?
+    let paragraphs: Vec<str> = Vec.new()
+    let para = ""
+    let in_text = false
+    loop {
+        let step = try { sc.next()? } catch { _ => fail message("Could not read this OpenDocument file") }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = xml_local(token, buf)
+                        if name == "p" || name == "h" { in_text = true; para.clear() }
+                    },
+                    .Text => if in_text { para.push(xml.decode(token.content(buf))) },
+                    .EndTag => {
+                        let name = xml_local(token, buf)
+                        if name == "p" || name == "h" {
+                            paragraphs.push(para.clone())
+                            para.clear()
+                            in_text = false
+                        }
+                    },
+                    .EmptyTag => (),
+                    .Cdata => (),
+                    .Comment => (),
+                    .Pi => (),
+                    .Declaration => (),
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    if paragraphs.len() == 0 { return "(empty document)" }
+    std.text.join(paragraphs, "\n")
+}
+
+fn extract_office(path: str, suffix: str, data: [u8]) -> str fails { Fail } {
+    if suffix == ".docx" || suffix == ".docm" { return clip_text(docx_text(data)?, TEXT_LIMIT) }
+    if suffix == ".odt" { return clip_text(odt_text(data)?, TEXT_LIMIT) }
+    fail message("This ${suffix} document has no Blood preview yet. Save as .docx or .odt to read it here.")
+}
+
+pub fn extract_document(path: str) -> Option<(str, str)> needs { std.sys.Fs } fails { Fail } {
+    let suffix = suffix_of(path)
+    if suffix == ".xls" { fail message("Old .xls workbooks need a converter. Save as .xlsx or .csv to preview here.") }
+    let data = read_bytes(path)?
+    if suffix == ".pdf" { return .Some(("PDF text  ${file_name(path)}", extract_pdf(data.view_of())?)) }
+    if is_office_suffix(suffix) { return .Some(("Document  ${file_name(path)}", extract_office(path, suffix, data.view_of())?)) }
+    if is_slides_suffix(suffix) { return .Some(("Slides  ${file_name(path)}", pptx_text(data.view_of())?)) }
+    if suffix == ".ppt" { fail message("Old .ppt presentations need a converter. Save as .pptx to preview here.") }
+    if is_sheet_suffix(suffix) { return .Some(("Spreadsheet  ${file_name(path)}", extract_xlsx(data.view_of())?)) }
+    if is_csv_suffix(suffix) { return .Some(("Table  ${file_name(path)}", extract_csv_bytes(data.view_of(), suffix == ".tsv")?)) }
+    if is_json_suffix(suffix) {
+        let text = bytes_text(data.view_of())
+        return .Some(("JSON  ${file_name(path)}", extract_json_text(text, suffix != ".json")?))
+    }
+    if is_sqlite_suffix(suffix) { return .Some(("SQLite  ${file_name(path)}", extract_sqlite(path)?)) }
+    if is_zip_suffix(suffix) { return .Some(("Archive  ${file_name(path)}", extract_zip_list(data.view_of())?)) }
+    if is_tar_suffix(suffix) { return .Some(("Archive  ${file_name(path)}", extract_tar_list(data.view_of(), suffix)?)) }
+    .None
+}
+
+pub fn markdown_preview(path: str, width: u64) -> str needs { std.sys.Fs } fails { Fail } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail message("Could not read this Markdown file"),
+        std.Malformed { .. } => fail message("This Markdown file is not valid text"),
+    }
+    let cols = if width < 40 { 40 } else { width }
+    clip_text(md.to_ansi(text, cols), TEXT_LIMIT)
+}
+
+pub fn markdown_source(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail message("Could not read this Markdown file"),
+        std.Malformed { .. } => fail message("This Markdown file is not valid text"),
+    }
+    clip_text(text, TEXT_LIMIT)
+}

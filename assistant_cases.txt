@@ -1,0 +1,200 @@
+process|show me all running java process|pgrep -x java
+process|list all processes|ps -A
+process|show the process ID of this shell|echo $$
+process|list running zsh processes|pgrep -x zsh
+process|list processes owned by me|ps -u "$USER"
+process|show all running processes with their PIDs|ps -A
+process|find running processes named node|pgrep -x node
+process|how many processes are named java|pgrep -x java | wc -l
+process|list all running processes named bash|pgrep -x bash
+process|show the current shell PID|echo $$
+directory|where am i|pwd
+directory|print working directory|pwd
+directory|show current directory path|pwd
+directory|display absolute path of the present directory|pwd
+directory|go up one directory|cd ..
+directory|go to home directory|cd ~
+directory|change directory to src|cd src
+directory|switch to the previous directory|cd -
+directory|go to the root directory|cd /
+directory|go into the docs folder|cd docs
+listing|list files|ls
+listing|show hidden files|ls -a
+listing|list all entries including hidden ones|ls -a
+listing|show detailed listing of current directory|ls -l
+listing|list files sorted by size|ls -S
+listing|list files sorted by newest first|ls -t
+listing|list only directories here|ls -d */
+listing|filter file which is biggest in the this directory|ls -S -- *(.) | head -1
+listing|show the contents of src directory|ls src
+listing|show files in long format including hidden files|ls -la
+read|show contents of notes.txt|cat notes.txt
+read|print colors.txt|cat colors.txt
+read|display the first two lines of notes.txt|head -n 2 notes.txt
+read|show the last line of colors.txt|tail -n 1 colors.txt
+read|read the last two lines of app.log|tail -n 2 app.log
+read|show line numbers for notes.txt|cat -n notes.txt
+read|print the first line of app.log|head -n 1 app.log
+read|show the contents of two words.txt|cat 'two words.txt'
+read|display lines 2 through 3 from notes.txt|sed -n '2,3p' notes.txt
+read|print the content of src/Main.java|cat src/Main.java
+count|count lines in notes.txt|wc -l notes.txt
+count|how many words are in colors.txt|wc -w colors.txt
+count|count bytes in app.log|wc -c app.log
+count|how many files in current directory|find . -maxdepth 1 -type f | wc -l
+count|count subdirectories directly here|find . -mindepth 1 -maxdepth 1 -type d | wc -l
+count|count unique lines in notes.txt|sort -u notes.txt | wc -l
+count|how many lines contain error in app.log|grep -c error app.log
+count|count words in notes.txt|wc -w notes.txt
+count|what is the byte size of colors.txt|wc -c < colors.txt
+count|count Java files recursively|find . -type f -name '*.java' | wc -l
+search|find java file with main class|find . -name '*.java' -exec grep -l 'public static void main' {} +
+search|find all Java source files recursively|find . -type f -name '*.java'
+search|find empty regular files recursively|find . -type f -empty
+search|find all symbolic links below here|find . -type l
+search|find a file named Main.java|find . -type f -name Main.java
+search|find all log files recursively|find . -type f -name '*.log'
+search|search for beta in notes.txt|grep beta notes.txt
+search|show lines containing error in app.log with line numbers|grep -n error app.log
+search|show lines without alpha in notes.txt|grep -v alpha notes.txt
+search|search for GREEN ignoring case in colors.txt|grep -i GREEN colors.txt
+sort|sort notes.txt alphabetically|sort notes.txt
+sort|print unique lines of notes.txt in alphabetical order|sort -u notes.txt
+sort|sort colors.txt in reverse order|sort -r colors.txt
+sort|print duplicated lines in notes.txt once|sort notes.txt | uniq -d
+sort|display the lines of notes.txt in reverse line order|tail -r notes.txt
+sort|sort numbers in numbers.txt numerically|sort -n numbers.txt
+sort|list files by modification time|ls -t
+sort|show the three newest regular files here|ls -t -- *(.) | head -3
+sort|show the five largest files excluding backups|find . -type f ! -path '*/backups/*' -exec ls -lS {} + | head -5
+sort|show the smallest regular file in this folder|ls -Sr -- *(.) | head -1
+system|what is the current date|date
+system|what time is it in UTC|date -u
+system|display the system hostname|hostname
+system|show operating system name|uname -s
+system|show the kernel release|uname -r
+system|what is my username|whoami
+system|show my numeric user id|id -u
+system|show system uptime|uptime
+system|show machine architecture|uname -m
+system|show my group names|id -Gn
+environment|print my home directory path|echo "$HOME"
+environment|print my PATH variable|echo "$PATH"
+environment|show the current shell version|echo "$ZSH_VERSION"
+environment|locate the git executable|command -v git
+environment|check if curl is installed|command -v curl
+environment|find the path of zsh|command -v zsh
+environment|print the current locale|locale
+environment|show the terminal type|echo "$TERM"
+environment|show my default shell|echo "$SHELL"
+environment|display git version|git --version
+git|show git status|git status
+git|list local git branches|git branch
+git|show the current git branch|git branch --show-current
+git|list git remotes with URLs|git remote -v
+git|show unstaged changes|git diff
+git|show staged changes|git diff --cached
+git|show last five commits in short form|git log --oneline -5
+git|show latest commit hash|git rev-parse HEAD
+git|list tracked files|git ls-files
+git|show all git tags|git tag
+disk|show disk space in human readable form|df -h
+disk|show disk space for current filesystem|df -h .
+disk|show total disk usage of src|du -sh src
+disk|show disk usage of current directory|du -sh .
+disk|show permissions of notes.txt|ls -l notes.txt
+disk|show inode number of app.log|ls -i app.log
+disk|identify file type of notes.txt|file notes.txt
+disk|show file metadata for colors.txt|stat colors.txt
+disk|show differences between notes.txt and colors.txt|diff notes.txt colors.txt
+disk|list mounted filesystems|mount
+archive|list contents of backup.tar|tar -tf backup.tar
+archive|list contents of backup.tar.gz|tar -tzf backup.tar.gz
+archive|list contents of release.zip|unzip -l release.zip
+archive|create an archive docs.tar from docs|tar -cf docs.tar docs
+archive|compress src into src.tar.gz|tar -czf src.tar.gz src
+archive|extract backup.tar|tar -xf backup.tar
+archive|extract release.zip|unzip release.zip
+archive|compress notes.txt with gzip|gzip notes.txt
+archive|decompress notes.txt.gz|gunzip notes.txt.gz
+archive|test release.zip for errors|unzip -t release.zip
+changes|create directory build|mkdir build
+changes|create an empty file todo.txt|touch todo.txt
+changes|rename notes.txt to memo.txt|mv notes.txt memo.txt
+changes|copy colors.txt to docs|cp colors.txt docs/
+changes|move app.log into docs|mv app.log docs/
+changes|delete notes.txt|rm notes.txt
+changes|remove the empty directory docs|rmdir docs
+changes|add execute permission for the owner of run.sh|chmod u+x run.sh
+changes|create nested directories a/b/c|mkdir -p a/b/c
+changes|create a symbolic link named latest pointing to notes.txt|ln -s notes.txt latest
+network|list listening TCP sockets|lsof -nP -iTCP -sTCP:LISTEN
+network|show which process listens on port 8080|lsof -nP -iTCP:8080 -sTCP:LISTEN
+network|display network interfaces|ifconfig
+network|show current routing table|netstat -rn
+network|list open files for process 1234|lsof -p 1234
+network|show TCP connections numerically|netstat -an -p tcp
+network|show the IP address of en0|ipconfig getifaddr en0
+network|list open UDP sockets|lsof -nP -iUDP
+network|show DNS configuration on macOS|scutil --dns
+network|list network hardware ports|networksetup -listallhardwareports
+text|display notes.txt in uppercase|tr '[:lower:]' '[:upper:]' < notes.txt
+text|print colors.txt in lowercase|tr '[:upper:]' '[:lower:]' < colors.txt
+text|show only the second line of notes.txt|sed -n '2p' notes.txt
+text|display notes.txt replacing alpha with delta without editing it|sed 's/alpha/delta/g' notes.txt
+text|show first character of each line in colors.txt|cut -c 1 colors.txt
+text|show the first two bytes of notes.txt|head -c 2 notes.txt
+text|show the final three bytes of colors.txt|tail -c 3 colors.txt
+text|show only lines beginning with a in notes.txt|grep '^a' notes.txt
+text|print lines ending in a in notes.txt|grep 'a$' notes.txt
+text|display notes.txt followed by colors.txt|cat notes.txt colors.txt
+time|what is the time in us now|TZ=America/New_York date
+time|show time in Tokyo|TZ=Asia/Tokyo date
+time|show time in London|TZ=Europe/London date
+time|print current year|date +%Y
+time|what is the day of the week today|date +%A
+time|print Unix epoch seconds|date +%s
+time|show today's date as YYYY-MM-DD|date +%Y-%m-%d
+time|show the current month name|date +%B
+time|display local timezone abbreviation|date +%Z
+time|print current hour in 24 hour format|date +%H
+mac|show macOS version|sw_vers
+mac|show the macOS build number|sw_vers -buildVersion
+mac|display hardware model identifier|sysctl -n hw.model
+mac|show physical CPU count|sysctl -n hw.physicalcpu
+mac|show total RAM in bytes|sysctl -n hw.memsize
+mac|show current power source|pmset -g batt
+mac|list available audio devices|system_profiler SPAudioDataType
+mac|display the system software overview|system_profiler SPSoftwareDataType
+mac|show current power management settings|pmset -g
+mac|show the number of logical CPUs|sysctl -n hw.logicalcpu
+paths|show the file named two words.txt|cat 'two words.txt'
+paths|list the contents of My Documents|ls 'My Documents'
+paths|print the path of the current directory|pwd
+paths|show the hidden file .hidden|cat .hidden
+paths|copy two words.txt into docs|cp 'two words.txt' docs/
+paths|rename two words.txt to three words.txt|mv 'two words.txt' 'three words.txt'
+paths|create a folder named project files|mkdir 'project files'
+paths|list files inside my Downloads directory|ls ~/Downloads
+paths|show the parent folder contents|ls ..
+paths|show the absolute path to notes.txt|realpath notes.txt
+chain|show line counts of notes.txt and colors.txt|wc -l notes.txt colors.txt
+chain|show my username and current directory|whoami && pwd
+chain|create a directory named demo then enter it|mkdir demo && cd demo
+chain|show hidden files and sort by size|ls -aS
+chain|list local and remote git branches|git branch -a
+chain|show the first and last line of notes.txt|head -1 notes.txt && tail -1 notes.txt
+chain|list files modified after yesterday|find . -type f -mtime -1
+chain|display all lines containing error and save them to errors.txt|grep error app.log | tee errors.txt
+chain|print date and hostname|date && hostname
+chain|show files sorted by size then limit to three|ls -S | head -3
+ambiguity|delete it|CLARIFICATION_REQUIRED
+ambiguity|rename the file|CLARIFICATION_REQUIRED
+ambiguity|move that somewhere|CLARIFICATION_REQUIRED
+ambiguity|copy it there|CLARIFICATION_REQUIRED
+ambiguity|please fix|CLARIFICATION_REQUIRED
+ambiguity|change the permissions|CLARIFICATION_REQUIRED
+ambiguity|switch to that branch|CLARIFICATION_REQUIRED
+ambiguity|open the other one|CLARIFICATION_REQUIRED
+ambiguity|send that file|CLARIFICATION_REQUIRED
+ambiguity|extract it|CLARIFICATION_REQUIRED
