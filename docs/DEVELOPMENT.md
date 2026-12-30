@@ -25,6 +25,7 @@ blood test
 zsh tests/smoke.zsh
 zsh tests/startup_test.zsh
 zsh tests/background_test.zsh
+zsh tests/update_test.zsh
 ```
 
 `sh packaging/test.sh` runs all of these, including the tests in `patch/`, `files/`, and `view/`.
@@ -147,6 +148,14 @@ Both scripts are attached to every release. To serve them from your own domain t
 4. Under **Settings**, **Secrets and variables**, **Actions**, add the variable `PACKAGE_REPO_URL` with the full address, such as `https://get.example.com`.
 
 The next release publishes `install.sh`, `install.ps1`, and the apt and dnf repositories at that address. Update the addresses in the README to match.
+
+### Updates
+
+Installed copies include `packaging/update.sh` as `update`, which `next --check-update`, `next --update`, and `next --auto-update` call. `shell/update.zsh` starts it in the background at most once a day, or an hour after a failed check, and prints a notice at the prompt. A source checkout has no updater.
+
+The updater reads the newest version from `SHA256SUMS` of the latest GitHub release, accepts only newer versions, downloads with `curl`, and verifies the checksum. On macOS it also clears the quarantine flag and verifies the bundle's signature. It stages the new copy beside the old one and swaps the whole folder, restoring the old one if that fails. Running sessions keep going until Next restarts. `.deb` and `.rpm` installs need root, so they update only through `next --update`. The Homebrew cask declares `auto_updates true`.
+
+The choice made with `--auto-update` is saved in `~/.config/next-terminal/auto-update`. State and the log of the last background check are in `~/.cache/next-terminal/update/`. `NEXT_LATEST_BASE` and `NEXT_DOWNLOAD_BASE` point the updater at another `https://` or `file://` location for testing.
 
 ### Package managers
 

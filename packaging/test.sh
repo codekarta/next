@@ -17,7 +17,7 @@ for pkg in . patch files view; do
   (cd "$pkg" && blood check && blood test)
 done
 
-for t in smoke startup_test background_test; do
+for t in smoke startup_test background_test update_test; do
   step "tests/$t.zsh"
   zsh "tests/$t.zsh"
 done

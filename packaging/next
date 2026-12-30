@@ -11,7 +11,13 @@ while [ -L "$self" ]; do
 done
 root=$(cd "$(dirname "$self")" && pwd -P)
 
-usage="Usage: next [--window] [--norc] [--version]"
+case ${1:-} in
+  --check-update) shift; exec /bin/sh "$root/update" check "$@" ;;
+  --update) shift; exec /bin/sh "$root/update" install "$@" ;;
+  --auto-update) shift; exec /bin/sh "$root/update" mode "$@" ;;
+esac
+
+usage="Usage: next [--window] [--norc] [--version] [--check-update] [--update] [--auto-update on|notify|off]"
 mode=
 count=$#
 while [ "$count" -gt 0 ]; do
@@ -25,8 +31,12 @@ while [ "$count" -gt 0 ]; do
     --help|-h)
       echo "$usage"
       echo "Switches the current terminal to Next. Type exit or press Ctrl+D to go back."
-      echo "  --window  open Next in its own window"
-      echo "  --norc    skip personal startup files"
+      echo "  --window        open Next in its own window"
+      echo "  --norc          skip personal startup files"
+      echo "  --version       show the installed version"
+      echo "  --check-update  check whether a newer version exists"
+      echo "  --update        install the newest version"
+      echo "  --auto-update   on, notify, or off"
       exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac

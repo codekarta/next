@@ -21,7 +21,10 @@ zsh_bin=${commands[zsh]:-/bin/zsh}
 # Installed releases are read-only and ship every binary prebuilt.
 installed=0
 [[ ! -f $root/VERSION ]] || installed=1
+unset TERMINAL_VERSION
 if (( installed )); then
+  # An update can replace VERSION on disk while this launch keeps running.
+  export TERMINAL_VERSION=$(<"$root/VERSION")
   TERMINAL_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/next-terminal
   config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/next-terminal
   mkdir -p "$TERMINAL_CACHE" "$config_dir"

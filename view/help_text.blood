@@ -58,6 +58,10 @@ next ;; Switch any terminal to Next
 next --window ;; Open Next in its own window
 next --norc ;; Start without your personal settings
 next --version ;; Show the installed version
+# Updates
+next --check-update ;; Check whether a newer version exists
+next --update ;; Install the newest version
+next --auto-update off ;; Turn off automatic updates; notify only announces them, on restores them
 # Settings
 ~/.nextrc ;; Aliases and settings used only in Next
 FILES_ICONS=emoji ;; Icon style in files: nerd, emoji, or off
