@@ -83,7 +83,8 @@ function Wait-Installer {
     $artifacts = Get-GitHub "$run/artifacts?name=installers-linux"
     if ($jobs -and $artifacts) {
       if (@($artifacts.artifacts).Count -gt 0) { break }
-      $job = @($jobs.jobs | Where-Object { $_.name -like '*build-linux' -or $_.name -like '*reuse-linux' }) | Select-Object -Last 1
+      # Only one of these two jobs runs; the other is reported as skipped.
+      $job = @($jobs.jobs | Where-Object { ($_.name -like '*build-linux' -or $_.name -like '*reuse-linux') -and $_.conclusion -ne 'skipped' }) | Select-Object -Last 1
       if ($job -and $job.status -eq 'completed') { throw "The Linux build ended without installers ($($job.conclusion))" }
     }
     Start-Sleep -Seconds 20
@@ -123,12 +124,19 @@ function Test-Installer {
   Assert (-not (Test-Path $shortcut)) 'Start menu shortcut is removed'
   Assert (-not (Test-Path $binDir)) 'next command is removed'
   Assert ((Get-PathEntries) -eq 0) 'next is removed from the user PATH'
-  $left = Invoke-Wsl -e find /usr/bin /opt -maxdepth 1 -name 'next*'
+  # dpkg deletes /opt once it is empty, so only look in /usr/bin.
+  $left = Invoke-Wsl -e find /usr/bin -maxdepth 1 -name next
   Assert (-not $left) 'Next is removed from WSL'
 }
 
-switch ($Step) {
-  'setup' { Initialize-Wsl }
-  'fetch' { Wait-Installer }
-  'test' { Test-Installer }
+try {
+  switch ($Step) {
+    'setup' { Initialize-Wsl }
+    'fetch' { Wait-Installer }
+    'test' { Test-Installer }
+  }
+} catch {
+  # Shows the reason on the run summary.
+  Write-Host "::error::$(("$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))") -replace '\r?\n', ' ')"
+  throw
 }
