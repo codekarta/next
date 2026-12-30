@@ -80,7 +80,7 @@ To run from source, install [Blood](https://github.com/anomalyco/blood) and run 
 ./start            # run Next inside your current terminal
 ```
 
-Press `Ctrl+D` to exit. The steps below describe the Next window. Inside another terminal, press `Ctrl+G` before each click.
+Type `help` to see every command and shortcut. Press `Ctrl+D` to exit. The steps below describe the Next window. Inside another terminal, press `Ctrl+G` before each click.
 
 ### Moving around
 
@@ -97,6 +97,7 @@ In a Git repository, the prompt shows the current branch. Each tab is named afte
 
 | Command | What it does |
 |---|---|
+| `help` | Show commands and shortcuts |
 | `ls` | List files you can click |
 | `files` | Browse files |
 | `open file` or `edit file` | Open a file, or start a new one |
@@ -173,7 +174,7 @@ Open Settings with `Cmd+,` to adjust the window. Run `./start --norc` to start w
 
 ## Shortcuts
 
-`Space f` means press `Space`, then `f`. See [all shortcuts](docs/shortcuts.md) for the complete list.
+`Space f` means press `Space`, then `f`. Type `help` in Next, press `F1` in the file browser, or run `:help` in the editor to search them all. See [all shortcuts](docs/shortcuts.md) for the complete list.
 
 ### Window
 

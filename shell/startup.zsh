@@ -236,7 +236,7 @@ _terminal_restore_aliases() {
   emulate -L zsh
   local name
   for name in "${(@k)_terminal_aliases}"; do
-    case $name in ls|pwd|open|edit|cats|files|ssh) continue ;; esac
+    case $name in ls|pwd|open|edit|cats|files|help|ssh) continue ;; esac
     (( ${+aliases[$name]} )) || aliases[$name]=${_terminal_aliases[$name]}
   done
   for name in "${(@k)_terminal_galiases}"; do galiases[$name]=${_terminal_galiases[$name]}; done

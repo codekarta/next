@@ -98,6 +98,25 @@ test "Unicode input and tab display" {
     assert screen(mut t).contains("a   b")
 }
 
+test "the editor uses the theme's background and text colors" {
+    for th in [tui.Theme.dark(.Truecolor), tui.Theme.light(.Truecolor), tui.Theme.dark(.C256)] {
+        let p = editor_pal(th)
+        assert p.rich && p.bg == th.base && p.fg == th.text.foreground
+        assert p.line == th.raised && p.seg == th.selected
+        assert p.sel != p.bg && p.sel != p.float && p.seg != p.float && p.bar != p.bg
+    }
+}
+
+test "the editor leaves the terminal's background unpainted" {
+    let th = tui.Theme.from_ground(.Dark, .Truecolor, terminal.Ground { follow: true })
+    let p = editor_pal_on(th, ground_of(.Some(0x282828)))
+    assert p.bg.is_default() && p.ground == hx(0x282828) && p.on == hx(0x282828)
+    assert p.same == blend(hx(0x282828), p.fg, 14)
+    assert code_bg(p) == blend(hx(0x282828), p.fg, 6)
+    let light = editor_pal_on(tui.Theme.from_ground(.Light, .Truecolor, terminal.Ground { follow: true }), 0)
+    assert light.bg.is_default() && ground_light(rgb_of(light.ground))
+}
+
 test "the view follows the cursor" {
     let body = ""
     for i in 0..100 { body.push("line ${i} ${std.text.repeat("x", 200)}\n") }

@@ -115,6 +115,21 @@ open() {
 }
 edit() { open "$@" }
 cats() { "$_terminal_root/.blood/bin/cats" "$@" }
+help() { "$_terminal_root/.blood/bin/view" --next-help "$@" }
+# Points to `help` once per launch of Next.
+_terminal_help_hint() {
+  emulate -L zsh
+  [[ -o interactive && -t 0 && -t 1 && -z ${TERMINAL_OPEN_FILES:-} ]] || return 0
+  REPLY=${NEXT_HELP_HINT:-1}
+  (( ! _terminal_load )) || _terminal_setting NEXT_HELP_HINT 1
+  _terminal_on "$REPLY" || return 0
+  local seen=${TERMINAL_CACHE:-$_terminal_root/.blood}/help-hint
+  if [[ -n ${TERMINAL_LAUNCH:-} ]]; then
+    [[ -r $seen && $(<"$seen") == "$TERMINAL_LAUNCH" ]] && return 0
+    { print -r -- "$TERMINAL_LAUNCH" > "$seen" } 2>/dev/null
+  fi
+  print -P '%F{8}Type %Bhelp%b%F{8} and press Enter to see commands and shortcuts.%f'
+}
 files() {
   emulate -L zsh
   local dest_file dest rc
@@ -196,3 +211,5 @@ if [[ -n ${TERMINAL_OPEN_FILES:-} ]]; then
 fi
 
 builtin source "$_terminal_root/shell/assistant.zsh"
+
+_terminal_help_hint

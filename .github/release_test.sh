@@ -32,7 +32,8 @@ case "$1 $2" in
   "api repos/o/r/pulls?"*)
     [ -n "$(cat "$STATE/pr")" ] || exit 0
     case $6 in *"$(cat "$STATE/sha")"*) cat "$STATE/pr" ;; esac ;;
-  api\ repos/o/r/pulls/*) cat "$STATE/title" ;;
+  api\ repos/o/r/pulls/*)
+    case $4 in .body*) cat "$STATE/body" 2>/dev/null || : ;; *) cat "$STATE/title" ;; esac ;;
   "release view") [ -f "$STATE/rel-$3" ] ;;
   "release create")
     [ ! -f "$STATE/break" ] || exit 1
@@ -75,6 +76,8 @@ merge() {
 }
 tags() { git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' | tr '\n' ' '; }
 
+eq "$(run preview minor)" 0.2.0 'preview before any tag'
+
 merge 'minor: add $(touch pwned) panes'
 run publish "$sha" >/dev/null
 eq "$(tags)" 'v0.2.0 ' 'first release'
@@ -103,8 +106,10 @@ run publish "$sha" >/dev/null
 [ -f "$STATE/rel-v0.10.1" ] || fail 'retry did not reuse the tag'
 [ ! -f "$STATE/rel-v0.10.2" ] || fail 'retry bumped twice'
 
+eq "$(run preview major)" 1.0.0 preview
 merge 'Major: rewrite'
 eq "$(run plan "$sha")" 1.0.0 plan
+printf 'intro\r\n<!-- release-notes -->\r\n- one\r\n- two\r\n<!-- /release-notes -->\r\nend\r\n' > "$STATE/body"
 mkdir "$tmp/dist"
 if run publish "$sha" "$tmp/dist" >/dev/null 2>&1; then fail 'published without files'; fi
 touch "$tmp/dist/app.dmg"
@@ -112,5 +117,33 @@ if EXPECTED_VERSION=2.0.0 run publish "$sha" "$tmp/dist" >/dev/null 2>&1; then f
 EXPECTED_VERSION=1.0.0 run publish "$sha" "$tmp/dist" >/dev/null
 eq "$(cat "$STATE/assets-v1.0.0")" "$tmp/dist/app.dmg" assets
 [ -f "$STATE/rel-v1.0.0" ] || fail 'major release missing'
+eq "$(cat "$STATE/rel-v1.0.0")" "$(printf '%s' '- one' && printf '\n- two\n\nmajor release from #4.')" 'notes from the body'
+
+# Local macOS builds.
+local_mac() { sh "$(dirname "$script")/local-mac.sh" "$@"; }
+cat > "$tmp/bin/gh" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "release view") [ -d "$STATE/draft" ] && echo true ;;
+  "release download") cp "$STATE/draft/$7" "$9/" ;;
+  "release delete") rm -r "$STATE/draft" ;;
+  api\ */workflows/*) printf '30\n20\n10\n' ;;
+  api\ */runs/10/*|api\ */runs/30/*) echo 1 ;;
+  api\ */runs/20/*) echo 0 ;;
+  *) echo "unexpected gh $*" >&2; exit 2 ;;
+esac
+EOF
+dmg=next-terminal-1.0.0-macos-arm64.dmg
+if local_mac fetch "$sha" 1.0.0 "$tmp/l0" 2>/dev/null; then fail 'fetched a missing build'; fi
+mkdir "$STATE/draft"
+echo image > "$STATE/draft/$dmg"
+echo "0000  $dmg" > "$STATE/draft/$dmg.sha256"
+if local_mac fetch "$sha" 1.0.0 "$tmp/l1" 2>/dev/null; then fail 'accepted a bad checksum'; fi
+(cd "$STATE/draft" && { sha256sum "$dmg" 2>/dev/null || shasum -a 256 "$dmg"; } > "$dmg.sha256")
+local_mac fetch "$sha" 1.0.0 "$tmp/l2"
+eq "$(ls "$tmp/l2")" "$dmg" 'local build files'
+eq "$(GITHUB_RUN_ID=30 local_mac linux-run "$sha")" 10 'reused Linux run'
+local_mac clean "$sha"
+[ ! -d "$STATE/draft" ] || fail 'draft left behind'
 
 echo 'release tests passed'

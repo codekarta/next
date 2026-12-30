@@ -6,6 +6,14 @@ on:
       version:
         type: string
         required: true
+      # Set when a locally built macOS installer replaces the macOS job.
+      local_mac:
+        type: boolean
+        default: false
+      # An earlier run whose Linux installers are reused.
+      linux_run:
+        type: string
+        default: ''
   # A manual run builds installers as artifacts without publishing anything.
   workflow_dispatch:
     inputs:
@@ -17,15 +25,40 @@ permissions:
   contents: read
 
 jobs:
+  reuse-linux:
+    if: ${{ inputs.linux_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: installers-linux
+          run-id: ${{ inputs.linux_run }}
+          github-token: ${{ github.token }}
+          path: dist
+      - env:
+          VERSION: ${{ inputs.version }}
+        run: test -f "dist/next-terminal_${VERSION}_amd64.deb" && test -f "dist/next-terminal-$VERSION-windows-x64-setup.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-linux
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: build-${{ matrix.os }}
+    if: ${{ !(inputs.local_mac && inputs.linux_run) }}
     strategy:
       matrix:
-        include:
-          - os: macos
-            runner: macos-15
-          - os: linux
-            runner: ubuntu-24.04
+        include: >-
+          ${{ fromJSON(inputs.local_mac
+            && '[{"os":"linux","runner":"ubuntu-24.04"}]'
+            || '[{"os":"macos","runner":"macos-15"},{"os":"linux","runner":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -38,8 +71,27 @@ jobs:
         run: sh .github/release.sh next patch "$VERSION"
       - name: Install build tools
         run: sh packaging/setup-build.sh
+      - id: key
+        run: echo "key=$(sh packaging/prebuilt-key.sh ${{ matrix.runner }})" >> "$GITHUB_OUTPUT"
+      - name: Restore prebuilt tools
+        id: prebuilt
+        uses: actions/cache/restore@v6
+        with:
+          path: .blood/prebuilt
+          key: ${{ steps.key.outputs.key }}
       - name: Build
         run: sh packaging/build.sh "$VERSION"
+      - name: Save prebuilt tools
+        if: steps.prebuilt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .blood/prebuilt
+          key: ${{ steps.key.outputs.key }}
+      # The test suite runs once per release, in this job only.
+      # packaging/local-mac.sh runs it when the macOS build is local.
+      - name: Run tests
+        if: matrix.os == 'macos'
+        run: sh packaging/test.sh
       - name: Check the window renders
         run: .blood/bin/next --demo --screenshot "$RUNNER_TEMP/demo.png"
       - name: Package
@@ -57,3 +109,29 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
+
+  # Starts with the other builds to prepare WSL, then waits for the installer
+  # that the Linux job produces, since that installer carries the Linux build.
+  windows:
+    name: test-windows
+    runs-on: windows-2025
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up WSL
+        timeout-minutes: 20
+        run: ./packaging/windows/test-installer.ps1 setup
+      - name: Wait for the Windows installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/windows/test-installer.ps1 fetch $env:VERSION
+      - name: Test the Windows installer
+        timeout-minutes: 30
+        run: ./packaging/windows/test-installer.ps1 test $env:VERSION "$env:RUNNER_TEMP/dist/next-terminal-$env:VERSION-windows-x64-setup.exe"

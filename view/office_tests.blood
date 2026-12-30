@@ -138,6 +138,21 @@ test "grid moves, scrolls, and switches sheets" {
     assert grid_event(mut g, press('q')) == 0
 }
 
+test "grid bars are shaded from the terminal's background" {
+    let g = big_grid()?
+    assert !ground_inks(grid_frame(g), g.ground).contains("48;5;")
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
+    let dirty = false
+    let resized = false
+    assert grid_input(mut g, mut keys, mut rx, false, 1_000_000_000, mut dirty, mut resized) == -1
+    assert dirty && g.ground == GROUND_KNOWN | 0xffffff
+    let frame = ground_inks(grid_frame(g), g.ground)
+    assert frame.contains("48;2;") && !frame.contains("48;5;")
+    assert strip_ansi(frame) == strip_ansi(grid_frame(g))
+}
+
 test "grid frames fit narrow panes and ignore mouse motion" {
     let g = big_grid()?
     let frame = strip_ansi(grid_frame(g))

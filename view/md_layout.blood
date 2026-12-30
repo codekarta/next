@@ -60,7 +60,9 @@ struct Lay {
 
 fn tint(p: Pal, base: ui.tokens.PackedColor, over: ui.tokens.PackedColor, pct: u32) -> ui.tokens.PackedColor {
     if !p.rich { return base }
-    hx(mix(rgb_of(base), rgb_of(over), pct))
+    let a = if base.is_default() { p.ground } else { base }
+    let b = if over.is_default() { p.ground } else { over }
+    hx(mix(rgb_of(a), rgb_of(b), pct))
 }
 
 fn code_bg(p: Pal) -> ui.tokens.PackedColor { if p.rich { tint(p, p.bg, p.fg, 6) } else { p.bg } }

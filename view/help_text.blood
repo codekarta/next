@@ -1,0 +1,531 @@
+namespace view
+
+// The text shown by `help`. Keep it in step with docs/shortcuts.md.
+//
+// @@id|Title|other names   starts a section
+// # Title                 starts a group
+// > Text                  is a note
+// keys ;; action          is one entry
+// A leading !flags limits a line: n Next window, x other terminals,
+// m macOS, o other systems, s SSH files mode is available.
+// {{mac|other}} picks text for the system. {{M}} is Cmd or Ctrl+Shift,
+// {{A}} is Option or Alt.
+
+const HELP_TEXT: str = r#"@@start|Overview|overview home intro basics
+# Try these commands
+files ;; Browse, search, and preview files
+edit file ;; Edit a file, or start a new one
+open file ;; Open a document, image, or spreadsheet
+cats file ;; Print a file with highlighting, or show an image
+help topic ;; Open a section, or search for a word
+# Get around
+!x Ctrl+G ;; Enable one click on a path or listing entry
+Click a path ;; Go to that folder
+Click an ls entry ;; Enter the folder or open the file
+Tab ;; Accept the suggested path
+Down ;; Show all matching suggestions
+Ctrl+R ;; Search command history
+!n Drag ;; Select and copy text
+!n Right-click ;; Paste
+!n {{M}}+T ;; New tab
+!n {{Cmd+D|Ctrl+Shift+O}} ;; Split right
+!n {{Cmd+Shift+D|Ctrl+Shift+E}} ;; Split down
+!n {{M}}+W ;; Close the pane
+!n {{M}}+F ;; Find in output
+!n {{Cmd+Shift+P|Ctrl+Shift+P}} ;; Open the command palette
+!n {{Cmd|Ctrl}}+, ;; Open settings
+# In files and the editor
+F1 ;; Show help in the files browser
+:help ;; Show help in the editor
+Space ;; In the editor, show a menu of common actions
+q, Esc ;; Close most views
+> Ctrl+R means hold Ctrl and press R. Space f means press Space, then f. Letters are case-sensitive, so g and G differ.
+
+@@commands|Commands|command cmd
+# Next commands
+help [topic] ;; Show commands and shortcuts, or search them
+files [folder] ;; Browse files in a full-screen view
+open file ;; Open a file in the viewer or editor
+edit file ;; Same as open; a missing file is created on the first save
+cats file ;; Print a file with highlighting, or show an image inline
+# Assistant
+ask on ;; Turn on English commands (downloads a 533 MB model once)
+ask "show hidden files" ;; Propose a command; press Enter to run it or Ctrl+C to cancel
+ask status ;; Check whether the assistant is on
+ask off ;; Turn the assistant off and keep the model
+# Starting Next
+next ;; Switch any terminal to Next
+next --window ;; Open Next in its own window
+next --norc ;; Start without your personal settings
+next --version ;; Show the installed version
+# Settings
+~/.nextrc ;; Aliases and settings used only in Next
+FILES_ICONS=emoji ;; Icon style in files: nerd, emoji, or off
+NEXT_LOAD_SHELL_RC=0 ;; Skip your Zsh startup files
+NEXT_LOAD_BASH_RC=0 ;; Skip importing bash startup files
+NEXT_LOAD_BACKGROUND=0 ;; Load startup files before showing the prompt
+NEXT_HELP_HINT=0 ;; Hide the help hint shown at startup
+!s TERMINAL_SSH_HELPERS=0 ;; Connect without the remote folder-sync helpers
+
+@@shell|Shell|prompt terminal
+# Suggestions
+Tab ;; Accept the suggested path, or use Zsh completion
+Down, Ctrl+N ;; Open the list when several paths match
+Down, Ctrl+N, Tab ;; Next match in the list
+Up, Ctrl+P ;; Previous match in the list
+Enter, Right ;; Insert the selected match without running it
+Esc ;; Close the list
+# Mouse
+!x Ctrl+G ;; Enable mouse navigation for one click
+Click a path ;; In the prompt or pwd output, go to that folder
+Click an ls entry ;; Enter the folder or open the file
+Click in the command ;; Move the cursor
+!n Drop from files ;; Insert the path of an item dragged from another split
+!n Drag ;; Select and copy text
+!n Double / triple-click ;; Select a word / a line
+!n {{A}}+drag ;; Select a block of text
+!n Shift+click ;; Extend the selection
+!n Right-click ;; Paste
+!n Shift+drag ;; Select text inside a program that uses the mouse
+!n Shift+right-click ;; Paste inside a program that uses the mouse
+!n {{Cmd|Ctrl}}+click ;; Open a link
+!n Wheel ;; Scroll back through output
+# Editing the line
+Ctrl+A / Ctrl+E ;; Start / end of line
+Ctrl+B / Ctrl+F ;; Back / forward one character
+Esc b / Esc f ;; Back / forward one word
+Up, Ctrl+P ;; Previous command from history
+Down, Ctrl+N ;; Next command from history
+Ctrl+R ;; Search history
+Ctrl+W ;; Delete the previous word
+Ctrl+U ;; Delete the whole line
+Ctrl+K ;; Delete to the end of the line
+Ctrl+Y ;; Paste deleted text
+Ctrl+_ ;; Undo
+Ctrl+L ;; Clear the screen
+Ctrl+C ;; Cancel the line, interrupt a program, or stop the assistant
+Ctrl+D ;; Exit on an empty line, otherwise delete a character
+Ctrl+Z ;; Suspend the running program
+
+@@window|Window|windows
+!n # Tabs
+!n {{M}}+T ;; New tab
+!n {{Cmd+Shift+], Ctrl+Tab|Ctrl+Tab}} ;; Next tab
+!n {{Cmd+Shift+[, Ctrl+Shift+Tab|Ctrl+Shift+Tab}} ;; Previous tab
+!n {{Cmd|Alt}}+1 to 9 ;; Go to a tab
+!n {{Cmd+Option+Shift+Left|Ctrl+Shift+PageUp}} ;; Move tab left
+!n {{Cmd+Option+Shift+Right|Ctrl+Shift+PageDown}} ;; Move tab right
+!n {{Cmd+Option+W|Ctrl+Alt+Shift+W}} ;; Close tab
+!n # Splits
+!n {{Cmd+D|Ctrl+Shift+O}} ;; Split right
+!n {{Cmd+Shift+D|Ctrl+Shift+E}} ;; Split down
+!n {{Cmd+Option+Arrow|Ctrl+Shift+Left / Right}} ;; Move between splits
+!nm Cmd+Ctrl+Arrow ;; Resize split
+!n {{Cmd+Shift+E, Cmd+Ctrl+=|Ctrl+Alt+=}} ;; Make splits equal
+!n {{Cmd+Shift+Enter|Ctrl+Shift+Z}} ;; Zoom split{{| (not in the editor)}}
+!n {{M}}+W ;; Close pane
+!n Click a split ;; Focus it
+!n Drag a divider ;; Resize splits
+!n # Text and output
+!n {{Cmd+C, Ctrl+Shift+C|Ctrl+Shift+C}} ;; Copy the selection
+!n {{Cmd+V, Ctrl+Shift+V|Ctrl+Shift+V}} ;; Paste
+!n {{M}}+A ;; Select all output
+!n {{Cmd+F, Ctrl+Shift+F|Ctrl+Shift+F}} ;; Find in output
+!n {{M}}+K ;; Clear scrollback
+!n {{M}}+Up / Down ;; Previous / next command
+!n {{M}}+L ;; Show or hide command dividers
+!n {{Cmd|Ctrl}}+= / - / 0 ;; Larger / smaller / reset text
+!nm Pinch ;; Change text size
+!nm Two-finger double-tap ;; Reset text size
+!n # Window and app
+!n {{Cmd+Shift+P|Ctrl+Shift+P}} ;; Command palette, with every window action
+!n {{Cmd|Ctrl}}+, ;; Settings
+!n {{Cmd+Shift+,|Ctrl+Shift+,}} ;; Reload config
+!s {{Cmd+E|Ctrl+Shift+B}} ;; Switch SSH files mode
+!n {{M}}+N ;; New window
+!nm Cmd+Shift+W ;; Close window
+!n {{M}}+Q ;; Quit
+!nm Cmd+H / Cmd+Option+H ;; Hide app / hide others
+!nm Cmd+M ;; Minimize
+!nm Cmd+Ctrl+F ;; Full screen
+!nm Double-click title bar ;; Expand or restore the window
+!n > To change a shortcut, add a [keys] table to next.toml, such as "{{cmd+shift+u|ctrl+shift+u}}" = "toggle_split_zoom".
+!n # Command palette
+!n Type ;; Filter commands
+!n Up, Ctrl+P, Ctrl+K ;; Previous item
+!n Down, Ctrl+N, Ctrl+J ;; Next item
+!n Enter / Esc ;; Run the selected command / close
+!n {{M}}+V ;; Paste into the filter
+!n # Find bar and dialogs
+!n Enter / Shift+Enter ;; Next / previous match
+!n {{A}}+C ;; Toggle match case
+!n {{Cmd|Ctrl}}+A ;; Select the query
+!n Esc ;; Close the find bar or settings
+!n Enter / Esc ;; Confirm / cancel a close or paste confirmation
+!n Enter, Space ;; Close a pane whose program exited with an error
+
+@@files|Files|file browser browse
+# Browsing
+Type ;; Search names in this folder and below; *.md and regular expressions work
+Up / Down ;; Move the selection
+Enter, Right ;; Open the selected item
+Left ;; Go up a folder
+Backspace ;; Go up a folder, or delete a character while searching
+PageUp / PageDown ;; Move one page when the preview is closed
+Ctrl+U / Ctrl+D ;; Move one page up (empty search) / down
+Home / End ;; First / last item
+Tab / Shift+Tab ;; Next / previous filter
+. ;; Show or hide hidden items (empty search)
+!nm F2, Cmd+R ;; Rename
+!o F2, Ctrl+R ;; Rename
+!xm F2, Ctrl+R ;; Rename
+!nm Ctrl+O, Cmd+Enter ;; Open in the default app
+!o Ctrl+O ;; Open in the default app
+!xm Ctrl+O ;; Open in the default app
+g ;; Leave and go to this folder (empty search)
+F1 ;; Show this help
+q ;; Quit (empty search)
+Esc ;; Clear the search, then close the preview, then quit
+Ctrl+C ;; Quit
+# Preview
+> The preview needs a view at least 90 columns wide.
+Space ;; Open or close the preview (empty search)
+!nm Cmd+P ;; Open or close the preview
+!o Ctrl+P ;; Open or close the preview
+!xm Ctrl+P ;; Open or close the preview
+PageUp / PageDown ;; Scroll the preview or turn a page
+Shift+Left / Shift+Right ;; Resize the preview
+Drag the divider ;; Resize the preview
+Double-click the divider ;; Reset the preview width
+Wheel over the preview ;; Scroll or turn pages
+!x Shift+wheel ;; Scroll a table sideways
+Esc ;; Close the preview
+# Mouse
+Click a folder ;; Enter it
+Click a file ;; Preview it, or open it in a narrow view
+Double-click a file ;; Open it
+!nm Cmd+click ;; Open in the default app
+!xm Option+click ;; Open in the default app
+!o Ctrl+click ;; Open in the default app
+Click a column heading ;; Sort, or reverse the sort
+Wheel ;; Scroll the list
+# Moving and copying
+Drag onto a folder ;; Move the item there
+Drag onto the path bar ;; Move the item up one level
+!n Drag into another split ;; Move there, or insert the path at a prompt
+Hold {{A}} or Ctrl ;; Copy instead of move
+Esc ;; Cancel the drag
+Wheel ;; Scroll the list while dragging
+Tab / Shift+Tab ;; Switch buttons in a dialog
+Enter, Space ;; Press the focused button in a dialog
+Esc ;; Cancel a dialog
+# Renaming and search box
+Enter ;; Save the new name
+Esc, Ctrl+C ;; Cancel renaming
+Click outside ;; Cancel renaming
+Left / Right ;; Move the caret while renaming
+Alt+Left / Right ;; Move by word (Ctrl also works)
+Home, Ctrl+A ;; Start of text
+End, Ctrl+E ;; End of text
+Backspace / Delete ;; Delete before / after the caret
+Ctrl+W ;; Delete the previous word
+Ctrl+U / Ctrl+K ;; Delete to the start / end
+Ctrl+Z ;; Undo
+Ctrl+Y{{, Ctrl+Shift+Z|}} ;; Redo
+{{M}}+V ;; Paste into the rename field
+
+@@ssh|SSH|remote server sftp
+!s # Files mode
+!s > Connect with ssh user@host. Your files appear on the left and the server's on the right. The usual files shortcuts apply.
+!s {{Cmd+E|Ctrl+Shift+B}} ;; Switch between the SSH terminal and files mode
+!s Click Files ;; Switch modes from the top bar
+!s files [folder] ;; Open files mode from the remote prompt
+!s Drag between sides ;; Copy between machines
+!s Drag within one side ;; Move, or copy with {{A}} or Ctrl
+!s Drop on a prompt ;; Insert host:/path in another split
+!s g ;; On the remote side, return and move the remote shell here
+!s Esc ;; Cancel a running transfer or search
+!s Esc, q ;; Return to the terminal
+!s {{M}}+W ;; Return to the terminal and keep the session
+!s {{Cmd+Option+W|Ctrl+Alt+Shift+W}} ;; Return to the terminal; press again to close the tab
+!s Click × on the tab ;; Return to the terminal; click again to close the tab
+!s Ctrl+C ;; Close this view
+!s > Saved edits to remote files upload when the editor closes. The server needs SFTP.
+
+@@previews|Previews|preview viewer viewers view
+# What opens where
+PDF, Word, PowerPoint ;; Drawn pages or slides
+Excel, CSV, TSV ;; A spreadsheet grid
+Markdown ;; The editor beside a live preview
+Images ;; The image, fitted to the window
+JSON, SQLite, .odt, archives ;; Readable text
+# Pages (PDF, Word, PowerPoint)
+n, l, j, Space, Right, Down, PageDown ;; Next page
+p, h, k, Left, Up, PageUp ;; Previous page
+g, Home / G, End ;; First / last page
+t ;; Switch to text, or back to the grid for Excel
+q, Esc, Enter ;; Close
+# Grid (Excel, CSV, TSV)
+Arrows, h j k l ;; Move one cell
+Enter ;; Move down one cell
+Space, PageDown, Ctrl+D, Ctrl+F ;; Page down
+b, PageUp, Ctrl+U, Ctrl+B ;; Page up
+g / G ;; First / last row
+0, Home / $, End ;; First / last column
+Tab, ], n ;; Next sheet
+Shift+Tab, [, p ;; Previous sheet
+t ;; Show drawn pages (Excel)
+Click ;; Select a cell or a sheet tab
+Wheel ;; Scroll
+!x Shift+wheel ;; Scroll sideways
+q, Esc, Ctrl+C ;; Close
+# Text preview
+j, Down / k, Up ;; Scroll one line
+Space, PageDown / PageUp ;; Page down / up
+g / G ;; Top / bottom
+t ;; Return to drawn pages (PDF and Office)
+q, Esc, Enter, Ctrl+C ;; Close
+# Images
+q, Esc, Enter ;; Close
+# Markdown editor
+Ctrl+K ;; Switch between the split and the full preview
+Ctrl+W ;; Move focus between the editor and the preview
+Space t ;; Open the full preview
+Space s ;; Hide or show the split preview
+Space e ;; Focus the preview
+Space < / Space > ;; Move the divider left / right
+Space = ;; Reset the split width
+# Markdown preview
+t ;; Switch between the split and the full preview
+e, p ;; Return to the editor
+j, Down, Ctrl+E ;; Scroll down
+k, Up, Ctrl+Y ;; Scroll up
+d, Ctrl+D / u, Ctrl+U ;; Half page down / up
+Space, f, PageDown ;; Page down
+b, PageUp, Ctrl+B ;; Page up
+g, Home / G, End ;; Top / bottom
+] / [ ;; Next / previous heading
+o ;; Open the outline
+/, Ctrl+F, {{M}}+F ;; Search
+n, {{M}}+G / N ;; Next / previous match
+Tab / Shift+Tab ;; Select the next / previous link
+Enter ;; Follow the selected link
+y, {{M}}+C ;; Copy the selected link
+Backspace, Ctrl+O ;; Go back after a jump
+s ;; Turn synchronized scrolling on or off
+Shift+Left / Shift+Right ;; Resize the split
+= ;; Reset the split width
+{{M}}+S / {{M}}+W ;; Save / close
+Esc, Ctrl+C ;; Clear the link or search, then close
+q ;; Close, or return to the editor from the split
+Enter / Esc ;; Keep / cancel a search
+Down / Up ;; Next / previous match while searching
+j, Down, Tab / k, Up, Shift+Tab ;; Move through the outline
+Enter ;; Jump to the heading in the outline
+Esc, o, q ;; Close the outline
+Click a link ;; Follow it
+Click copy ;; Copy a code block
+Click text ;; Move the editor cursor there (split preview)
+Click the title ;; Focus the split preview
+Drag the divider ;; Resize the split
+Double-click the divider ;; Reset the split width
+
+@@editor|Editor|edit vim code
+# Basics
+i / Esc ;; Start / stop typing
+:w, Space w, {{M}}+S ;; Save
+:q, Space q, {{M}}+W ;; Close
+u / Ctrl+R ;; Undo / redo
+/ ;; Search
+Space ;; Show the menu of common actions
+Space p ;; Search all editor commands
+:help [topic], :h ;; Show this help, or search it
+# Desktop shortcuts
+!x > These work only if your terminal passes them on. The Space menu always works.
+{{M}}+C ;; Copy the selection, or the current line
+{{M}}+X ;; Cut the selection, or the current line
+{{M}}+V ;; Paste
+{{M}}+A ;; Select all
+{{M}}+Z ;; Undo
+!m Cmd+Shift+Z ;; Redo
+{{M}}+F ;; Open Find
+!m Cmd+P ;; Toggle the editor palette
+{{M}}+G ;; Next search match
+Shift+arrows ;; Start or extend a selection
+# Space menu
+Space f, Space / ;; Find
+Space r ;; Find and replace
+Space p, Space Space ;; Command palette
+Space y / Space x / Space P ;; Copy / cut / paste
+Space a ;; Select all
+Space u ;; Undo
+Space w / Space q ;; Save / close
+Space n ;; Toggle relative line numbers
+Space h ;; Clear search highlight
+Space t ;; Full Markdown preview
+Space s ;; Hide or show the split Markdown preview
+Space e ;; Focus the Markdown preview
+Space < / Space > ;; Resize the Markdown split
+Space = ;; Reset the Markdown split width
+# Moving
+h j k l, arrows ;; Left, down, up, right
+w / W ;; Next word / WORD
+b / B ;; Previous word / WORD
+e / E ;; End of word / WORD
+ge / gE ;; End of previous word / WORD
+0, Home ;; Start of line
+^ ;; First non-blank character
+$, End ;; End of line
+g_ ;; Last non-blank character
+gm ;; Middle of the screen width
+| ;; Go to a column
++, Enter / - ;; Next / previous line
+_ ;; First non-blank of this line
+gg / G ;; First / last line, or line {count}
+f{c} / F{c} ;; Find a character forward / backward
+t{c} / T{c} ;; Stop before a character forward / backward
+; / , ;; Repeat / reverse the character search
+% ;; Matching bracket
+} / { ;; Next / previous paragraph
+) / ( ;; Next / previous sentence
+H / M / L ;; Top / middle / bottom of the screen
+/ / ? ;; Search forward / backward
+n / N ;; Next / previous match
+* / # ;; Search for the word under the cursor
+'{m} / `{m} ;; Jump to a mark's line / exact position
+Ctrl+O / Ctrl+I, Tab ;; Jump back / forward
+# Scrolling
+Ctrl+D / Ctrl+U ;; Half page down / up
+Ctrl+F, PageDown ;; Page down
+Ctrl+B, PageUp ;; Page up
+Ctrl+E / Ctrl+Y ;; Scroll one line down / up
+zz / zt / zb ;; Put the line at the center / top / bottom
+z. / z Enter / z- ;; Same, and move to the first non-blank
+# Changing text
+i / a ;; Insert before / after the cursor
+I / A ;; Insert at the start / end of the line
+gI / gi ;; Insert at column 0 / where insert last stopped
+o / O ;; Open a line below / above
+R ;; Replace mode
+d / c / y ;; Delete / change / yank over a motion
+dd, cc, yy ;; Apply to the whole line
+> / < / = ;; Indent / outdent / reindent
+g~ / gu / gU ;; Toggle case / lowercase / uppercase
+x, Delete / X ;; Delete the character under / before the cursor
+s / S ;; Change characters / the line
+C / D ;; Change / delete to the end of the line
+Y ;; Yank the line
+r{c} ;; Replace one character
+p / P ;; Put after / before
+gp / gP ;; Put and leave the cursor after the text
+. ;; Repeat the last change
+& ;; Repeat the last substitution
+~ ;; Toggle case
+J / gJ ;; Join lines with / without a space
+Ctrl+A / Ctrl+X ;; Increase / decrease a number
+"{r} ;; Use a register
+m{a-z} ;; Set a mark
+m', m` ;; Add the position to the jump list
+q{r} / q ;; Start / stop recording a macro
+@{r} / @@ / @: ;; Play a macro / replay / repeat the last : command
+ZZ / ZQ ;; Save and close / close without saving
+Ctrl+G ;; Show file info
+Esc, Ctrl+C ;; Cancel a pending command
+> Registers: a-z (uppercase appends), 0-9, ", -, _ (discard), + and * (clipboard), ., :, /, %.
+# Text objects
+> After an operator or in Visual mode, press i (inside) or a (around), then one of these.
+w / W ;; Word / WORD
+s / p ;; Sentence / paragraph
+" ' ` ;; Quoted text
+( ) b ;; Parentheses
+[ ] ;; Brackets
+{ } B ;; Braces
+< > ;; Angle brackets
+t ;; Tag
+# Selecting (Visual mode)
+v / V / Ctrl+V ;; Visual / Visual Line / Visual Block
+gv ;; Reselect the last selection
+d, x, Delete, Backspace ;; Delete
+c, s ;; Change
+y ;; Yank
+> < = ;; Indent, outdent, reindent
+~, u, U ;; Toggle case, lowercase, uppercase
+r{c} ;; Replace every selected character
+X, D / Y / C ;; Delete / yank / change whole lines
+S, R ;; Change whole lines
+J / gJ ;; Join lines
+p, gp, gP ;; Replace with the register
+P ;; Replace with the register and keep it
+o / O ;; Go to the other end / corner
+I / A ;; Insert before / after the selection
+Ctrl+A / Ctrl+X ;; Increase / decrease numbers
+: ;; Run a command on the selection
+Esc, Ctrl+C ;; Leave Visual mode
+# Typing (Insert mode)
+Esc, Ctrl+C ;; Return to Normal mode
+Ctrl+W ;; Delete the previous word
+Ctrl+U ;; Delete back to the indentation
+Tab ;; Insert indentation
+Ctrl+T ;; Indent the line
+Ctrl+D, Shift+Tab ;; Outdent the line
+Ctrl+R {r} ;; Insert a register
+Ctrl+O ;; Run one Normal command
+# Commands
+:w [file] ;; Save, or save a copy
+:q / :q! ;; Close / close without saving
+:wq, :x ;; Save and close
+:e! ;; Reload from disk
+:42 ;; Go to line 42
+:%s/old/new/g ;; Replace in the whole file; add c to confirm each
+:g/pattern/cmd ;; Run a command on matching lines (:v for the others)
+:d, :y, :pu ;; Delete, yank, put lines
+:m 5, :t 5 ;; Move or copy lines below line 5
+:normal keys ;; Run Normal mode keys
+:sort ;; Sort lines
+:j ;; Join lines
+:noh ;; Clear search highlight
+:reg, :marks, :jumps ;; Show registers, marks, or jumps
+:set ;; Show or change options, as in :set nonumber
+:undo, :redo ;; Undo, redo
+# Command line
+Enter / Esc ;; Run / cancel
+Tab / Shift+Tab ;; Next / previous completion
+Up, Ctrl+P / Down, Ctrl+N ;; Older / newer history
+Ctrl+R ;; Insert the unnamed register
+Ctrl+A / Ctrl+E ;; Start / end
+Ctrl+W / Ctrl+U ;; Delete the previous word / everything before
+# Find panel
+Enter ;; Next match, or replace one in the Replace field
+Down, Ctrl+N ;; Next match
+Shift+Enter, Up, Ctrl+P ;; Previous match
+Tab ;; Switch between Find and Replace
+Ctrl+S, Ctrl+Enter, Alt+Enter ;; Replace all
+Ctrl+G, Alt+C ;; Toggle match case
+Ctrl+O, Alt+W ;; Toggle whole word
+Ctrl+T, Alt+R ;; Toggle regex
+Ctrl+L, Alt+L ;; Toggle in selection
+Ctrl+R, {{M}}+V ;; Paste
+{{M}}+C ;; Copy the field
+{{M}}+F ;; Return to the Find field
+Esc, Ctrl+C ;; Close
+# Panels and prompts
+Down, Ctrl+N, Tab ;; Next item
+Up, Ctrl+P, Shift+Tab ;; Previous item
+j / k ;; Next / previous item in menus and lists
+Enter ;; Choose
+x / c / p ;; Cut / copy / paste in the right-click menu
+s, y ;; Save and close when asked about unsaved changes
+d, n ;; Discard unsaved changes
+c, Esc ;; Cancel
+y / n ;; Replace / skip a match in :s///c
+a / l ;; Replace all remaining / replace this one and stop
+q, Esc ;; Stop replacing
+# Mouse
+Click ;; Move the cursor
+Drag ;; Select
+Shift+click ;; Extend the selection
+Double / triple-click ;; Select a word / a line
+{{A}}+drag ;; Select a block
+Right-click ;; Open the editing menu
+Wheel ;; Scroll
+"#

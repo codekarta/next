@@ -27,6 +27,8 @@ zsh tests/startup_test.zsh
 zsh tests/background_test.zsh
 ```
 
+`sh packaging/test.sh` runs all of these, including the tests in `patch/`, `files/`, and `view/`.
+
 ## Shell
 
 Startup reuses a cached Zsh completion dump in `.blood/zcompdump`.
@@ -104,7 +106,9 @@ The connection is shared through OpenSSH's ControlMaster, so there is no second 
 
 ## Releases
 
-To publish a release, open a pull request into the `release` branch and start its title with `major:`, `minor:`, or `patch:` followed by a description, such as `minor: add split panes`. The merge button stays disabled until the title has that form. After the merge, GitHub Actions bumps the highest existing `vX.Y.Z` tag, builds the installers, and then tags the merged commit and publishes a GitHub Release with the description and the installers. Nothing is published if a build fails. The first release starts from the version in `package.blood`, so `minor:` on `0.1.0` produces `v0.2.0`.
+On an Apple Silicon Mac, `./scripts/release` does the whole release with one command. It asks once for confirmation, pushes `main`, merges it into `release` through a pull request, builds the macOS installer locally with `packaging/local-mac.sh`, and waits for GitHub Actions to publish. Commit your changes first. The version gets a patch bump and the notes come from the commit messages, unless you pass your own, as in `./scripts/release minor "Add split panes"`. Add `--yes` to skip the confirmation. If a release stops partway, run the same command again to resume it.
+
+To publish a release by hand, open a pull request into the `release` branch and start its title with `major:`, `minor:`, or `patch:` followed by a description, such as `minor: add split panes`. The merge button stays disabled until the title has that form. After the merge, GitHub Actions bumps the highest existing `vX.Y.Z` tag, builds the installers, and then tags the merged commit and publishes a GitHub Release with the description and the installers. Nothing is published if a build fails. The first release starts from the version in `package.blood`, so `minor:` on `0.1.0` produces `v0.2.0`.
 
 Set this up once on GitHub:
 
@@ -122,6 +126,12 @@ Each release includes:
 - `next-terminal_<version>_amd64.deb`, `next-terminal-<version>-1.x86_64.rpm`, and `next-terminal-<version>-linux-x86_64.tar.gz` for x86-64 Linux with glibc 2.38 or later, such as Ubuntu 24.04, Debian 13, Fedora, and RHEL 10.
 - `next-terminal-<version>-windows-x64-setup.exe` and `next-terminal.<version>.nupkg` for Windows. The installer puts the Debian package into the default WSL 2 distribution and adds a Start menu shortcut.
 - `SHA256SUMS` with checksums for every file.
+
+The macOS, Linux, and Windows jobs start together. The Windows installer carries the Linux build, so the Windows job prepares WSL while Linux builds, then installs and uninstalls the result with `packaging/windows/test-installer.ps1`. The test suite in `packaging/test.sh` runs once, in the macOS job.
+
+The pinned Blood tools and llama-server take most of the build time. `packaging/build.sh` builds them side by side and keeps them in `.blood/prebuilt`, which CI caches. The **Cache tools** workflow fills that cache on `main` when the build scripts change. GitHub drops caches unused for seven days, so run that workflow by hand before a release after a long break.
+
+If a release is stuck waiting for a macOS runner, run `sh packaging/local-mac.sh` on an Apple Silicon Mac after signing in with `gh auth login`. It builds and tests the latest commit on `release` in a clean copy under `~/.cache/next-release`, uploads the `.dmg` to a temporary draft release, stops the waiting run, and starts the release again. That run reuses the Linux installers when they are already built, publishes as usual, and deletes the draft.
 
 The scripts are in `packaging/`. Run the **Build installers** workflow by hand to try a build without releasing. To build locally, run `sh packaging/setup-build.sh`, `sh packaging/build.sh 0.0.0`, and `sh packaging/package.sh 0.0.0`. Installed copies provide the `next` command, which runs in the current terminal; the app and desktop entries call `next --window`. On macOS and for portable Linux installs, `packaging/link-next` links the command into `~/.local/bin` and adds that folder to PATH in the user's shell startup file when needed. The Mac app does this once on its first launch. Installed copies keep settings in `~/.config/next-terminal/next.toml` and caches in `~/.cache/next-terminal`. The installers are not code signed.
 

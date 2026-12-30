@@ -1,0 +1,120 @@
+namespace patch.help
+
+// Adds a Help entry to the native window's command palette. It opens the help
+// screen in a new tab, so it works whatever the current pane is running.
+// Runs after the drag, editor, and dividers patches.
+
+const BEGIN: str = "// ---- help patch begin ----\n"
+const END: str = "// ---- help patch end ----\n\n"
+const ANCHOR: str = "priv fn bt_exec_split(\n"
+const KEYMAP_FILE: str = "apps/bterm/keymap.blood"
+const MAIN_FILE: str = "apps/bterm/main.blood"
+
+/// (file, old text, new text). Each new text is unique, so running this again changes nothing.
+fn edits() -> Vec<(str, str, str)> {
+    [
+        (KEYMAP_FILE, "    ReloadConfig,\n", "    ReloadConfig,\n    ShowHelp,\n"),
+        (KEYMAP_FILE, "        \"open_settings\" => .Some(BtAction.OpenSettings),\n", "        \"open_settings\" => .Some(BtAction.OpenSettings),\n        \"show_help\" => .Some(BtAction.ShowHelp),\n"),
+        (KEYMAP_FILE, "        | .ReloadConfig\n", "        | .ReloadConfig\n        | .ShowHelp\n"),
+        (KEYMAP_FILE, "\"Reload Config\", \"Config\", .ReloadConfig)\n", "\"Reload Config\", \"Config\", .ReloadConfig)\n\n    km_push_palette_cmd(mut out, bindings, platform, \"Help: Commands and Shortcuts\", \"Help\", .ShowHelp)\n"),
+        ("apps/bterm/cli_cmds.blood", "        .ReloadConfig => BtAction.ReloadConfig,\n", "        .ReloadConfig => BtAction.ReloadConfig,\n        .ShowHelp => return .Some(\"show_help\"),\n"),
+        ("apps/bterm/keymap_tests.blood", "mac_entries.len() == 35 + BT_THEME_NAMES.len()", "mac_entries.len() == 35 + BT_THEME_NAMES.len() + 1"),
+        ("apps/bterm/keymap_tests.blood", "other_entries.len() == 35 + BT_THEME_NAMES.len()", "other_entries.len() == 35 + BT_THEME_NAMES.len() + 1"),
+        ("apps/bterm/chrome.blood", "        .ReloadConfig => \"arrow.clockwise\",\n", "        .ReloadConfig => \"arrow.clockwise\",\n        .ShowHelp => \"info.circle.fill\",\n"),
+        (MAIN_FILE, "        .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),\n        .JumpPrevPrompt", "        .ShowHelp => help_show(mut app, win_id, mux, now_ns),\n        .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),\n        .JumpPrevPrompt"),
+    ]
+}
+
+const CODE: str = r#"priv const HELP_TAB: str = "Help"
+
+/// The help section for what a pane is showing.
+priv fn help_topic(p: BtPaneEntry) -> str {
+    if p.state.editor_owns_input() { return "editor" }
+    if p.ssh.grouped || p.ssh.term { return "ssh" }
+    if fd_ready(p) { return "files" }
+    ""
+}
+
+priv fn help_show(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    for i in 0u64..app.wins[wi].model.ws.tabs.len() {
+        if app.wins[wi].model.ws.tabs[i].title is .Some(t) && t == HELP_TAB {
+            let _ = ly_select_tab(mut app.wins[wi].model.ws, i)
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            return
+        }
+    }
+    let topic = ""
+    if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+            topic = help_topic(app.wins[wi].model.panes[pi])
+        }
+    }
+    let cmd = "exec \"$$TERMINAL_ROOT/.blood/bin/view\" --next-help ${topic}"
+    let usual = bt_focused_cwd(app, win_id)
+    let cwd = if app.is_demo || (try std.sys.Fs.exists(usual)).ok() == .Some(true) { usual } else { "" }
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return }
+    let active = app.wins[wi].model.ws.active
+    let _ = ly_rename_tab(mut app.wins[wi].model.ws, active, .Some(HELP_TAB))
+    let bounds = bt_ws_bounds(app.wins[wi].model)
+    let metrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size = metrics.grid_for(bounds.w, bounds.h)
+    if !bt_spawn_pane(mut app, win_id, pane, size, cwd, cmd, true, mux, now_ns) {
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            let _ = ly_close_pane(mut app.wins[wi2].model.ws, pane)
+        }
+        bt_set_toast(mut app, win_id, "Failed to open help", now_ns)
+        return
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}"#
+
+fn edit(text: str, old: str, new: str) -> str fails { std.NotFound } {
+    if text.contains(new) { return text.clone() }
+    if !text.contains(old) { fail std.NotFound {} }
+    text.replace(old, new)
+}
+
+/// Puts `code` before `anchor`, replacing a block left by an earlier run.
+fn place(text: str, anchor: str, code: str) -> str fails { std.NotFound } {
+    let base = text.clone()
+    let from = base.find(BEGIN) ?? base.len()
+    if from < base.len() {
+        let to = (base.find_from(END, from)?) + END.len()
+        base = "${base[0..from]}${base[to..base.len()]}"
+    }
+    let at = base.find(anchor)?
+    "${base[0..at]}${BEGIN}${code}\n${END}${base[at..base.len()]}"
+}
+
+fn apply(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    for (file, old, new) in edits() {
+        let path = std.path.join(root, file)
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, edit(text, old, new)?)?
+    }
+    let path = std.path.join(root, MAIN_FILE)
+    let text = std.sys.Fs.read_text(path)?
+    std.sys.write_text(path, place(text, ANCHOR, CODE)?)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let root = std.sys.Env.arg(0) ?? ".blood/source"
+    try { apply(root)?; 0 } catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("${root}: missing help patch anchors")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("${root}: cannot apply help patch")
+            1
+        },
+    }
+}
+
+test "help patch can run twice" {
+    let once = edit("a\n", "a\n", "a\nb\n") ?? ""
+    assert (edit(once, "a\n", "a\nb\n") ?? "") == "a\nb\n"
+    let placed = place("a\nANCHOR", "ANCHOR", "one") ?? ""
+    assert (place(placed, "ANCHOR", "two") ?? "") == "a\n${BEGIN}two\n${END}ANCHOR"
+}

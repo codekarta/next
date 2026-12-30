@@ -1,0 +1,307 @@
+#!/bin/sh
+# Releases the commits on main with one command.
+# Usage: ./scripts/release [patch|minor|major] ["description"] [--yes]
+#
+# Pushes main, merges it into the release branch through a pull request,
+# builds the macOS installer on this Mac with packaging/local-mac.sh, and
+# waits for GitHub Actions to publish. Run it again to resume a release
+# that stopped partway.
+set -eu
+
+delay=${RELEASE_POLL_DELAY:-10}
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/release [patch|minor|major] ["description"] [--yes]
+
+Releases the commits on main. The macOS installer is built on this Mac.
+
+  patch|minor|major  How to bump the version. Defaults to patch.
+  "description"      Release notes. Defaults to the commit messages.
+  --yes, -y          Do not ask for confirmation.
+EOF
+}
+
+die() { echo "release: $*" >&2; exit 1; }
+say() { echo "== $*"; }
+pause() { sleep "$delay"; }
+
+confirm() {
+  [ "$yes" = 0 ] || return 0
+  printf 'Continue? [y/N] '
+  answer=
+  read -r answer || :
+  case $answer in y|Y|yes) ;; *) echo "Cancelled."; exit 1 ;; esac
+}
+
+fetch() {
+  git fetch -q --tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/release:refs/remotes/origin/release
+}
+
+released() { # version
+  [ "$(gh release view "v$1" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null)" = false ]
+}
+
+# Prints "<id> <event> <status> <conclusion>" for each release run of $sha, newest first.
+runs() {
+  gh api "repos/$repo/actions/workflows/release.yml/runs?head_sha=$sha&branch=release&per_page=20" \
+    --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.id) \(.event) \(.status) \(.conclusion // "none")"'
+}
+
+active_run() { # [event]
+  list=$(runs) || return 1
+  printf '%s\n' "$list" | awk -v e="${1:-}" 'NF && $3 != "completed" && (e == "" || $2 == e) { print $1; exit }'
+}
+
+# True when an active run has built the macOS installer or started publishing.
+github_ahead() {
+  run=$(active_run) || return 1
+  [ -n "$run" ] || return 1
+  busy=$(gh api "repos/$repo/actions/runs/$run/jobs?per_page=100" \
+    --jq '[.jobs[] | select(((.name | endswith("build-macos")) and .conclusion == "success") or (.name == "publish" and .status != "queued" and .conclusion != "skipped"))] | length') || return 1
+  [ "$busy" != 0 ]
+}
+
+sign_in() {
+  command -v gh >/dev/null 2>&1 || die "install the GitHub CLI first: brew install gh"
+  gh auth status --hostname github.com >/dev/null 2>&1 && return 0
+  [ -t 0 ] || die "sign in to GitHub first: gh auth login"
+  say "Signing in to GitHub"
+  case $(git remote get-url origin) in
+    https://*) gh auth login --hostname github.com --git-protocol https --web ;;
+    *) gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web ;;
+  esac
+  gh auth status --hostname github.com >/dev/null 2>&1 || die "GitHub sign-in did not finish"
+}
+
+# Sets kind, title and writes $tmp/body for a new release of $head.
+prepare_notes() {
+  git log --no-merges --format=%s "$rel..$head" > "$tmp/subjects"
+  [ -s "$tmp/subjects" ] || git log --format=%s "$rel..$head" > "$tmp/subjects"
+  count=$(wc -l < "$tmp/subjects" | tr -d ' ')
+  sed 's/^/- /' "$tmp/subjects" > "$tmp/list"
+
+  pr=$(gh pr list --repo "$repo" --base release --head main --state open --json number,isCrossRepository \
+    --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+  keep=0
+  if [ -n "$pr" ] && [ -z "$kind" ] && [ -z "$desc" ]; then
+    title=$(gh pr view "$pr" --repo "$repo" --json title --jq .title)
+    if checked=$(sh .github/release.sh check "$title" 2>/dev/null); then
+      kind=${checked#Release type: }
+      keep=1
+    fi
+  fi
+  kind=${kind:-patch}
+
+  if [ "$keep" = 0 ]; then
+    if [ -n "$desc" ]; then
+      summary=$desc
+      printf 'Commits in this release:\n\n' > "$tmp/body"
+      cat "$tmp/list" >> "$tmp/body"
+    elif [ "$count" -eq 1 ]; then
+      summary=$(cat "$tmp/subjects")
+      cp "$tmp/list" "$tmp/body"
+    else
+      more=$((count - 1))
+      summary="$(head -n 1 "$tmp/subjects" | awk '{ print substr($0, 1, 180) }') and $more more change$([ "$more" -eq 1 ] || echo s)"
+      { echo '<!-- release-notes -->'; cat "$tmp/list"; echo '<!-- /release-notes -->'; } > "$tmp/body"
+    fi
+    title="$kind: $(printf '%s\n' "$summary" | awk '{ print substr($0, 1, 240) }')"
+  fi
+  sh .github/release.sh check "$title" >/dev/null
+  version=$(sh .github/release.sh preview "$kind")
+}
+
+merge_into_release() {
+  if [ "$(git rev-parse origin/main)" != "$head" ]; then
+    say "Pushing main"
+    git push -q origin "$head:refs/heads/main"
+  fi
+
+  if [ -z "$pr" ]; then
+    say "Opening a pull request into release"
+    url=$(gh pr create --repo "$repo" --base release --head main --title "$title" --body-file "$tmp/body")
+    pr=${url##*/}
+  elif [ "$keep" = 0 ]; then
+    say "Updating pull request #$pr"
+    gh pr edit "$pr" --repo "$repo" --title "$title" --body-file "$tmp/body" >/dev/null
+  fi
+  echo "https://github.com/$repo/pull/$pr"
+
+  say "Waiting for the release check"
+  i=0
+  synced=0
+  while [ "$i" -lt 30 ]; do
+    i=$((i + 1))
+    pause
+    [ "$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid)" = "$head" ] || continue
+    synced=1
+    check=$(gh api "repos/$repo/commits/$head/check-runs?check_name=release-type" \
+      --jq '.check_runs[0] | if . == null then "none" else (.conclusion // "pending") end')
+    case $check in
+      success) break ;;
+      pending) ;;
+      # An earlier failed check can linger briefly after the title changes.
+      *) [ "$i" -lt 6 ] || break ;;
+    esac
+  done
+  [ "$synced" = 1 ] || die "pull request #$pr does not match commit $head. Run this again."
+
+  i=0
+  until gh pr merge "$pr" --repo "$repo" --merge --match-head-commit "$head" > "$tmp/merge" 2>&1; do
+    [ "$(gh pr view "$pr" --repo "$repo" --json state --jq .state)" != MERGED ] || break
+    i=$((i + 1))
+    if [ "$i" -ge 12 ]; then
+      cat "$tmp/merge" >&2
+      die "could not merge https://github.com/$repo/pull/$pr"
+    fi
+    pause
+  done
+
+  sha=
+  i=0
+  while [ -z "$sha" ]; do
+    i=$((i + 1))
+    [ "$i" -le 12 ] || die "pull request #$pr was not merged. Check it, then run this again."
+    sha=$(gh pr view "$pr" --repo "$repo" --json mergeCommit --jq '.mergeCommit.oid // empty')
+    [ -n "$sha" ] || pause
+  done
+  fetch
+  [ "$(git rev-parse origin/release)" = "$sha" ] || die "the release branch moved. Run this again."
+}
+
+# Waits for a run newer than the ids in $1.
+new_run() {
+  i=0
+  while [ "$i" -lt 18 ]; do
+    i=$((i + 1))
+    list=$(runs) || list=
+    found=$(printf '%s\n' "$list" | awk -v old=" $1 " '$2 == "workflow_dispatch" && !index(old, " " $1 " ") { print $1; exit }')
+    if [ -n "$found" ]; then echo "$found"; return 0; fi
+    pause
+  done
+  return 1
+}
+
+follow() { # run id
+  url=https://github.com/$repo/actions/runs/$1
+  say "Waiting for GitHub to publish v$version"
+  echo "$url"
+  seen=
+  errors=0
+  while :; do
+    if state=$(gh api "repos/$repo/actions/runs/$1" --jq '"\(.status) \(.conclusion // "none")"'); then
+      errors=0
+      jobs=$(gh api "repos/$repo/actions/runs/$1/jobs?per_page=100" \
+        --jq '.jobs[] | select(.conclusion != "skipped") | "  \(.name): \(.conclusion // .status)"' || true)
+      if [ -n "$jobs" ] && [ "$jobs" != "$seen" ]; then
+        printf '%s\n' "$jobs" | grep -vxF "$seen" || :
+        seen=$jobs
+      fi
+      [ "${state%% *}" != completed ] || break
+    else
+      errors=$((errors + 1))
+      [ "$errors" -lt 30 ] || die "lost contact with GitHub. The run continues at $url"
+    fi
+    pause
+  done
+  released "$version" || die "the GitHub run ended with '${state#* }'. See $url, then run this again to retry."
+  [ "${state#* }" = success ] || echo "Warning: a step after publishing failed. See $url" >&2
+}
+
+finish() {
+  echo
+  echo "Released Next $version: https://github.com/$repo/releases/tag/v$version"
+}
+
+publish() {
+  run=$(active_run workflow_dispatch)
+  if [ -z "$run" ] && ! github_ahead; then
+    before=$(runs | awk '{ printf "%s ", $1 }')
+    if sh packaging/local-mac.sh --yes; then
+      run=$(new_run "$before") || die "GitHub did not start the release. Run this again to retry."
+    else
+      released "$version" && { finish; return 0; }
+      github_ahead || die "the macOS build stopped. Fix the problem above, then run this again to resume."
+      say "GitHub already built the macOS installer"
+    fi
+  fi
+  follow "$run"
+  finish
+}
+
+main() {
+  kind= desc= yes=0
+  for arg in "$@"; do
+    case $arg in
+      -h|--help) usage; exit 0 ;;
+      -y|--yes) yes=1 ;;
+      -*) usage >&2; exit 2 ;;
+      patch|minor|major) if [ -z "$kind" ] && [ -z "$desc" ]; then kind=$arg; else die "unexpected argument '$arg'"; fi ;;
+      *) [ -z "$desc" ] || die "put the description in quotes"; desc=$arg ;;
+    esac
+  done
+  desc=$(printf '%s' "$desc" | tr '\n\r' '  ')
+  [ "${#desc}" -le 240 ] || die "keep the description under 240 characters"
+
+  [ "$(uname -sm)" = "Darwin arm64" ] || die "run this on an Apple Silicon Mac"
+  cd "$(dirname "$0")/.."
+  [ "$(git symbolic-ref --short -q HEAD || :)" = main ] || die "switch to the main branch first: git switch main"
+  if [ -n "$(git status --porcelain)" ]; then
+    git status --short >&2
+    die "commit or remove the changes above first"
+  fi
+
+  sign_in
+  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+  GITHUB_REPOSITORY=$repo
+  export GITHUB_REPOSITORY
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+
+  fetch
+  head=$(git rev-parse HEAD)
+  remote=$(git rev-parse origin/main)
+  rel=$(git rev-parse origin/release)
+  if ! git merge-base --is-ancestor "$remote" "$head"; then
+    git merge-base --is-ancestor "$head" "$remote" || die "main and origin/main have diverged. Run 'git pull --rebase' first."
+    say "Updating main from GitHub"
+    git merge -q --ff-only "$remote"
+    head=$remote
+  fi
+
+  # Keep the Mac awake while it builds and waits.
+  if command -v caffeinate >/dev/null 2>&1; then caffeinate -i -w $$ >/dev/null 2>&1 & fi
+
+  if git merge-base --is-ancestor "$head" "$rel" || git diff --quiet "$rel" "$head"; then
+    sha=$rel
+    version=$(RELEASE_LOOKUP_TRIES=2 sh .github/release.sh plan "$sha" 2>/dev/null) \
+      || die "nothing new on main since the last merge into release"
+    if released "$version"; then
+      echo "Nothing to release. v$version already has every commit on main."
+      return 0
+    fi
+    echo "Resuming the unfinished release of Next $version."
+    [ -z "$kind$desc" ] || echo "Its version and notes were fixed when it was merged."
+    confirm
+  else
+    sha=$rel
+    old=$(active_run)
+    [ -z "$old" ] || die "an earlier release is still running. Wait for it or cancel it: https://github.com/$repo/actions/runs/$old"
+    prepare_notes
+    echo "Release Next $version ($kind) from $count commit$([ "$count" -eq 1 ] || echo s):"
+    sed -n '1,10s/^/  /p' "$tmp/list"
+    [ "$count" -le 10 ] || echo "  ... and $((count - 10)) more"
+    echo "Title: $title"
+    [ "$remote" = "$head" ] || echo "This also pushes your local commits to main."
+    confirm
+    merge_into_release
+    planned=$(sh .github/release.sh plan "$sha")
+    [ "$planned" = "$version" ] || echo "The version is now $planned."
+    version=$planned
+  fi
+  publish
+}
+
+# The whole script is read before main runs, so updating this file mid-run is safe.
+main "$@"; exit

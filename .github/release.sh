@@ -3,6 +3,7 @@
 #
 #   release.sh check <title>          validate "<major|minor|patch>: <description>"
 #   release.sh next <kind> <version>  print the bumped version
+#   release.sh preview <kind>         print the version a new <kind> release would get
 #   release.sh plan <sha>             print the version the merge at <sha> will get
 #   release.sh publish <sha> [dir]    tag and release the merge at <sha>, attaching files in dir
 set -eu
@@ -149,9 +150,15 @@ publish() {
     printf 'Release %s already exists\n' "$tag"
     return 0
   fi
+  # scripts/release can leave fuller notes between these markers in the pull request body.
+  body=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '.body // ""') || die "Could not read pull request #$pr."
+  listed=$(printf '%s\n' "$body" | tr -d '\r' | awk '
+    $0 == "<!-- release-notes -->" { on = 1; next }
+    $0 == "<!-- /release-notes -->" { exit }
+    on { print }')
   notes=$(mktemp)
   trap 'rm -f "$notes"' EXIT
-  printf '%s\n\n%s release from #%s.\n' "$DESCRIPTION" "$KIND" "$pr" > "$notes"
+  printf '%s\n\n%s release from #%s.\n' "${listed:-$DESCRIPTION}" "$KIND" "$pr" > "$notes"
   gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --notes-file "$notes" "$@"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     printf 'Released **%s** (%s) from #%s.\n' "$tag" "$KIND" "$pr" >> "$GITHUB_STEP_SUMMARY"
@@ -164,6 +171,12 @@ case ${1:-} in
     printf 'Release type: %s\n' "$KIND"
     ;;
   next) next_version "${2:-}" "${3:-}" ;;
+  preview)
+    versions=$(remote_versions) || exit 1
+    current=$(printf '%s\n' "$versions" | awk 'NF { v = $1 } END { print v }')
+    [ -n "$current" ] || current=$(base_version) || exit 1
+    next_version "${2:-}" "$current"
+    ;;
   plan)
     resolve "${2:?commit sha required}"
     printf '%s\n' "$next"

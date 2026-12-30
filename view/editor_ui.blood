@@ -17,6 +17,8 @@ pub struct EdUi {
     pub md_hidden: bool = false,
     pub md_req: u64 = 0,
     pub blur: bool = false,
+    /// The terminal's background as `GROUND_KNOWN | rgb`, or 0 until it says.
+    pub ground: u32 = 0,
 }
 
 // ---------- palette ----------
@@ -24,6 +26,8 @@ pub struct EdUi {
 pub struct Pal {
     pub rich: bool = true,
     pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    /// The color `bg` shows as, for mixing shades and filling pictures.
+    pub ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub bar: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub seg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub float: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
@@ -52,32 +56,66 @@ pub struct Pal {
 
 fn hx(v: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(v) }
 
-fn editor_pal(th: tui.Theme) -> Pal {
+const GROUND_KNOWN: u32 = 0x1000000
+
+fn ground_of(rgb: Option<u32>) -> u32 {
+    match rgb {
+        .Some(c) => GROUND_KNOWN | (c & 0xffffff),
+        .None => 0,
+    }
+}
+
+fn ground_light(c: u32) -> bool { 299 * ((c >> 16) & 255) + 587 * ((c >> 8) & 255) + 114 * (c & 255) >= 128000 }
+
+fn editor_pal(th: tui.Theme) -> Pal { editor_pal_on(th, 0) }
+
+/// `ground` is the terminal's background when `th.base` leaves it unpainted.
+fn editor_pal_on(th: tui.Theme, ground: u32) -> Pal {
     if th.depth is .Mono | .C16 {
         return Pal {
-            rich: false, bg: th.base, bar: th.sunken, seg: th.raised, float: th.overlay, field: th.raised, line: th.raised,
+            rich: false, bg: th.base, ground: th.base, bar: th.sunken, seg: th.raised, float: th.overlay, field: th.raised, line: th.raised,
             fg: th.text.foreground, dim: th.quiet.foreground, faint: th.faint.foreground, guide: th.faint.foreground,
             border: th.border, on: th.base, blue: th.accent.foreground, green: th.ok.foreground, red: th.danger.foreground,
             yellow: th.warn.foreground, purple: th.accent.foreground, cyan: th.link.foreground, orange: th.warn.foreground,
             sel: th.selected, hit: th.selected, hit_now: th.warn.foreground, pair: th.selected, same: th.raised,
         }
     }
-    if th.mode is .Light {
-        return Pal {
-            bg: hx(0xfafafa), bar: hx(0xe8eaf0), seg: hx(0xd6dae5), float: hx(0xf0f1f6), field: hx(0xffffff), line: hx(0xeef0f6),
-            fg: hx(0x383a42), dim: hx(0x696c77), faint: hx(0xa0a1a7), guide: hx(0xdcdde3), border: hx(0x8f9bc0), on: hx(0xffffff),
+    let light = th.mode is .Light
+    let p = if light {
+        Pal {
             blue: hx(0x2f6fdb), green: hx(0x3f8a3e), red: hx(0xd03c3c), yellow: hx(0xa86f00), purple: hx(0x9a2aa0),
-            cyan: hx(0x0a7fa8), orange: hx(0xb85c00), sel: hx(0xc5d8f8), hit: hx(0xf6e3a1), hit_now: hx(0xf0a23c),
-            pair: hx(0xd3e8d0), same: hx(0xe2e4ec), tint: hx(0xc9dcc9),
+            cyan: hx(0x0a7fa8), orange: hx(0xb85c00), hit: hx(0xf6e3a1), hit_now: hx(0xf0a23c),
+        }
+    } else {
+        Pal {
+            blue: hx(0x7aa2f7), green: hx(0x9ece6a), red: hx(0xf7768e), yellow: hx(0xe0af68), purple: hx(0xbb9af7),
+            cyan: hx(0x7dcfff), orange: hx(0xff9e64), hit: hx(0x5c4a2a), hit_now: hx(0xff9e64),
         }
     }
-    Pal {
-        bg: hx(0x1a1b26), bar: hx(0x16161e), seg: hx(0x2a2e42), float: hx(0x1f2335), field: hx(0x16161e), line: hx(0x222536),
-        fg: hx(0xc0caf5), dim: hx(0x8a93bd), faint: hx(0x4a5173), guide: hx(0x2c3045), border: hx(0x5a6aa0), on: hx(0x15161e),
-        blue: hx(0x7aa2f7), green: hx(0x9ece6a), red: hx(0xf7768e), yellow: hx(0xe0af68), purple: hx(0xbb9af7),
-        cyan: hx(0x7dcfff), orange: hx(0xff9e64), sel: hx(0x34477a), hit: hx(0x5c4a2a), hit_now: hx(0xff9e64),
-        pair: hx(0x2f4f4f), same: hx(0x2e3348), tint: hx(0x3e4c3a),
-    }
+    // Surfaces and neutral text come from the theme shared with the other views.
+    p.bg = th.base
+    let g = if !th.base.is_default() { th.base } else if ground != 0 { hx(ground & 0xffffff) } else { hx(th.mode.tone(.Base).rgb) }
+    p.ground = g
+    p.bar = if light { th.raised } else { th.sunken }
+    p.seg = th.selected
+    p.float = th.raised
+    p.field = th.sunken
+    p.line = th.raised
+    p.fg = th.text.foreground
+    p.dim = th.quiet.foreground
+    p.faint = th.faint.foreground
+    p.guide = blend(g, p.fg, 12)
+    p.border = th.border
+    p.on = if light { th.sunken } else { g }
+    p.sel = blend(g, p.blue, if light { 26 } else { 32 })
+    p.pair = blend(g, if light { p.green } else { p.cyan }, 24)
+    p.same = blend(g, p.fg, 14)
+    p.tint = blend(g, p.green, 26)
+    p
+}
+
+fn blend(base: ui.tokens.PackedColor, over: ui.tokens.PackedColor, pct: u32) -> ui.tokens.PackedColor {
+    hx(mix(rgb_of(base), rgb_of(over), pct))
 }
 
 fn tone_color(t: syntax.Tone, p: Pal) -> ui.tokens.PackedColor {
@@ -966,6 +1004,8 @@ fn hints_for(ed: Editor) -> Vec<str> {
             items.push("t|Full preview")
             items.push("s|Toggle split")
             items.push("e|Focus preview")
+            items.push("< >|Resize split")
+            items.push("=|Reset split")
         }
         return items
     }
@@ -1060,7 +1100,7 @@ fn draw_editor_in(mut ed: Editor, mut v: tui.View<Msg>, cols: u64, rows: u64) {
     apply_layout(mut ed, cols, rows)
     if ed.find.shown { refresh_hits(mut ed) }
     let lay = layout(ed)
-    let p = editor_pal(v.theme())
+    let p = editor_pal_on(v.theme(), ed.ui.ground)
     let spans = Vec.new<syntax.Span>()
     let markdown = ed.lang == "markdown"
     let colored = ed.lang.len() > 0 && !markdown
@@ -1145,7 +1185,11 @@ fn cmds_for(ed: Editor) -> Vec<tui.CommandSpec> {
         cmds.push(pc(26, "Toggle split preview", "Space s", "Markdown"))
         cmds.push(pc(27, "Focus Markdown preview", "Ctrl-W", "Markdown"))
         cmds.push(pc(28, "Toggle synchronized scrolling", "", "Markdown"))
+        cmds.push(pc(30, "Move split divider left", "Space <", "Markdown"))
+        cmds.push(pc(31, "Move split divider right", "Space >", "Markdown"))
+        cmds.push(pc(32, "Reset split width", "Space =", "Markdown"))
     }
+    cmds.push(pc(29, "Help: all shortcuts", ":help", "Help"))
     cmds
 }
 
@@ -1184,7 +1228,7 @@ fn run_palette(mut ed: Editor, i: u64) {
         let on = !(ed.opts.number || ed.opts.relative)
         ed.opts.number = on
         ed.opts.relative = on
-    } else if id == 18 { ed.opts.ignorecase = !ed.opts.ignorecase } else if id == 19 { ed.opts.autoindent = !ed.opts.autoindent } else if id == 20 { ed.opts.expandtab = !ed.opts.expandtab } else if id == 21 { exit_visual(mut ed); open_cmd(mut ed, 58, "") } else if id == 22 { show_regs(mut ed) } else if id == 23 { show_marks(mut ed, false) } else if id >= 25 { ed.ui.md_req = id - 24 } else { ex_set(mut ed, "") }
+    } else if id == 18 { ed.opts.ignorecase = !ed.opts.ignorecase } else if id == 19 { ed.opts.autoindent = !ed.opts.autoindent } else if id == 20 { ed.opts.expandtab = !ed.opts.expandtab } else if id == 21 { exit_visual(mut ed); open_cmd(mut ed, 58, "") } else if id == 22 { show_regs(mut ed) } else if id == 23 { show_marks(mut ed, false) } else if id == 29 || (id == 25 && !ed.ui.md) { exit_visual(mut ed); run_ex(mut ed, "help") } else if id >= 30 { ed.ui.md_req = id - 25 } else if id >= 25 { ed.ui.md_req = id - 24 } else { ex_set(mut ed, "") }
     commit(mut ed)
     ed.changed = false
     clamp_cursor(mut ed)

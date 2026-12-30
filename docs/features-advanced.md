@@ -132,3 +132,9 @@ These features go beyond a plain shell. Several also work in an external termina
 127. While local inference runs, Next shows a temporary Thinking… message with a clickable Abort button. Ctrl+C also cancels generation.
 128. The Zsh prompt shows ask:on when the local server responds, ask:idle when enabled but unavailable, and no label when disabled. Run `ask status` to check the mode. `ask on` loads Qwen into a shared local process and `ask off` stops it while retaining the downloaded model.
 129. Every generated command appears under Proposed and waits for Enter at the editable Zsh prompt.
+130. Type `help` at the prompt to open a searchable screen of Next's own commands and its shortcuts, grouped into sections and limited to the keys for your system. `help files` opens a section, `help split` searches, and piping `help` prints plain text.
+131. See a one-line hint about `help` when Next starts. Set `NEXT_HELP_HINT=0` in `~/.nextrc` to hide it.
+132. Choose **Help: Commands and Shortcuts** in the command palette to open help in a new tab. (native window)
+133. Open help for the current view with F1 or the `?` button in `files`, and with `:help` in the editor. Closing help returns to where you were.
+134. See the selected terminal theme behind `files`, the editor, previews, and help, with bars, highlights, and text shaded to suit it.
+135. Resize the Markdown split by dragging a wider, highlighted divider or with `Space <` and `Space >` in the editor and `Shift+Left` and `Shift+Right` in the preview. Double-click the divider, or press `Space =` in the editor or `=` in the preview, to reset it.

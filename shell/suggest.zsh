@@ -51,6 +51,8 @@ _find_matches() {
   _menu_cut=$(( $#word - ${#${word##*/}} ))
   if [[ $LBUFFER == "$word" ]]; then
     _collect_matches "$word" ''
+  elif [[ $cmd == help ]]; then
+    return 0
   elif [[ $cmd == cd ]]; then
     _collect_matches "$word" dirs
   elif [[ $cmd == (cat|cats|open|edit) ]]; then
