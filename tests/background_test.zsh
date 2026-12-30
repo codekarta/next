@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Checks background loading of personal startup files in a real pseudo-terminal.
 set -eu
-root=${0:A:h}
+root=${0:A:h:h}
 tmp=$(mktemp -d)
 tmp=${tmp:A}
 trap 'zpty -d sh 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -29,7 +29,7 @@ await() {
 open_shell() {
   screen=''
   rm -f $home/out
-  zpty -b sh "cd ${(q)home}; stty rows 30 cols 120; TERM=xterm-256color HOME=${(q)home} ZDOTDIR=${(q)root} /bin/zsh -i"
+  zpty -b sh "cd ${(q)home}; stty rows 30 cols 120; TERM=xterm-256color HOME=${(q)home} ZDOTDIR=${(q)root}/shell /bin/zsh -i"
   await '[[ $screen == *$'"'"'\e[?2004h'"'"'* ]]'
 }
 # Runs $1 in the shell and leaves what it wrote to $home/out in REPLY.

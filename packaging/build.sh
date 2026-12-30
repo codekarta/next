@@ -25,12 +25,12 @@ fi
 mkdir -p .blood/bin
 rm -f .blood/bin/next
 if [ -x .blood/cc/wgpu-clang ]; then
-  BLOOD_CC=$root/.blood/cc/wgpu-clang ./build-tools
+  BLOOD_CC=$root/.blood/cc/wgpu-clang ./scripts/build-tools
 else
-  ./build-tools
+  ./scripts/build-tools
 fi
 sh packaging/build-llama.sh
-./fetch-office2pdf
+./scripts/fetch-office2pdf
 [ -x view/vendor/office2pdf/office2pdf ] || { echo "office2pdf is missing" >&2; exit 1; }
 blood build -o .blood/names
 (cd files && blood build -o ../.blood/bin/files)

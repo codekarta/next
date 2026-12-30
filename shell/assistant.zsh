@@ -205,7 +205,7 @@ ask() {
     on) ;;
     *) _next_ask_enabled || { print -u2 'Assistant disabled. Run ask on to enable.'; return 1; } ;;
   esac
-  local bin=${${(%):-%x}:A:h}/.blood/bin
+  local bin=${${(%):-%x}:A:h:h}/.blood/bin
   local runtime=$bin/next-llama-server
   if [[ ! -x $runtime ]]; then
     runtime=${commands[llama-server]}

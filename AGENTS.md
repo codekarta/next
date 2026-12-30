@@ -15,11 +15,11 @@ for UI testing I will test manually, you please ask me once done with the testin
 
 ### feature files
 keep updating newer features into the matching list:
-- basic terminal features: `features-basic.md`
-- advanced Next features: `features-advanced.md`
-`features.md` is the index for those two files. Number new items in the list you update.
+- basic terminal features: `docs/features-basic.md`
+- advanced Next features: `docs/features-advanced.md`
+`docs/features.md` is the index for those two files. Number new items in the list you update.
 
 ### shortcuts
-Before adding or changing a keyboard shortcut or mouse action, check `shortcuts.md` for clashes in that view and in the window-wide shortcuts. Update `shortcuts.md` in the same change, including which view the shortcut is active in.
+Before adding or changing a keyboard shortcut or mouse action, check `docs/shortcuts.md` for clashes in that view and in the window-wide shortcuts. Update `docs/shortcuts.md` in the same change, including which view the shortcut is active in.
 ### thinking 
 do not always agree to me what i am asking for, you can sometimes when it is logical but suggest me options and recommendations 

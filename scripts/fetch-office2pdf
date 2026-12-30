@@ -1,6 +1,6 @@
 #!/bin/zsh
 set -eu
-root=${0:A:h}
+root=${0:A:h:h}
 dest=$root/view/vendor/office2pdf
 stamp=$dest/VERSION
 tag=v0.12.1

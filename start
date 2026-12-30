@@ -13,10 +13,10 @@ for arg in "$@"; do
   esac
 done
 # Remember a custom ZDOTDIR so the user's startup files are still found.
-if [[ -n ${ZDOTDIR:-} && ${ZDOTDIR:A} != "$root" ]]; then
+if [[ -n ${ZDOTDIR:-} && ${ZDOTDIR:A} != "$root" && ${ZDOTDIR:A} != "$root/shell" ]]; then
   export TERMINAL_ZDOTDIR=${ZDOTDIR:A}
 fi
-config=$root/next.toml
+config=$root/config/next.toml
 zsh_bin=${commands[zsh]:-/bin/zsh}
 # Installed releases are read-only and ship every binary prebuilt.
 installed=0
@@ -27,7 +27,7 @@ if (( installed )); then
   mkdir -p "$TERMINAL_CACHE" "$config_dir"
   export TERMINAL_CACHE
   config=$config_dir/next.toml
-  [[ -f $config ]] || cp "$root/next.toml" "$config"
+  [[ -f $config ]] || cp "$root/config/next.toml" "$config"
   chmod u+w "$config"
   # The first launch of the Mac app makes the `next` command available.
   if [[ ${TERMINAL_APP_LAUNCH:-} == 1 ]]; then
@@ -53,9 +53,9 @@ else
   if [[ ! -x $files_bin ]] || (( files_stale )); then
     (cd "$root/files" && blood build -o "$files_bin")
   fi
-  "$root/fetch-pdfium"
+  "$root/scripts/fetch-pdfium"
   # Optional: without the converter, Office documents open as text.
-  "$root/fetch-office2pdf" || print -u2 "Could not fetch office2pdf. Office documents will open as text."
+  "$root/scripts/fetch-office2pdf" || print -u2 "Could not fetch office2pdf. Office documents will open as text."
   view_bin=$root/.blood/bin/view
   view_stale=0
   for src in $root/view/*.blood(N) $root/view/*.c(N); do
@@ -72,7 +72,7 @@ else
   if [[ ! -x $icon_bin || $root/view/icon.blood -nt $icon_bin || $root/view/picture.blood -nt $icon_bin || $root/icons/git.png -nt $icon_bin || $root/view/package.blood -nt $icon_bin ]]; then
     (cd "$root/view" && blood build view.icon.main -o "$icon_bin")
   fi
-  for src in "$root/.zshrc" "$root/navigation.zsh" "$root/suggest.zsh" "$root/startup.zsh" "$root/background.zsh"; do
+  for src in "$root/shell/.zshrc" "$root/shell/navigation.zsh" "$root/shell/suggest.zsh" "$root/shell/startup.zsh" "$root/shell/background.zsh"; do
     if [[ ! -e $src.zwc || $src -nt $src.zwc ]]; then
       zcompile "$src"
     fi
@@ -94,7 +94,7 @@ fi
 if (( window )); then
   export TERMINAL_NATIVE=1
   if [[ ! -x $root/.blood/bin/next ]]; then
-    print -u2 "Run $root/build-tools to build the Next window."
+    print -u2 "Run $root/scripts/build-tools to build the Next window."
     exit 1
   fi
   # Only a Next binary built with the drag patch can carry drags between splits.
@@ -104,19 +104,19 @@ if (( window )); then
     # The same patch lets `ssh` sessions switch to files mode.
     export TERMINAL_SSH=1 TERMINAL_ROOT=$root
   else
-    print -u2 "Run $root/build-tools to enable drag and drop between splits."
+    print -u2 "Run $root/scripts/build-tools to enable drag and drop between splits."
   fi
   # Only a Next binary built with the editor patch forwards Cmd shortcuts to the editor.
   unset TERMINAL_EDITOR
   if (( installed )) || [[ $root/.blood/bin/next -nt $root/patch/editor.blood ]]; then
     export TERMINAL_EDITOR=1
   else
-    print -u2 "Run $root/build-tools to enable editor shortcuts in the native window."
+    print -u2 "Run $root/scripts/build-tools to enable editor shortcuts in the native window."
   fi
-  export ZDOTDIR=$root
+  export ZDOTDIR=$root/shell
   # New tabs and splits open $SHELL, which must be Zsh to load Next's setup.
   export SHELL=$zsh_bin
   exec "$root/.blood/bin/next" --config "$config" --dir "$PWD" --cmd "exec ${(q)zsh_bin} -i"
 fi
 unset TERMINAL_SSH
-ZDOTDIR=$root exec "$zsh_bin" -i
+ZDOTDIR=$root/shell exec "$zsh_bin" -i

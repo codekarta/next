@@ -254,15 +254,15 @@ if [[ -o interactive && ${TERMINAL_NORC:-} != 1 && -n ${HOME:-} ]]; then
   _terminal_bash=${(L)REPLY}
 fi
 
-if (( _terminal_load )) && _terminal_on "$_terminal_mode" && [[ ${${ZDOTDIR:-$HOME}:A} != "${_terminal_root:A}" ]]; then
+if (( _terminal_load )) && _terminal_on "$_terminal_mode" && [[ ${${ZDOTDIR:-$HOME}:A} != "${_terminal_root:A}" && ${${ZDOTDIR:-$HOME}:A} != "${_terminal_root:A}/shell" ]]; then
   _terminal_loaded=1
-  # /etc/zshrc pointed this into the project folder.
+  # /etc/zshrc pointed this into the shell/ folder.
   HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history
   if [[ $_terminal_bash == auto ]]; then
     if [[ -r ${ZDOTDIR:-$HOME}/.zshrc ]]; then _terminal_bash=0; else _terminal_bash=1; fi
   fi
   _terminal_setting NEXT_LOAD_BACKGROUND 1
-  builtin source "$_terminal_root/background.zsh"
+  builtin source "$_terminal_root/shell/background.zsh"
   if _terminal_on "$REPLY" && _tbg_setup; then
     # The files are sourced outside any function so `typeset` stays global.
     exec {_tbg_fd}< <(

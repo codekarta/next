@@ -28,7 +28,7 @@ view/vendor/office2pdf/
 *.rpm
 *.nupkg
 
-# Shell state written when the project folder is used as ZDOTDIR
+# Shell state written when shell/ is used as ZDOTDIR
 .zsh_history*
 .zsh_sessions/
 .zcompdump*

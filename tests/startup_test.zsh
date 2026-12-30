@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Checks how personal startup files are loaded, using a throwaway HOME.
 set -eu
-root=${0:A:h}
+root=${0:A:h:h}
 tmp=$(mktemp -d)
 tmp=${tmp:A}
 trap 'rm -rf "$tmp"' EXIT
@@ -10,7 +10,7 @@ unset ZDOTDIR TERMINAL_ZDOTDIR TERMINAL_NORC TERMINAL_NATIVE TERMINAL_OPEN_FILES
 
 # Starts an interactive Next shell in $home and runs $1 there.
 run() {
-  HOME=$home ZDOTDIR=$root /bin/zsh -i -c "$1" </dev/null 2>"$tmp/err"
+  HOME=$home ZDOTDIR=$root/shell /bin/zsh -i -c "$1" </dev/null 2>"$tmp/err"
 }
 fresh() {
   home=$tmp/$1
@@ -140,7 +140,7 @@ expect 'print ${+functions[files]}' 1
 zmodload zsh/zpty zsh/zselect zsh/datetime
 fresh clicks
 print '_probe() { print -r -- "C$CURSOR" >> $HOME/probe }; zle -N _probe; bindkey "^Xq" _probe' > $home/.nextrc
-zpty -b clicks "cd ${(q)home}; stty rows 30 cols 100; TERM=xterm-256color HOME=${(q)home} ZDOTDIR=${(q)root} TERMINAL_NATIVE=1 /bin/zsh -i"
+zpty -b clicks "cd ${(q)home}; stty rows 30 cols 100; TERM=xterm-256color HOME=${(q)home} ZDOTDIR=${(q)root}/shell TERMINAL_NATIVE=1 /bin/zsh -i"
 # Collects output until the shell has printed $1, or the probe file has $2 lines.
 await() {
   local chunk
