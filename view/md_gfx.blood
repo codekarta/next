@@ -43,7 +43,7 @@ struct MdMedia {
     ch: u64 = 32,
     dir: str = "",
     light: bool = false,
-    bg: u32 = 0x1a1b26,
+    bg: u32 = 0x0f1216,
     pics: Vec<MdPic> = [],
     gen: u64 = 0,
     next_id: u64 = 0x0c0000,

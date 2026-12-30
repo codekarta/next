@@ -100,7 +100,7 @@ fn cmd_key(mut ed: Editor, k: u32) {
 }
 
 fn ex_names() -> Vec<str> {
-    ["write", "quit", "wq", "xit", "edit", "substitute", "global", "vglobal", "delete", "yank", "move", "copy", "normal", "sort", "nohlsearch", "registers", "marks", "set", "undo", "redo", "join", "put", "jumps"]
+    ["write", "quit", "wq", "xit", "edit", "substitute", "global", "vglobal", "delete", "yank", "move", "copy", "normal", "sort", "nohlsearch", "registers", "marks", "set", "undo", "redo", "join", "put", "jumps", "help"]
 }
 
 fn opt_names() -> Vec<str> {
@@ -393,6 +393,11 @@ fn run_ex(mut ed: Editor, line: str) {
         if bang { out.reverse() }
         replace_lines(mut ed, r1, r2, move out)
         goto(mut ed, pos(r1, fnb(ed, r1)))
+        return
+    }
+    if abbrev(name, "help", 1) {
+        ed.help_topic = if arg.len() > 0 { arg.clone() } else { "editor" }
+        ed.action = .Help
         return
     }
     if abbrev(name, "nohlsearch", 3) { ed.find.shown = false; return }

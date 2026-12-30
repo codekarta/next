@@ -18,6 +18,7 @@ pub enum EdAction {
     Save,
     Quit,
     Reload,
+    Help,
 }
 
 @derive(std.Eq, Copy)
@@ -123,6 +124,8 @@ pub struct Editor {
     pub quit_after_save: bool = false,
     pub force_quit: bool = false,
     pub save_as: str = "",
+    /// Set while the editor steps aside to show help on this topic.
+    pub help_topic: str = "",
 
     // history
     pub undo: Vec<UndoGroup> = [],

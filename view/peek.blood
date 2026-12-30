@@ -10,6 +10,7 @@ namespace view
 //   rich <rows> <first_id> <ids> <bg>  then styled rows and escape sequences
 //   kitty <cols> <rows> <page> <pages> <label>    then the escape sequence
 // A zero <image_id> asks for blocks. Converted Office pages stay in <dir> for reuse.
+// <dir>/ground, when present, holds the terminal's background color in decimal.
 
 const PEEK_TEXT: u64 = 200_000
 const PEEK_MAX_FILE: u64 = 200_000_000
@@ -180,9 +181,13 @@ fn peek_markdown(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys
     if size == 0 { return peek_note("This file is empty") }
     let data = peek_head(ask.path, umin(size, PEEK_TEXT))?
     let src = std.text.from_utf8_lossy(data.view_of()).replace("\r\n", "\n")
-    let p = editor_pal(tui.Theme.dark(.Truecolor))
+    let said = parse_index(try { std.sys.Fs.read_text(std.path.join(ask.dir, "ground"))? } catch { _ => "" }, 0x1000000)
+    let light = said <= 0xffffff && ground_light(said.to_u32())
+    let th = if light { tui.Theme.light(.Truecolor) } else { tui.Theme.dark(.Truecolor) }
+    if said <= 0xffffff { th.base = hx(said.to_u32()) }
+    let p = editor_pal(th)
     let base = rgb_of(p.bg)
-    let m = MdMedia { dir: std.path.parent(ask.path) ?? "", bg: base, cw: ask.cell_w, ch: ask.cell_h, limit: 24 }
+    let m = MdMedia { dir: std.path.parent(ask.path) ?? "", bg: base, light, cw: ask.cell_w, ch: ask.cell_h, limit: 24 }
     // A remote file was downloaded alone, so its images are not on this machine.
     if m.dir == std.path.join(ask.dir, "remote") { m.images = false }
     if ask.image_id > 0 {
@@ -203,12 +208,7 @@ fn peek_markdown(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys
             let k = r.pic - 1
             if !m.pics[k].sent && m.outbox.len() < 12_000_000 && send_pic(mut m, k, p) { sent = umax(sent, m.pics[k].id) }
             if m.pics[k].sent {
-                let at = 0u64
-                for s in r.l.segs {
-                    if at >= r.px { break }
-                    peek_seg(mut out, s.text, s.style, base)
-                    at += width_of(s.text)
-                }
+                for s in cut_line(r.l, r.px).segs { peek_seg(mut out, s.text, s.style, base) }
                 out.push("\u{1f}${m.pics[k].id},${r.prow},16,${m.pics[k].cols}\n")
                 continue
             }

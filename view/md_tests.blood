@@ -120,6 +120,29 @@ test "markdown layout styles text and code" {
     }
 }
 
+test "centered diagrams stay inside the page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, MdFont } {
+        let p = editor_pal(tui.Theme.dark(.Truecolor))
+        let m = MdMedia { gfx: true, cw: 8, ch: 16 }
+        load_fonts(mut m)
+        let chart = "```mermaid\ngraph TD\nA[Start] --> B[Finish]\n```\n"
+        let nested = "- item\n\n  ```mermaid\n  graph TD\n  A[Start] --> B[Finish]\n  ```\n"
+        for src in [chart, nested] {
+            let pg = md_layout(md_parse(src), mut m, p, 80, true, true)
+            let seen = false
+            for r in pg.rows {
+                if r.pic == 0 { continue }
+                seen = true
+                let want = r.px + m.pics[r.pic - 1].cols
+                assert r.px > 4 && want <= 80
+                assert pic_line(r, m, p, p.fg, false).w == want
+                assert pic_line(r, m, p, p.blue, true).w == want
+            }
+            assert seen || !m.fonts
+        }
+    }
+}
+
 test "mermaid diagrams render as text and graphics" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, MdFont } {
         let kinds: Vec<str> = [
@@ -190,6 +213,78 @@ test "markdown opens in a live split" {
         let _ = md_press(mut s, "q")
         assert s.editor.panel is .Confirm && s.md.mode == V_SPLIT
         assert !md_state_plain().md.on
+    }
+}
+
+fn md_at(mut s: State, kind: u8, x: u64, y: u64, ms: u64) -> tui.Action needs { std.sys.Fs, MdFont } {
+    md_event(mut s, terminal.Event.Mouse { kind, button: 0, col: x.to_u32(), row: y.to_u32(), mods: 0 }, [], ms * 1000000, "")
+}
+
+test "markdown split resizes with the mouse and keys" {
+    provide { std.sys.SystemFs, MdFont } {
+        let s = md_state("# Hello\n\nworld\n")
+        let _ = md_screen(mut s, 120, 20)
+        assert md_at(mut s, terminal.MOUSE_MOVE, 60, 5, 0) is .Redraw && s.md.hover_edge
+        assert md_screen(mut s, 120, 20).contains("Drag to resize")
+        assert md_at(mut s, terminal.MOUSE_MOVE, 90, 5, 0) is .Redraw && !s.md.hover_edge
+        // Grabbing the margin beside the divider keeps the same offset.
+        let _ = md_at(mut s, terminal.MOUSE_PRESS, 61, 5, 1000)
+        assert s.md.drag_split && !s.md.focus
+        let _ = md_at(mut s, terminal.MOUSE_DRAG, 44, 5, 1000)
+        let _ = md_screen(mut s, 120, 20)
+        assert s.md.x == 44 && s.editor.ui.cols == 43 && s.md.made == s.md.cols
+        let _ = md_at(mut s, terminal.MOUSE_RELEASE, 41, 5, 1100)
+        assert !s.md.drag_split && s.md.x == 41
+        let _ = md_screen(mut s, 240, 20)
+        assert s.md.x == 81
+        let _ = md_screen(mut s, 120, 20)
+        // The idle scrollbar column also grabs, and each side keeps its minimum.
+        let _ = md_at(mut s, terminal.MOUSE_PRESS, 39, 5, 3000)
+        let _ = md_at(mut s, terminal.MOUSE_DRAG, 0, 5, 3000)
+        assert s.md.x == 25
+        let _ = md_at(mut s, terminal.MOUSE_MOVE, 0, 5, 3000)
+        assert !s.md.drag_split
+        let _ = md_screen(mut s, 120, 20)
+        let _ = md_at(mut s, terminal.MOUSE_PRESS, 24, 5, 5000)
+        let _ = md_at(mut s, terminal.MOUSE_RELEASE, 24, 5, 5050)
+        let _ = md_at(mut s, terminal.MOUSE_PRESS, 24, 5, 5200)
+        let _ = md_at(mut s, terminal.MOUSE_RELEASE, 24, 5, 5250)
+        assert s.md.x == 61 && !s.md.drag_split
+        let _ = md_press(mut s, " >")
+        assert s.md.x == 73
+        let _ = md_press(mut s, " <lt> <lt>")
+        assert s.md.x == 49
+        let _ = md_press(mut s, " =")
+        assert s.md.x == 61
+        let _ = md_press(mut s, "<C-w>")
+        let _ = md_event(mut s, terminal.Event.Key { code: terminal.KEY_LEFT, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, [], 0, "")
+        assert s.md.x == 55
+        let _ = md_press(mut s, "=")
+        assert s.md.x == 61
+        // A scrollbar thumb still scrolls the editor.
+        let long = md_state(long_doc())
+        let _ = md_screen(mut long, 120, 20)
+        let _ = md_at(mut long, terminal.MOUSE_PRESS, 59, 1, 0)
+        assert long.editor.ui.bar_drag && !long.md.drag_split
+    }
+}
+
+test "markdown pictures wait for the divider to be released" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, MdFont } {
+        let s = md_state("# A fairly long heading for this page\n\nText\n")
+        s.md.media.gfx = true
+        load_fonts(mut s.md.media)
+        let _ = md_screen(mut s, 120, 20)
+        if s.md.media.pics.len() > 0 {
+            let made = s.md.made
+            let _ = md_at(mut s, terminal.MOUSE_PRESS, 60, 5, 0)
+            let _ = md_at(mut s, terminal.MOUSE_DRAG, 90, 5, 0)
+            let _ = md_screen(mut s, 120, 20)
+            assert s.md.x == 91 && s.md.made == made
+            let _ = md_at(mut s, terminal.MOUSE_RELEASE, 90, 5, 0)
+            let _ = md_screen(mut s, 120, 20)
+            assert s.md.made == s.md.cols
+        }
     }
 }
 

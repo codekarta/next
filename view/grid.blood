@@ -12,6 +12,27 @@ const INK_PICK: str = "\u{1b}[0;1;7m"
 const INK_LINE: str = "\u{1b}[0;38;5;240m"
 const INK_OFF: str = "\u{1b}[0m"
 
+fn sgr_rgb(layer: u64, c: u32) -> str { "${layer};2;${(c >> 16) & 255};${(c >> 8) & 255};${c & 255}" }
+
+/// Shades the fixed inks of a frame from the terminal's background. Until the
+/// terminal reports that color, the inks use only the terminal's own colors.
+fn ground_inks(frame: str, ground: u32) -> str {
+    if ground == 0 {
+        return frame.replace(INK_BAR, "\u{1b}[0;1;7m").replace(INK_HEAD, "\u{1b}[0;2m")
+            .replace(INK_MARK, "\u{1b}[0;1;4m").replace(INK_LINE, "\u{1b}[0;2m")
+    }
+    let base = ground & 0xffffff
+    let mode = if ground_light(base) { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let text = mode.ink(.Text).rgb
+    let accent = sgr_rgb(38, mode.ink(.Danger).rgb)
+    let bar = sgr_rgb(48, mix(base, text, 8))
+    let mark = sgr_rgb(48, mix(base, text, 16))
+    frame.replace(INK_BAR, "\u{1b}[0;1;${accent};${bar}m")
+        .replace(INK_HEAD, "\u{1b}[0;${sgr_rgb(38, mix(base, text, 80))};${bar}m")
+        .replace(INK_MARK, "\u{1b}[0;1;${accent};${mark}m")
+        .replace(INK_LINE, "\u{1b}[0;${sgr_rgb(38, mix(base, text, 30))}m")
+}
+
 pub struct Grid {
     pub title: str,
     pub sheets: Vec<Sheet>,
@@ -24,6 +45,7 @@ pub struct Grid {
     pub lines: u64 = 24,
     pub can_draw: bool = false,
     pub note: str = "",
+    pub ground: u32 = 0,
 }
 
 pub fn col_name(col: u64) -> str {
@@ -381,6 +403,11 @@ pub fn grid_input(mut g: Grid, mut keys: terminal.InputStream, mut rx: std.bytes
             if keys.cursor.resumed { dirty = true }
             continue
         }
+        if ev is .Background { rgb, .. } {
+            g.ground = ground_of(rgb)
+            dirty = true
+            continue
+        }
         let before = grid_spot(g)
         let exit = grid_event(mut g, ev)
         if exit >= 0 { return exit }
@@ -396,7 +423,7 @@ pub fn run_grid(mut g: Grid) -> i32 needs { std.sys.Host, std.os.Libc, std.os.Ex
     if !host.is_tty() { return 1 }
     let size = host.size()
     grid_resize(mut g, size)
-    let _ = host.write(std.bytes.of_str(grid_frame(g)))
+    let _ = host.write(std.bytes.of_str(ground_inks(grid_frame(g), g.ground)))
     let buf = Vec.filled<u8>(1024, 0)
     let keys = terminal.input_stream()
     let rx = std.bytes.Bytes.new()
@@ -418,6 +445,6 @@ pub fn run_grid(mut g: Grid) -> i32 needs { std.sys.Host, std.os.Libc, std.os.Ex
                 dirty = true
             }
         }
-        if dirty { let _ = host.write(std.bytes.of_str(grid_frame(g))) }
+        if dirty { let _ = host.write(std.bytes.of_str(ground_inks(grid_frame(g), g.ground))) }
     }
 }

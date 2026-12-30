@@ -1,6 +1,6 @@
 # Shortcuts
 
-Every keyboard shortcut and mouse action in this project, with the view where it is active. Check this file before adding a shortcut, and update it in the same change.
+Every keyboard shortcut and mouse action in this project, with the view where it is active. Check this file before adding a shortcut, and update it in the same change, along with the text users see in `help` (`view/help_text.blood`).
 
 - `Ctrl+R` means hold Ctrl and press R. `Space f` means press Space, then `f`.
 - Single letters are case-sensitive: `g` and `G` are different keys.
@@ -16,9 +16,10 @@ Every keyboard shortcut and mouse action in this project, with the view where it
 4. [Native window](#native-window)
 5. [Shell prompt](#shell-prompt)
 6. [Files browser](#files-browser)
-7. [Viewers](#viewers)
-8. [Editor](#editor)
-9. [Where shortcuts are defined](#where-shortcuts-are-defined)
+7. [Help screen](#help-screen)
+8. [Viewers](#viewers)
+9. [Editor](#editor)
+10. [Where shortcuts are defined](#where-shortcuts-are-defined)
 
 ## How to avoid clashes
 
@@ -63,6 +64,7 @@ These are unused by this project in the native window. Check again before relyin
 
 | Key | Where | What happens |
 |---|---|---|
+| `q` | Help screen with an empty search | Closes help, so a search cannot start with `q`. Run `help quit` to search for such a word. |
 | `g`, `q`, `.`, `Space` | Files browser with an empty search | These run commands, so a search cannot start with them. |
 | `Left`, `Right` | Files browser while searching | These navigate folders, so they cannot move the caret in the search box. |
 | `Home`, `End`, `Ctrl+A`, `Ctrl+E` | Files browser while searching | These move the caret in the search box and also jump to the first or last list item. |
@@ -250,6 +252,7 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `Backspace` | Delete a character | Files list while searching |
 | `Tab` / `Shift+Tab` | Next / previous filter | Files list |
 | `.` | Show or hide hidden items | Files list with empty search |
+| `F1` | Open help for the files browser, or for SSH in SSH files mode | Files list |
 | `F2` | Rename | Files list |
 | `Cmd+R` | Rename | Files list, native window on macOS |
 | `Ctrl+R` | Rename | Files list, everywhere else |
@@ -340,6 +343,30 @@ The files shortcuts above also apply in SSH files mode in the native window, wit
 | Drag within one machine | Move, or copy with `Option`/`Alt` or `Ctrl` | SSH files mode |
 | Drop a remote item on a prompt | Insert `host:/path`, or the plain path on the same host | Another split's prompt |
 
+## Help screen
+
+Opened by `help [topic]`, `F1` or the `?` button in `files`, `:help [topic]` in the editor, or **Help: Commands and Shortcuts** in the window's command palette. That palette entry has no default key; bind one to `show_help` in `next.toml`.
+
+| Shortcut | Action | Active in |
+|---|---|---|
+| Type | Search all commands and shortcuts | Help screen |
+| `/` | Ignored, so a search can be started the Vim way | Help screen with empty search |
+| `Up`, `Ctrl+P`, `Ctrl+K` / `Down`, `Ctrl+N`, `Ctrl+J` | Scroll one line | Help screen |
+| `PageDown`, `Ctrl+D`, `Ctrl+F` | Page down | Help screen |
+| `Space` | Page down | Help screen with empty search |
+| `PageUp`, `Ctrl+B` | Page up | Help screen |
+| `Home` / `End` | Top / bottom | Help screen |
+| `Tab`, `Right` / `Shift+Tab`, `Left` | Next / previous section | Help screen with empty search |
+| `Tab`, `Shift+Tab`, `Left`, `Right` | Leave the search and return to the section | Help screen while searching |
+| `Backspace` / `Ctrl+W` / `Ctrl+U` | Delete a character / a word / the whole search | Help screen while searching |
+| `Mod+V` | Paste into the search | Help screen |
+| `Esc` | Clear the search, then close | Help screen |
+| `q`, `Q` | Close | Help screen with empty search |
+| `Ctrl+C`, `F1` | Close | Help screen |
+| Click a section | Show that section | Help screen |
+| Click × | Close | Help screen |
+| Wheel | Scroll | Help screen |
+
 ## Viewers
 
 ### Text preview
@@ -366,6 +393,8 @@ Markdown files open with the editor on the left and the preview on the right. Th
 | `Space t` | Open the full-window preview | Markdown editor in Normal and Visual |
 | `Space s` | Hide or show the split preview | Markdown editor in Normal and Visual |
 | `Space e` | Focus the preview | Markdown editor in Normal and Visual |
+| `Space <` / `Space >` | Move the divider left / right to resize the split | Markdown editor in Normal and Visual, while the split is shown |
+| `Space =` | Reset the split width | Markdown editor in Normal and Visual, while the split is shown |
 | `t` | Switch between the split and the full-window preview | Preview |
 | `e`, `p` | Return to the editor | Preview |
 | `j`, `Down`, `Ctrl+E` / `k`, `Up`, `Ctrl+Y` | Scroll one line | Preview |
@@ -381,6 +410,8 @@ Markdown files open with the editor on the left and the preview on the right. Th
 | `y`, `Mod+C` | Copy the selected link | Preview |
 | `Backspace`, `Ctrl+O` | Return to the position before a jump | Preview |
 | `s` | Turn synchronized scrolling on or off | Split preview |
+| `Shift+Left` / `Shift+Right` | Move the divider left / right to resize the split | Split preview |
+| `=` | Reset the split width | Split preview |
 | `Mod+S` / `Mod+W` | Save / close | Preview |
 | `Esc` | Clear the selected link or search, then close (or return to the editor in the split) | Preview |
 | `q`, `Q` | Close (or return to the editor in the split) | Preview |
@@ -395,7 +426,8 @@ Markdown files open with the editor on the left and the preview on the right. Th
 | Click text | Move the editor cursor to that source line | Split preview without focus |
 | Click the preview title | Focus the preview | Split preview |
 | Click a header button | Search, outline, sync, full view, edit, hide, or close | Preview, focused or not |
-| Drag the divider | Resize the split | Markdown split |
+| Drag the divider, or the column on either side of it | Resize the split. The editor's scrollbar thumb still scrolls | Markdown split |
+| Double-click the divider | Reset the split width | Markdown split |
 | Wheel, or click or drag the scrollbar | Scroll the preview | Preview, focused or not |
 
 ### Drawn pages
@@ -483,6 +515,8 @@ Active in Normal and Visual. Press `Space`, then one of these keys.
 | `t` | Full-window preview (Markdown only) |
 | `s` | Hide or show the split preview (Markdown only) |
 | `e` | Focus the preview (Markdown only) |
+| `<` / `>` | Move the split divider left / right (Markdown only) |
+| `=` | Reset the split width (Markdown only) |
 
 ### Motions
 
@@ -728,6 +762,7 @@ Info is the list shown by commands such as `:reg`, `:marks`, and `:set`.
 | Shell prompt | `shell/.zshrc`, `navigation.zsh`, `suggest.zsh`, `startup.zsh`, overrides in `~/.nextrc` |
 | Files browser | `files/view.blood`, `rename.blood`, `drag.blood`, `external.blood`, `peek.blood`, `net.blood` |
 | Files text fields and list | `.blood/source/pkg/tui/input.blood`, `kit/table.blood` |
+| Help screen | `view/help.blood`, `patch/help.blood` |
 | Viewers | `view/ui.blood`, `view/grid.blood`, `view/md_ui.blood` |
 | Editor modes | `view/vim.blood`, `view/vim_motion.blood` |
 | Editor command line | `view/vim_ex.blood` |

@@ -15,6 +15,7 @@ const B_CLOSE: u64 = 6
 const B_SYNC: u64 = 7
 
 const SPLIT_MIN: u64 = 50
+const PANE_MIN: u64 = 24
 const MD_LIMIT: u64 = 4_000_000
 
 struct MdHit {
@@ -44,8 +45,19 @@ struct MdView {
     left: u64 = 0,
     cols: u64 = 0,
     rows: u64 = 1,
-    split: u64 = 50,
+    /// The editor width chosen by the user and the view width it was chosen at.
+    /// `split_of` is 0 for the default even split.
+    split: u64 = 0,
+    split_of: u64 = 0,
     drag_split: bool = false,
+    dragged: bool = false,
+    /// Pointer column minus divider column, plus one.
+    grip: u64 = 1,
+    hover_edge: bool = false,
+    edge_clicked: bool = false,
+    edge_at: u64 = 0,
+    /// Whether the terminal was last asked for a resize pointer.
+    edge_pointer: bool = false,
     drag_bar: bool = false,
     sync: bool = true,
     seen_scroll: u64 = 0,
@@ -215,6 +227,8 @@ fn md_set_mode(mut s: State, mode: u64) {
         if was == V_EDIT { s.md.resync = true }
     }
     s.md.mode = mode
+    md_drop_edge(mut s.md)
+    s.md.edge_clicked = false
     s.editor.ui.md_hidden = mode == V_EDIT
     s.md.note = ""
 }
@@ -230,6 +244,115 @@ fn md_focus(mut s: State, on: bool) {
         s.md.finding = false
         s.md.toc = false
     }
+}
+
+// ---------- split size ----------
+
+fn md_clamp_split(cols: u64, ew: u64) -> u64 { umin(umax(ew, PANE_MIN), sat(cols, PANE_MIN)) }
+
+/// Width of the editor beside the preview in a view `cols` wide.
+fn md_split_at(m: MdView, cols: u64) -> u64 {
+    if m.split_of == 0 { return md_clamp_split(cols, cols / 2) }
+    md_clamp_split(cols, (m.split * cols + m.split_of / 2) / m.split_of)
+}
+
+fn md_place(mut m: MdView, cols: u64, ew: u64) {
+    m.x = ew + 1
+    m.w = cols - m.x
+}
+
+fn md_move_split(mut m: MdView, ew: u64) -> bool {
+    let cols = m.x + m.w
+    let next = md_clamp_split(cols, ew)
+    if next + 1 == m.x { return false }
+    m.split = next
+    m.split_of = cols
+    md_place(mut m, cols, next)
+    true
+}
+
+fn md_reset_split(mut m: MdView) {
+    m.split = 0
+    m.split_of = 0
+    let cols = m.x + m.w
+    let ew = md_split_at(m, cols)
+    md_place(mut m, cols, ew)
+}
+
+fn md_split_note(m: MdView) -> str {
+    let cols = umax(m.x + m.w, 1)
+    let pct = (sat(m.x, 1) * 100 + cols / 2) / cols
+    "Editor ${pct}%  Preview ${100 - pct}%"
+}
+
+fn md_nudge_split(mut m: MdView, right: bool, pct: u64) {
+    let step_by = umax((m.x + m.w) * pct / 100, 2)
+    let at = sat(m.x, 1)
+    let _ = md_move_split(mut m, if right { at + step_by } else { sat(at, step_by) })
+    m.note = md_split_note(m)
+}
+
+/// The divider, the blank margin right of it, and the column left of it
+/// unless the editor's scrollbar thumb is there.
+fn md_on_edge(s: State, x: u64, y: u64) -> bool {
+    if !md_visible(s.md) || s.md.mode != V_SPLIT || s.md.toc { return false }
+    if !(s.editor.panel is .None | .Find) || s.editor.confirm_sub { return false }
+    let edge = s.md.x - 1
+    if x == edge { return true }
+    if y == 0 || y > s.md.rows { return false }
+    if x == edge + 1 { return true }
+    if x + 1 != edge { return false }
+    let lay = layout(s.editor)
+    if !lay.bar || (y == s.md.rows && wild_on(s.editor)) { return false }
+    let n = nlines(s.editor)
+    if n <= lay.body { return true }
+    let size = umax(lay.body * lay.body / n, 1)
+    let span = umax(n - lay.body, s.editor.scroll)
+    let a = umin(s.editor.scroll * (lay.body - size) / span, lay.body - size)
+    y - 1 < a || y - 1 >= a + size
+}
+
+fn md_drop_edge(mut m: MdView) {
+    m.drag_split = false
+    m.dragged = false
+    m.hover_edge = false
+}
+
+fn md_grab_edge(mut s: State, x: u64, now: u64) {
+    s.editor.ui.clicks = 0
+    let again = s.md.edge_clicked && now >= s.md.edge_at && now - s.md.edge_at < 450000000
+    s.md.edge_clicked = false
+    if again {
+        md_reset_split(mut s.md)
+        s.md.hover_edge = false
+        return
+    }
+    s.md.drag_split = true
+    s.md.dragged = false
+    s.md.grip = x + 2 - s.md.x
+}
+
+/// Follows the pointer while the divider is held.
+fn md_drag_edge(mut s: State, kind: u8, x: u64, y: u64, now: u64) -> tui.Action {
+    if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE {
+        let moved = md_move_split(mut s.md, sat(x + 1, s.md.grip))
+        if moved { s.md.dragged = true }
+        if kind == terminal.MOUSE_DRAG { return if moved { .Redraw } else { .None } }
+        if !s.md.dragged {
+            s.md.edge_clicked = true
+            s.md.edge_at = now
+        }
+        md_drop_edge(mut s.md)
+        s.md.hover_edge = md_on_edge(s, x, y)
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_MOVE {
+        // The button came up somewhere this view could not see.
+        md_drop_edge(mut s.md)
+        s.md.hover_edge = md_on_edge(s, x, y)
+        return .Redraw
+    }
+    .None
 }
 
 // ---------- links ----------
@@ -407,7 +530,12 @@ fn md_key(mut s: State, k: u32) -> tui.Action needs { std.sys.Fs, MdFont } {
         }
     } else if k == 101 || k == 112 { md_focus(mut s, false) } else if k == 116 || k == ctrl(107) {
         md_set_mode(mut s, if full { V_SPLIT } else { V_FULL })
-    } else if k == ctrl(119) { md_focus(mut s, false) } else if k == 115 && !full { return md_button(mut s, B_SYNC) } else if k == 113 || k == 81 {
+    } else if k == ctrl(119) { md_focus(mut s, false) } else if k == 115 && !full { return md_button(mut s, B_SYNC) } else if !full && (k == K_SHIFT + terminal.KEY_LEFT || k == K_SHIFT + terminal.KEY_RIGHT) {
+        md_nudge_split(mut s.md, k == K_SHIFT + terminal.KEY_RIGHT, 5)
+    } else if !full && k == 61 {
+        md_reset_split(mut s.md)
+        s.md.note = md_split_note(s.md)
+    } else if k == 113 || k == 81 {
         if full { return md_quit(mut s) }
         md_focus(mut s, false)
     } else if esc {
@@ -469,7 +597,10 @@ fn md_footer(s: State, p: Pal) -> Line {
     add(mut r, pct2, st(p.dim, p.seg))
     if m.focus { add(mut l, " VIEW ", stb(p.on, p.cyan)) }
     let room = sat(m.w, l.w + r.w + 2)
-    if m.note.len() > 0 { add(mut l, " ${fit(m.note, room)}", st(p.fg, p.bar)) } else if m.link > 0 && m.link <= m.page.links.len() {
+    if m.drag_split { add(mut l, " ${fit(md_split_note(m), room)}", st(p.blue, p.bar)) } else if m.hover_edge {
+        let keys_ = if m.focus { "Shift-←/→" } else { "Space < or >" }
+        add(mut l, " ${fit("Drag to resize  double-click to reset  ${keys_}", room)}", st(p.blue, p.bar))
+    } else if m.note.len() > 0 { add(mut l, " ${fit(m.note, room)}", st(p.fg, p.bar)) } else if m.link > 0 && m.link <= m.page.links.len() {
         add(mut l, " ${fit("→ ${m.page.links[m.link - 1]}", room)}", st(p.blue, p.bar))
     } else if m.big { add(mut l, " ${fit("Showing the start of this large file", room)}", st(p.yellow, p.bar)) } else if m.focus {
         let hints = if m.mode == V_FULL { "e edit  / find  o outline  Tab links  q close" } else { "e edit  t full  / find  o outline  Tab links" }
@@ -587,18 +718,19 @@ fn md_event(mut s: State, ev: terminal.Event, rx: [u8], now: u64, token: str) ->
     if ev is .Mouse { kind, button, col, row, .. } {
         let x = col.to_u64()
         let y = row.to_u64()
-        if s.md.drag_split {
-            if kind == terminal.MOUSE_RELEASE { s.md.drag_split = false }
-            if kind == terminal.MOUSE_DRAG {
-                let total = umax(s.md.x + s.md.w, 1)
-                s.md.split = umin(umax(x * 100 / total, 20), 80)
-            }
-            return .Redraw
-        }
+        let lost = s.md.drag_split && kind == terminal.MOUSE_PRESS
+        if lost { md_drop_edge(mut s.md) }
+        if s.md.drag_split { return md_drag_edge(mut s, kind, x, y, now) }
+        let free = shown && !modal && !s.editor.ui.dragging && !s.editor.ui.bar_drag && !s.md.drag_bar
+        let over = free && kind != terminal.MOUSE_LEAVE && md_on_edge(s, x, y)
+        let hover_changed = lost || over != s.md.hover_edge
+        s.md.hover_edge = over
+        if kind == terminal.MOUSE_PRESS && !over { s.md.edge_clicked = false }
+        if over && kind == terminal.MOUSE_PRESS && button == 0 { md_grab_edge(mut s, x, now); return .Redraw }
+        if hover_changed && (kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE) { return .Redraw }
         if s.md.drag_bar { return md_mouse(mut s, kind, button, x, y) }
         if shown && !modal && !s.editor.ui.dragging && !s.editor.ui.bar_drag {
             if s.md.mode == V_FULL || x >= s.md.x { return md_mouse(mut s, kind, button, x, y) }
-            if x + 1 == s.md.x && kind == terminal.MOUSE_PRESS { s.md.drag_split = true; return .None }
             if s.md.focus && kind == terminal.MOUSE_PRESS {
                 s.md.moved = false
                 md_focus(mut s, false)
@@ -612,6 +744,12 @@ fn md_event(mut s: State, ev: terminal.Event, rx: [u8], now: u64, token: str) ->
     if ev is .Key { code, mods, kind, .. } {
         if kind == terminal.KEY_RELEASE { return .None }
         k = encode_key(code, mods)
+        if s.md.hover_edge && !s.md.drag_split {
+            // Typing hides the divider hint.
+            s.md.hover_edge = false
+            let act = md_event(mut s, ev, rx, now, token)
+            return if act is .None { .Redraw } else { act }
+        }
     } else if ev is .Paste { span } {
         let a = span.off.to_u64()
         let b = a + span.len.to_u64()
@@ -640,7 +778,11 @@ fn md_event(mut s: State, ev: terminal.Event, rx: [u8], now: u64, token: str) ->
     s.editor.ui.md_req = 0
     if req == 1 { md_set_mode(mut s, V_FULL) } else if req == 2 { md_set_mode(mut s, if s.md.mode == V_EDIT { V_SPLIT } else { V_EDIT }) } else if req == 3 {
         if shown { md_focus(mut s, true) } else { md_set_mode(mut s, V_FULL) }
-    } else if req == 4 { return md_button(mut s, B_SYNC) }
+    } else if req == 4 { return md_button(mut s, B_SYNC) } else if req >= 5 && req <= 7 {
+        if !shown || s.md.mode != V_SPLIT { say(mut s.editor, "Show the split preview to resize it") } else {
+            if req == 7 { md_reset_split(mut s.md); s.md.note = md_split_note(s.md) } else { md_nudge_split(mut s.md, req == 6, 10) }
+        }
+    }
     act
 }
 
@@ -659,14 +801,18 @@ fn md_refresh(mut s: State, p: Pal, light: bool) needs { std.sys.Fs, MdFont } {
         s.md.parsed = true
         dirty = true
     }
-    if s.md.media.bg != rgb_of(p.bg) {
+    if s.md.media.bg != rgb_of(p.ground) {
         media_clear(mut s.md.media)
-        s.md.media.bg = rgb_of(p.bg)
+        s.md.media.bg = rgb_of(p.ground)
+        dirty = true
+    } else if s.md.media.light != light || s.md.pal.bg != p.bg || s.md.pal.rich != p.rich {
         dirty = true
     }
     s.md.media.light = light
     s.md.pal = p.clone()
-    if dirty || s.md.made != s.md.cols {
+    // Pictures are redrawn for each width, so wait for the divider to be released.
+    let hold = s.md.drag_split && s.md.made > 0 && s.md.media.pics.len() > 0
+    if dirty || (s.md.made != s.md.cols && !hold) {
         s.md.page = md_layout(s.md.doc, mut s.md.media, p, s.md.cols, s.md.nerd, true)
         s.md.made = s.md.cols
         s.md.link = 0
@@ -719,23 +865,24 @@ fn cell_c(c: Vec<u8>, i: u64) -> ui.tokens.PackedColor { ui.tokens.PackedColor.r
 
 /// A row with its picture filled in.
 fn pic_line(r: MdRow, m: MdMedia, p: Pal, flag: ui.tokens.PackedColor, flagged: bool) -> Line {
-    let l = Line {}
-    let i = 0u64
-    while i < r.l.segs.len() && l.w < r.px {
-        l.w += width_of(r.l.segs[i].text)
-        l.segs.push(r.l.segs[i].clone())
-        i += 1
-    }
+    pic_line_in(r, m, p, flag, flagged, 0)
+}
+
+/// Like `pic_line`, cut to `room` columns when `room` is set.
+fn pic_line_in(r: MdRow, m: MdMedia, p: Pal, flag: ui.tokens.PackedColor, flagged: bool, room: u64) -> Line {
+    // The space before a picture can share a segment with the space under it.
+    let l = cut_line(r.l, r.px)
     let pic = m.pics[r.pic - 1]
     if flagged && l.w > 0 {
         l = cut_line(l, l.w - 1)
         add(mut l, "▌", st(flag, p.bg))
     }
+    let n = if room > 0 { umin(pic.cols, sat(room, l.w)) } else { pic.cols }
     if m.gfx {
-        l.segs.push(Seg { text: placeholder_row(r.prow, pic.cols), style: st(hx(pic.id.to_u32()), p.bg) })
-        l.w += pic.cols
+        l.segs.push(Seg { text: placeholder_row(r.prow, n), style: st(hx(pic.id.to_u32()), p.bg) })
+        l.w += n
     } else {
-        for c in 0..pic.cols {
+        for c in 0..n {
             let at = (r.prow * pic.cols + c) * 6
             if at + 5 < pic.cells.len() { add(mut l, "▀", st(cell_c(pic.cells, at), cell_c(pic.cells, at + 3))) }
         }
@@ -786,7 +933,8 @@ fn md_draw_pane(mut s: State, mut v: tui.View<Msg>, p: Pal) needs { std.sys.Fs, 
                 let sel = s.md.link > 0 && act_at(row.l, row.px) == L_LINK + s.md.link - 1
                 let flag = if sel { p.blue } else { p.hit_now }
                 if (sel || hits.len() > 0) && row.px == 0 { add(mut l, spaces(sat(s.md.left, 1)), st(p.fg, p.bg)); add(mut l, "▌", st(flag, p.bg)) } else { add(mut l, spaces(s.md.left), st(p.fg, p.bg)) }
-                body = pic_line(row, s.md.media, p, flag, sel || hits.len() > 0)
+                let room = if s.md.made != s.md.cols { sat(w, l.w + 1) } else { 0 }
+                body = pic_line_in(row, s.md.media, p, flag, sel || hits.len() > 0, room)
             } else {
                 add(mut l, spaces(s.md.left), st(p.fg, p.bg))
                 if row.pic > 0 {
@@ -825,15 +973,16 @@ fn draw_md(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, MdFont } {
     if s.md.mode == V_EDIT || (s.md.mode == V_SPLIT && cols < SPLIT_MIN) {
         s.md.w = 0
         s.md.focus = false
+        md_drop_edge(mut s.md)
         s.editor.ui.md_hidden = true
         draw_editor(mut s.editor, mut v)
         return
     }
     s.editor.ui.md_hidden = false
     let th = v.theme()
-    let p = editor_pal(th)
+    let p = editor_pal_on(th, s.editor.ui.ground)
     let full = s.md.mode == V_FULL
-    let ew = if full { 0 } else { umin(umax(cols * s.md.split / 100, 24), cols - 24) }
+    let ew = if full { 0 } else { md_split_at(s.md, cols) }
     s.md.x = if full { 0 } else { ew + 1 }
     s.md.w = cols - s.md.x
     s.md.h = rows
@@ -844,18 +993,27 @@ fn draw_md(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, MdFont } {
     md_refresh(mut s, p, th.mode is .Light)
     let fl = md_float(s.md, p)
     s.editor.ui.blur = s.md.focus
+    let lit = s.md.drag_split || s.md.hover_edge
     v.row_keyed("md_root", width: .Fill, height: .Fill, background: p.bg) { mut v =>
         if !full {
             v.col_keyed("md_left", width: .fixed(ew.to_u16()), min_width: ew.to_u16(), height: .Fill) { mut v =>
                 draw_editor_in(mut s.editor, mut v, ew, rows)
             }
+            let ink = if lit { p.blue } else { edge_c(p) }
+            let glyph = if lit { "┃" } else { "│" }
             let edge = Line {}
-            add(mut edge, "│", st(edge_c(p), p.bg))
+            add(mut edge, glyph, st(ink, p.bg))
             let cap = Line {}
-            add(mut cap, "│", st(edge_c(p), p.bar))
+            add(mut cap, glyph, st(ink, p.bar))
+            // A short handle in the middle shows that the divider can be dragged.
+            let handle = Line {}
+            add(mut handle, "┃", st(if lit { p.blue } else { p.dim }, p.bg))
+            let mid = (rows - 2) / 2
             v.col_keyed("md_edge", width: .fixed(1), min_width: 1, height: .Fill) { mut v =>
                 draw_line(mut v, cap, 1, p.bar)
-                for _ in 0..rows - 2 { draw_line(mut v, edge, 1, p.bg) }
+                for i in 0..rows - 2 {
+                    if rows >= 12 && i + 1 >= mid && i <= mid + 1 { draw_line(mut v, handle, 1, p.bg) } else { draw_line(mut v, edge, 1, p.bg) }
+                }
                 draw_line(mut v, cap, 1, p.bar)
             }
         }
@@ -886,6 +1044,11 @@ fn live_draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, std.sys.Std
         }
     }
     draw_md(mut s, mut v)
+    let want = s.md.nerd && (s.md.drag_split || s.md.hover_edge)
+    if want != s.md.edge_pointer {
+        s.md.edge_pointer = want
+        s.md.media.outbox.push(if want { "\u{1b}]22;ew-resize\u{1b}\\" } else { "\u{1b}]22;\u{1b}\\" })
+    }
     md_flush(mut s.md)
 }
 

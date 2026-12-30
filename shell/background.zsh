@@ -34,7 +34,7 @@ _tbg_skip_fn() {
     (_terminal_*|_tbg_*|precmd|preexec|chpwd|periodic|zshexit|zshaddhistory|zsh_directory_name|TRAP*) ;;
     (zle-*|azhw:*|compinit|compdef|compdump|compaudit|compinstall|compstyle|bashcompinit|complete|compgen|_bash_complete) ;;
     (_p9k*|_zsh_autosuggest*|_zsh_highlight*|prompt_starship_*) ;;
-    (ls|pwd|open|edit|cats|files|ssh|_register_item|_folder_name|_encode_path|_report_tab|_location) ;;
+    (ls|pwd|open|edit|cats|files|help|ssh|_register_item|_folder_name|_encode_path|_report_tab|_location) ;;
     (_long_listing|_print_item|_pwd_line|_fit_columns|_shorten_label|_short_listing|_visit|_item_click) ;;
     (_mouse|_enable_click|_disable_click|_open_files_once|_suggest|_accept_path|_menu_*|_rank_names|_collect_matches|_find_matches|_in_zle|_insert_candidate|_bound_widget) ;;
     (*) return 1 ;;
@@ -466,7 +466,7 @@ _tbg_apply() {
           _tbg_var_target "$_tbg_k" || continue
           _tbg_v=$REPLY ;;
       (f|u) _tbg_skip_fn "$_tbg_n" && continue ;;
-      (a) [[ $_tbg_n != (ls|pwd|open|edit|cats|files|ssh) ]] || continue ;;
+      (a) [[ $_tbg_n != (ls|pwd|open|edit|cats|files|help|ssh) ]] || continue ;;
       (m) (( ${+_tbg_set[$_tbg_k]} )) && continue
           _tbg_install "$_tbg_k" 1
           _tbg_set[$_tbg_k]=1

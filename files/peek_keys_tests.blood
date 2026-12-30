@@ -115,3 +115,16 @@ test "images refit after the divider is released" {
         assert s.peek.wanted && s.peek.delay
     }
 }
+
+test "F1 opens help" {
+    provide { std.sys.SystemFs } {
+        let s = shown_state()
+        s.tree_ready = true
+        let _ = s.search.insert("a")
+        assert on_event(mut s, press(terminal.KEY_F1), []) is .Quit
+        assert s.pending is .Help && help_topic(s) == "files"
+        s.pending = .Stay
+        s.net.paired = true
+        assert on_msg(mut s, Msg.ShowHelp) is .Quit && help_topic(s) == "ssh"
+    }
+}

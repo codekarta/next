@@ -1,0 +1,93 @@
+namespace view
+
+fn help_press(mut h: Help, code: u32) -> bool { help_event(mut h, press(code), []) }
+
+fn help_keys(mut h: Help, text: str) {
+    for c in text.chars() { let _ = help_press(mut h, c) }
+}
+
+fn help_all(env: HelpEnv) -> str { help_plain(help_open(env, "all")) }
+
+test "help text is well formed" {
+    for raw in HELP_TEXT.lines() {
+        if raw.len() == 0 { continue }
+        if raw.starts_with("@@") { assert raw.split("|").len() == 3; continue }
+        let line = if raw.starts_with("!") { tail(raw, find_at(raw, " ", 0) + 1) } else { raw.clone() }
+        if raw.starts_with("!") {
+            for c in sub(raw, 1, find_at(raw, " ", 0)).chars() { assert "nxmos".contains(chs(c)) }
+        }
+        if !line.starts_with("# ") && (!line.starts_with("> ") || line.contains(" ;; ")) {
+            let (k, t) = help_split(line)
+            assert k.len() > 0 && t.len() > 0
+        }
+    }
+}
+
+test "help shows the keys for this system" {
+    let mac = help_all(HelpEnv {})
+    assert mac.contains("Cmd+D") && mac.contains("Cmd+R") && mac.contains("Option+drag") && !mac.contains("{{")
+    let linux = help_all(HelpEnv { mac: false })
+    assert linux.contains("Ctrl+Shift+O") && linux.contains("Alt+drag") && !linux.contains("Cmd") && !linux.contains("{{")
+    let other = help_all(HelpEnv { native: false, ssh: false })
+    assert other.contains("Ctrl+G") && other.contains("Option+click") && !other.contains("Cmd+D") && !other.contains("SSH:")
+    let wsl = help_all(HelpEnv { mac: false, ssh: false })
+    assert wsl.contains("Ctrl+Shift+O") && !wsl.contains("Ctrl+Shift+B")
+    let cmds = help_plain(help_open(HelpEnv {}, "commands"))
+    assert cmds.contains("\n  files ") && cmds.contains("\n  cats ")
+    for cmd in ["ls", "pwd", "cat", "grep", "ssh", "exit"] { assert !cmds.contains("\n  ${cmd} ") }
+}
+
+test "help opens on a topic or a search" {
+    let h = help_open(HelpEnv {}, "")
+    assert h.at == 0 && h.query == "" && h.sections[0].id == "start"
+    let f = help_open(HelpEnv {}, "Files")
+    assert f.sections[f.at].id == "files"
+    let q = help_open(HelpEnv {}, "split right")
+    assert q.query == "split right" && q.hits > 0
+    assert help_plain(q).contains("Split right")
+    let none = help_open(HelpEnv {}, "zzzz")
+    assert none.hits == 0 && help_plain(none) == ""
+}
+
+test "help keys search, move, and close" {
+    let h = help_open(HelpEnv {}, "")
+    help_resize(mut h, 100, 12)
+    assert !help_press(mut h, terminal.KEY_TAB) && h.at == 1
+    let _ = help_press(mut h, terminal.KEY_DOWN)
+    assert h.top == 1
+    let _ = help_press(mut h, terminal.KEY_END)
+    assert h.top == help_limit(h) && h.top > 1
+    let _ = help_press(mut h, terminal.KEY_LEFT)
+    let _ = help_press(mut h, terminal.KEY_LEFT)
+    assert h.at == h.sections.len()
+    help_keys(mut h, "wq")
+    assert h.query == "wq" && h.hits > 0 && h.top == 0
+    let _ = help_press(mut h, terminal.KEY_BACKSPACE)
+    assert h.query == "w"
+    assert !help_press(mut h, terminal.KEY_ESCAPE) && h.query == ""
+    let _ = help_event(mut h, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 3, row: 4, mods: 0 }, [])
+    assert h.at == 2
+    assert help_press(mut h, 'q') && help_press(mut h, terminal.KEY_ESCAPE) && help_press(mut h, terminal.KEY_F1)
+}
+
+test "help draws at any size" {
+    let h = help_open(HelpEnv {}, "all")
+    for (c, l) in [(1u64, 1u64), (5, 3), (20, 6), (40, 10), (71, 20), (72, 4), (160, 50)] {
+        help_resize(mut h, c, l)
+        let _ = help_press(mut h, terminal.KEY_END)
+        assert help_frame(h).len() > 0
+    }
+    help_resize(mut h, 100, 30)
+    help_keys(mut h, "rename")
+    assert strip_ansi(help_frame(h)).contains("Rename")
+}
+
+test "editor :help asks for help" {
+    let ed = Editor.open("t.txt", "abc")
+    assert keys(mut ed, ":help<CR>") is .Help && ed.help_topic == "editor"
+    assert keys(mut ed, ":h split<CR>") is .Help && ed.help_topic == "split"
+    ed.help_topic = ""
+    ed.pal = ""
+    run_palette(mut ed, 25)
+    assert ed.help_topic == "editor"
+}

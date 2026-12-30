@@ -188,6 +188,8 @@ TERMINAL_NATIVE=''
 [[ $functions[edit] == *'open "$@"'* ]]
 [[ $functions[cats] == *'/.blood/bin/cats'* ]]
 [[ $functions[files] == *FILES_CD_FILE* ]]
+[[ $(help) == *'Commands: '* && $(help files) == *F1* && $(help rename) == *Rename* ]]
+! help no-such-topic-here 2>/dev/null
 [[ -x $_terminal_root/.blood/bin/files ]]
 [[ $("$_terminal_root/.blood/bin/files" --help) == *'Usage: files'* ]]
 print 'fn main() {}' > main.blood

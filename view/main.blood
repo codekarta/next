@@ -42,6 +42,13 @@ fn run_editor_at(path: str, full: bool, anchor: str) -> i32 needs { std.sys.Host
     }
     loop {
         let code = run_editor_ui(mut s)
+        if s.editor.help_topic.len() > 0 {
+            let _ = run_help(s.editor.help_topic)
+            s.editor.help_topic = ""
+            s.after = .Stay
+            s.md.made = 0
+            continue
+        }
         if s.md.next.len() == 0 { return code }
         let (next, frag) = split_once(s.md.next, "\n")
         s.md.next = ""
@@ -155,6 +162,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup } {
             },
         }
         if (std.sys.Env.arg(0) ?? "") == "--peek" { return run_peek() }
+        if (std.sys.Env.arg(0) ?? "") == "--next-help" { return help_main() }
         if !std.sys.Stdio.is_tty(1) {
             std.sys.Stdio.eprintln("view needs a terminal")
             return 2

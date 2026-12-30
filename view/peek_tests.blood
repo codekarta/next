@@ -9,6 +9,18 @@ fn peek_of(dir: str, name: str, data: Vec<u8>, page: u64, id: u64) -> str needs 
     } catch { _ => "failed" }
 }
 
+test "side previews suit the terminal's background" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, PdfDraw, MdFont } {
+        let tmp = std.r#test.TempDir.with_prefix("view-peek-ground")?
+        let dir = std.r#test.TempDir.path(tmp)
+        let _ = try std.sys.write_text(std.path.join(dir, "ground"), "16777215")
+        let md = peek_of(dir, "m.md", std.bytes.of_str("# Title\n\nbody\n"), 0, 0)
+        let ink = rgb_of(tui.Theme.light(.Truecolor).text.foreground)
+        assert md.starts_with("rich ") && md.contains(" 16777215\n") && md.contains("\u{1f}${ink},16777216,0,body")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
 test "side previews cover text, sheets, pages, and binaries" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, PdfDraw, MdFont } {
         let tmp = std.r#test.TempDir.with_prefix("view-peek-test")?

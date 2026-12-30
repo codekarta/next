@@ -161,6 +161,7 @@ screen=''
 await $'\e[?2004h'
 # The native window gets a prompt mark for its command dividers.
 [[ $screen == *$'\e]133;A\e\\'* ]]
+[[ $screen == *'press Enter to see commands and shortcuts.'* ]]
 screen=''
 # Empty line, a release, a middle click, and a malformed item click.
 zpty -w -n clicks $'\e[<0;50;20M\e[5;3R\e[<0;50;20m\e[<1;50;20M\e[>x\x18q'

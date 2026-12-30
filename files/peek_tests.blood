@@ -255,6 +255,19 @@ test "modified clicks and ctrl+o open externally" {
     }
 }
 
+test "highlights are shaded from the terminal's background" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        assert hear_ground(mut s, terminal.Event.Background { light: true, rgb: .Some(0xffffff) })
+        assert s.peek.ground == GROUND_KNOWN | 0xffffff
+        let black = ui.tokens.PackedColor.hex(0)
+        let th = tui.Theme.from_ground(.Light, .Truecolor, terminal.Ground { follow: true })
+        assert th.base.is_default()
+        assert shade(th, s.peek.ground, 0x2F5D8A, black, 20) == ui.tokens.PackedColor.hex(0xcccccc)
+        assert shade(tui.Theme.dark(.Truecolor), s.peek.ground, 0x2F5D8A, black, 20) == ui.tokens.PackedColor.hex(0x2F5D8A)
+    }
+}
+
 test "styled previews draw text and pictures" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let s = shown_state()

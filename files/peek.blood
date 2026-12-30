@@ -45,7 +45,9 @@ pub struct Peek {
     /// Pictures inside a styled preview.
     pub rich_id: u64 = 0,
     pub rich_ids: u64 = 0,
-    pub rich_bg: u64 = 0,
+    /// The terminal's background as `GROUND_KNOWN | rgb`, or 0 until it says.
+    pub ground: u64 = 0,
+    pub made_ground: u64 = 0,
     pub top: u64 = 0,
     pub left: u64 = 0,
 
@@ -452,7 +454,6 @@ pub fn accept_peek(mut s: State, data: [u8]) {
             s.peek.label = ""
             s.peek.rich_id = num_at(parts, 2)
             s.peek.rich_ids = std.num.min(num_at(parts, 3), 256)
-            s.peek.rich_bg = num_at(parts, 4)
             s.peek.top = std.num.min(kept, if count > s.peek.rows { count - s.peek.rows } else { 0 })
             if s.peek.rich_ids > 0 { s.outbox.push(all[at..all.len()]) }
         },
@@ -473,6 +474,14 @@ fn start_peek(mut s: State) needs { std.sys.Fs, Job } {
     let id = if s.peek.native { s.peek.next_id } else { 0 }
     s.peek.made_cols = s.peek.cols
     s.peek.made_rows = s.peek.rows
+    s.peek.made_ground = s.peek.ground
+    // A side file, because `--remote-peek` expects the path to come last.
+    let ground = std.path.join(dir, "ground")
+    if s.peek.ground != 0 {
+        let _ = try std.sys.write_text(ground, "${s.peek.ground & 0xffffff}")
+    } else {
+        let _ = try std.sys.Fs.remove(ground)
+    }
     let args = std.bytes.Bytes.new()
     let words: Vec<str> = []
     if on_remote(s) { words = [s.net.self_bin.clone(), "--remote-peek", s.net.at.clone().id] }
@@ -507,6 +516,9 @@ fn pump_peek(mut s: State) needs { std.sys.Fs, Job } {
     // Wait for the divider to be released before laying the content out again.
     if sized && !s.peek.resizing && !s.peek.wanted && !s.peek.running && (s.peek.cols != s.peek.made_cols || s.peek.rows != s.peek.made_rows) {
         request_peek(mut s, true)
+    }
+    if (s.peek.kind is .Rich) && !s.peek.wanted && !s.peek.running && s.peek.ground != s.peek.made_ground {
+        request_peek(mut s, false)
     }
     if s.peek.wanted {
         stop_peek(mut s)
@@ -553,6 +565,36 @@ fn placeholder_row(row: u64, cols: u64) -> str {
 }
 
 fn rich_color(v: u64) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex((v & 0xffffff).to_u32()) }
+
+const GROUND_KNOWN: u64 = 0x1000000
+
+/// Records the terminal's background. Returns false for other events.
+fn hear_ground(mut s: State, ev: terminal.Event) -> bool {
+    if ev is .Background { rgb, .. } {
+        s.peek.ground = match rgb {
+            .Some(c) => GROUND_KNOWN | (c & 0xffffff).to_u64(),
+            .None => 0,
+        }
+        return true
+    }
+    false
+}
+
+/// `fixed` on the theme's own background, else `pct` percent of `ink` over the terminal's.
+fn shade(th: tui.Theme, ground: u64, fixed: u32, ink: ui.tokens.PackedColor, pct: u32) -> ui.tokens.PackedColor {
+    if !th.base.is_default() || th.depth is .Mono | .C16 { return ui.tokens.PackedColor.hex(fixed) }
+    let base = if ground != 0 { (ground & 0xffffff).to_u32() } else { th.mode.tone(.Base).rgb }
+    let over = ink.raw() & 0xffffff
+    let out = 0u32
+    let sh = 0u32
+    while sh < 24 {
+        let x = (base >> sh) & 255
+        let y = (over >> sh) & 255
+        out = out | (((x * (100 - pct) + y * pct) / 100) << sh)
+        sh += 8
+    }
+    ui.tokens.PackedColor.hex(out)
+}
 
 /// Draws one row of a styled preview.
 fn draw_rich(mut v: tui.View<Msg>, line: str, bg: ui.tokens.PackedColor, cols: u64) {
@@ -609,7 +651,7 @@ fn draw_peek(s: State, mut v: tui.View<Msg>) {
                 if !p.is_dir && pane >= 50 { peek_button(mut v, "App", .OpenExternal) }
                 peek_button(mut v, "✕", .ClosePeek)
             }
-            let ground = if p.kind is .Rich { rich_color(p.rich_bg) } else { ui.tokens.PackedColor.default() }
+            let ground = th.base
             v.col_keyed("peek_body", width: .Fill, height: .Fill, padding: .x(1), background: ground) { mut v =>
                 match p.kind {
                     .Closed => (),

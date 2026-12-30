@@ -206,6 +206,10 @@ fn editor_act(mut s: State, act: EdAction) -> tui.Action needs { std.sys.Fs } {
             s.after = .Quit
             .Quit
         },
+        .Help => {
+            s.after = .Quit
+            .Quit
+        },
         .Reload => {
             let text = try { open_editor(s.path)? } catch { _ => {
                 oops(mut s.editor, "Could not reload ${file_name(s.path)}")
@@ -642,6 +646,7 @@ pub fn run_image(path: str, picture: image.Image) -> i32 needs { std.sys.Host, s
 pub fn run_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs } {
     let config = tui.RunConfig { title: s.title.clone() }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    rt.set_ground_follow(true)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(16)
@@ -650,12 +655,19 @@ pub fn run_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.Exi
         mut rt, mut s, config, wake, inbox,
         { mut st, mut v => draw(mut st, mut v) },
         { mut st, move msg => on_msg(mut st, move msg) },
-        { mut st, ev, rx => on_event(mut st, ev, rx) },
+        { mut st, ev, rx => {
+            if ev is .Background { rgb, .. } { st.editor.ui.ground = ground_of(rgb) }
+            on_event(mut st, ev, rx)
+        } },
     )
     if s.after is .Edit { 2 } else { 0 }
 }
 
 fn live_event(mut s: State, ev: terminal.Event, rx: [u8], host: ClipHost, token: str) -> tui.Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, EdClip, MdFont } {
+    if ev is .Background { rgb, .. } {
+        s.editor.ui.ground = ground_of(rgb)
+        return .Redraw
+    }
     let now = 0u64
     let k = 0u32
     if ev is .Key { code, mods, kind, .. } {
@@ -677,6 +689,7 @@ fn live_event(mut s: State, ev: terminal.Event, rx: [u8], host: ClipHost, token:
 pub fn run_editor_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, EdClip, MdFont } {
     let config = tui.RunConfig { title: s.title.clone() }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    rt.set_ground_follow(true)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(16)
@@ -694,6 +707,11 @@ pub fn run_editor_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std
         { mut st, ev, rx => live_event(mut st, ev, rx, host, token) },
     )
     media_clear(mut s.md.media)
+    md_drop_edge(mut s.md)
+    if s.md.edge_pointer {
+        s.md.edge_pointer = false
+        s.md.media.outbox.push("\u{1b}]22;\u{1b}\\")
+    }
     md_flush(mut s.md)
     if token.len() > 0 { write_tty(editor_wire("bye", token)) }
     0

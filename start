@@ -91,6 +91,8 @@ if [[ -f $font_src ]]; then
     [[ $(uname -s) == Darwin ]] || fc-cache -f "$font_dir" >/dev/null 2>&1 || true
   fi
 fi
+# Lets the first shell of this launch show the help hint.
+export TERMINAL_LAUNCH=$$-$RANDOM$RANDOM
 if (( window )); then
   export TERMINAL_NATIVE=1
   if [[ ! -x $root/.blood/bin/next ]]; then
