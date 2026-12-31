@@ -123,7 +123,7 @@ fn browse(mut s: State, hub: Hub, pool: SearchPool) -> i32 needs { Job, std.sys.
         s.pending = .Stay
         settle_net(mut s, hub)
         // Poll search batches and previews even while the keyboard is idle.
-        let tick: u64 = 50
+        let tick: u64 = 20
         let config = tui.RunConfig { title: folder_name(s.dir, s.home), tick_ms: tick }
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         rt.set_ground_follow(true)

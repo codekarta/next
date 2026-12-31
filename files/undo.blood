@@ -1,0 +1,159 @@
+namespace files
+
+// Each Files pane owns its history, including drops that landed in that pane.
+pub struct Change {
+    pub original: str,
+    pub current: str,
+    pub local: Option<std.sys.Stat> = .None,
+    pub remote: Option<Attrs> = .None,
+}
+
+pub struct UndoStep {
+    pub action: str,
+    pub items: Vec<Change> = [],
+}
+
+fn local_change(src: str, dest: str) -> Change needs { std.sys.Fs } {
+    Change { original: src.clone(), current: dest.clone(), local: (try std.sys.Fs.lstat(dest)).ok() }
+}
+
+fn remember_move(mut s: State, move change: Change) {
+    if s.batch.paths.len() > 0 { s.batch.changes.push(move change) }
+    else { s.history.push(UndoStep { action: "move", items: [move change] }) }
+}
+
+// Allocate a private directory on the original filesystem. Never reuse an
+// existing directory, which might be a link or belong to another process.
+fn recovery_dir(path: str, now: u64, n: u64) -> str {
+    std.path.join(parent_path(path), ".next-trash-${now}-${n}")
+}
+
+fn stash_local(path: str, now: u64, mut folders: Map<str, str>) -> Change needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File || st.kind is .Symlink) { fail std.sys.io(.Invalid, path) }
+    let parent = parent_path(path)
+    if !folders.contains(parent) {
+        for n in 0..1000 {
+            let dir = recovery_dir(path, now, n)
+            if path_taken(dir) { continue }
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            folders.insert(parent.clone(), move dir)
+            break
+        }
+    }
+    let .Some(dir) = folders.lookup(parent) else { fail std.sys.io(.Exists, path) }
+    let dest = std.path.join(dir, leaf_of(path))
+    if path_taken(dest) { fail std.sys.io(.Exists, dest) }
+    std.sys.Fs.rename(path, dest)?
+    Change { original: path.clone(), current: dest, local: .Some(st) }
+}
+
+fn stash_remote(mut c: Sftp, path: str, now: u64, mut folders: Map<str, str>) -> Change fails { std.sys.IoError } {
+    let a = c.lstat(path)?
+    if !(a.kind() is .File || a.kind() is .Symlink) { fail std.sys.io(.Invalid, path) }
+    let parent = parent_path(path)
+    if !folders.contains(parent) {
+        for n in 0..1000 {
+            let dir = recovery_dir(path, now, n)
+            if c.taken(dir) { continue }
+            c.mkdir(dir, 0o700)?
+            folders.insert(parent.clone(), move dir)
+            break
+        }
+    }
+    let .Some(dir) = folders.lookup(parent) else { fail std.sys.io(.Exists, path) }
+    let dest = std.path.join(dir, leaf_of(path))
+    c.rename(path, dest)?
+    Change { original: path.clone(), current: dest, remote: .Some(a) }
+}
+
+fn restore_local(item: Change) -> str needs { std.sys.Fs } {
+    let src = item.current
+    let dest = item.original
+    let .Some(expected) = item.local else { return "Cannot verify the item" }
+    let .Ok(st) = try std.sys.Fs.lstat(src) else { return "Item missing" }
+    if !same_file(st, expected) || st.kind != expected.kind { return "Item was replaced" }
+    if path_taken(dest) && !only_recases(src, dest, parent_path(dest), leaf_of(dest)) {
+        return "Original name already in use"
+    }
+    let .Ok(parent) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent_path(dest))) else { return "Original folder missing" }
+    try {
+        if st.dev == parent.dev { std.sys.Fs.rename(src, dest)? }
+        else {
+            copy_tree(src, dest, 0)?
+            remove_copied(src, dest)?
+        }
+        ""
+    } catch { std.sys.IoError { kind, .. } => io_reason(kind) }
+}
+
+fn restore_remote(mut c: Sftp, item: Change) -> str {
+    let .Some(expected) = item.remote else { return "Cannot verify the remote item" }
+    let .Ok(a) = try c.lstat(item.current) else { return "Remote item missing" }
+    if a.kind() != expected.kind() || (!(a.kind() is .Dir) && (a.size != expected.size || a.mtime != expected.mtime)) {
+        return "Remote item changed"
+    }
+    if c.taken(item.original) { return "Original name already in use" }
+    try { c.rename(item.current, item.original)?; "" } catch { std.sys.IoError { kind, .. } => io_reason(kind) }
+}
+
+fn finish_undo(mut s: State, move step: UndoStep, move restored: str, problem: str) needs { std.sys.Fs } {
+    let text = if problem.len() == 0 { "Undid ${step.action}" } else {
+        "Undo ${step.action} stopped · ${problem} · ${leaf_of(step.items[step.items.len() - 1].original)}"
+    }
+    if step.items.len() > 0 { s.history.push(move step) }
+    if restored.len() > 0 {
+        reload(mut s)
+        send_wire(mut s, "op=changed")
+    }
+    if restored.len() == 0 { say(mut s, move text, true) }
+    else { note_after(mut s, move restored, move text, problem.len() > 0) }
+}
+
+fn follow_restored_folder(mut s: State, item: Change) {
+    if is_inside(s.dir, item.current) {
+        let suffix = s.dir[item.current.len()..s.dir.len()].clone()
+        s.dir = "${item.original}${suffix}"
+    }
+}
+
+fn undo_last(mut s: State) needs { std.sys.Fs } {
+    if s.drag.src.len() > 0 || s.batch.paths.len() > 0 || !(s.net.work is .Idle) || !(s.net.working is .Idle) {
+        say(mut s, "Finish the transfer before undoing", true)
+        return
+    }
+    if s.history.len() == 0 { say(mut s, "Nothing to undo in this pane", false); return }
+    if on_remote(s) { s.net.want_undo = true; return }
+    let .Ok(step) = try s.history.pop() else { return }
+    let restored = ""
+    let problem = ""
+    while step.items.len() > 0 {
+        let item = step.items[step.items.len() - 1]
+        problem = restore_local(item)
+        if problem.len() > 0 { break }
+        follow_restored_folder(mut s, item)
+        restored = item.original.clone()
+        if step.action == "delete" { let _ = try std.sys.Fs.remove(parent_path(item.current)) }
+        let _ = try step.items.pop()
+    }
+    finish_undo(mut s, move step, move restored, problem)
+}
+
+fn undo_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    s.net.want_undo = false
+    let .Ok(c) = try take_link(h, s.net.at) else { say(mut s, "Cannot reach the server", true); return }
+    defer give_link(h, move c)
+    let .Ok(step) = try s.history.pop() else { return }
+    let restored = ""
+    let problem = ""
+    while step.items.len() > 0 {
+        let item = step.items[step.items.len() - 1]
+        problem = restore_remote(mut c, item)
+        if problem.len() > 0 { break }
+        follow_restored_folder(mut s, item)
+        restored = item.original.clone()
+        if step.action == "delete" { let _ = try c.rmdir(parent_path(item.current)) }
+        let _ = try step.items.pop()
+    }
+    finish_undo(mut s, move step, move restored, problem)
+}

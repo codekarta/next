@@ -31,3 +31,4 @@
 29. Press Down or Ctrl+N to open a list of matching files and folders, ordered with same-case matches first, and choose one to insert.
 30. Get the prompt right away while personal startup files load in the background, reusing the previous launch's results. Set `NEXT_LOAD_BACKGROUND=0` to load them before the prompt instead.
 29. Type `next` in any terminal to switch to Next in place, and `exit` to return. Open the Next app or run `next --window` for a separate window.
+31. Complete home directory paths starting with `~` or `~/` while keeping the tilde in the command.

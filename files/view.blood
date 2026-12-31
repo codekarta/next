@@ -2,6 +2,13 @@ namespace files
 
 @derive(std.Eq)
 pub enum Msg {
+    UndoFiles,
+    DeleteYes,
+    DeleteNo,
+    CopyNames,
+    CopyPaths,
+    TerminalHere,
+    DeleteFiles,
     KeepBoth,
     SplitRight,
     SplitDown,
@@ -21,6 +28,7 @@ pub enum Msg {
     FilterSheet,
     ToggleHidden,
     GoUp,
+    GoHome,
     GoHere,
     ConfirmOpen,
     CancelOpen,
@@ -46,9 +54,17 @@ pub enum Pending {
 }
 
 pub struct State {
+    pub history: Vec<UndoStep> = [],
+    pub batch: DragBatch = DragBatch {},
+    pub marks: Set<str> = Set.new<str>(),
+    pub anchor: Option<u64> = .None,
+    pub before_range: Vec<str> = [],
+    pub deleting: Vec<str> = [],
     pub dir: str,
+    pub start_dir: str,
     pub home: str,
     pub folder: Vec<Entry>,
+    pub branches: Map<str, Vec<Entry>>,
     pub tree: Vec<Entry>,
     pub tree_ready: bool,
     pub tree_hidden: bool,
@@ -96,9 +112,11 @@ pub struct State {
 
 pub fn State.blank(move dir: str, move home: str) -> State {
     State {
+        start_dir: dir.clone(),
         dir,
         home,
         folder: [],
+        branches: Map.new<str, Vec<Entry>>(),
         tree: [],
         tree_ready: false,
         tree_hidden: false,
@@ -119,6 +137,10 @@ pub fn State.blank(move dir: str, move home: str) -> State {
 }
 
 pub fn refresh(mut s: State) needs { std.sys.Fs } {
+    s.marks = Set.new<str>()
+    s.anchor = .None
+    s.branches = Map.new<str, Vec<Entry>>()
+    s.net.want_expand = ""
     s.request.generation += 1
     s.due = 0
     s.progress = ""
@@ -142,8 +164,7 @@ pub fn refresh(mut s: State) needs { std.sys.Fs } {
         },
     } {
         entries => {
-            s.folder = entries.clone()
-            s.entries = entries
+            s.folder = entries
         },
     }
     apply_view(mut s)
@@ -166,6 +187,8 @@ fn order_hits(mut s: State) {
 }
 
 pub fn apply_view(mut s: State) needs { std.sys.Fs } {
+    s.anchor = .None
+    s.marks = Set.new<str>()
     let query = s.search.text()
     s.request.generation += 1
     s.request.query = query.clone()
@@ -179,9 +202,7 @@ pub fn apply_view(mut s: State) needs { std.sys.Fs } {
     s.progress = ""
     if query.len() == 0 {
         if s.filter is .Content { s.filter = .All }
-        s.entries = s.folder.clone()
-        s.visible = visible_indices(s.entries, "", s.filter, s.show_hidden, s.sort_col, s.sort_desc)
-        s.table.clamp(s.visible.len(), s.view_rows)
+        browse_rows(mut s)
         return
     }
     s.table.selected = 0
@@ -226,7 +247,16 @@ fn pump_search(mut s: State, p: SearchPool) needs { std.sys.Clock } {
         }
     }
     if changed {
+        s.anchor = .None
         order_hits(mut s)
+        // A better search result may have pushed a checked path out of the list.
+        if s.marks.len() > 0 {
+            let kept = Set.new<str>()
+            for e in s.entries {
+                if s.marks.contains(e.path) { let _ = kept.insert(e.path.clone()) }
+            }
+            s.marks = kept
+        }
         if selected is .Some(old) {
             for i in 0..s.entries.len() {
                 if s.entries[i].path == old.path && s.entries[i].line == old.line {
@@ -293,11 +323,7 @@ fn clear_confirm(mut s: State) {
 pub fn open_selected(mut s: State) needs { std.sys.Fs } {
     let .Some(entry) = selected_entry(s) else { return }
     if entry.is_dir {
-        s.dir = entry.path.clone()
-        s.search.clear()
-        s.table = tui.kit.TableState.new()
-        clear_confirm(mut s)
-        refresh(mut s)
+        enter_dir(mut s, entry.path.clone())
         return
     }
     if on_remote(s) {
@@ -326,7 +352,12 @@ pub fn open_selected(mut s: State) needs { std.sys.Fs } {
 pub fn go_up(mut s: State) needs { std.sys.Fs } {
     let parent = parent_path(s.dir)
     if parent == s.dir { return }
-    s.dir = parent
+    enter_dir(mut s, move parent)
+}
+
+fn enter_dir(mut s: State, move dir: str) needs { std.sys.Fs } {
+    s.dir = dir
+    clear_confirm(mut s)
     s.search.clear()
     s.table = tui.kit.TableState.new()
     refresh(mut s)
@@ -396,21 +427,41 @@ fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: 
     let roomy = !can_peek || width >= 136
     if width >= 52 && roomy { hints.push(tui.kit.KeyHint { key: "type", label: "search" }) }
     if width >= 80 && ext == 0 && roomy { hints.push(tui.kit.KeyHint { key: "↑↓", label: "move" }) }
-    hints.push(tui.kit.KeyHint { key: "↵/→", label: "in" })
-    if width >= 60 { hints.push(tui.kit.KeyHint { key: "←/⌫", label: "up" }) }
+    hints.push(tui.kit.KeyHint { key: "↵", label: "open" })
+    if width >= 30 { hints.push(tui.kit.KeyHint { key: "g", label: "cd here" }) }
+    if width >= 30 { hints.push(tui.kit.KeyHint { key: "esc", label: "close" }) }
+    if width >= 60 { hints.push(tui.kit.KeyHint { key: "←→", label: "tree" }) }
     if can_peek { hints.push(tui.kit.KeyHint { key: peek_key.clone(), label: "preview" }) }
     if ext != 0 && width >= 70 && (!can_peek || width >= 122) { hints.push(tui.kit.KeyHint { key: external_hint(ext), label: "open in app" }) }
-    hints.push(tui.kit.KeyHint { key: "drag", label: "move item" })
+    hints.push(tui.kit.KeyHint { key: "⇧↑↓", label: "select" })
     if width >= 64 { hints.push(tui.kit.KeyHint { key: rename_hint(cmd_rename), label: "rename" }) }
-    if width >= 40 { hints.push(tui.kit.KeyHint { key: "g", label: "go here" }) }
-    if width >= (if can_peek { 96u16 } else { 70u16 }) { hints.push(tui.kit.KeyHint { key: "esc", label: "quit" }) }
     if width >= (if can_peek { 150u16 } else if ext != 0 { 110u16 } else { 92u16 }) { hints.push(tui.kit.KeyHint { key: "wheel", label: "scroll" }) }
     hints
 }
 
+fn draw_browse_hints(mut v: tui.View<Msg>, hints: Vec<tui.kit.KeyHint>, away: bool) {
+    if !away {
+        tui.kit.key_hints(mut v, "hints", hints)
+        return
+    }
+    let th = v.theme()
+    let accent: tui.Style = .{ foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+    let quiet: tui.Style = .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    v.row_keyed("hints", width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+        for i in 0..hints.len() {
+            v.rich { v =>
+                v.span(hints[i].key, accent)
+                v.span(" ", quiet)
+                v.span(hints[i].label, if hints[i].key == "g" { accent } else { quiet })
+            }
+        }
+    }
+}
+
 /// Shows the dragged item beside the pointer when Next is not drawing it.
 fn draw_drag_label(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
-    if s.token.len() > 0 || s.drag.src.len() == 0 || width < 16 || rows < 4 { return }
+    if s.drag.src.len() == 0 || width < 16 || rows < 4 { return }
+    if s.token.len() > 0 && s.drag.window_label { return }
     let th = v.theme()
     let verb = transfer_verb(s.drag.op)
     let icon_w: u64 = match s.icons {
@@ -420,20 +471,27 @@ fn draw_drag_label(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
     }
     let fixed = icon_w + verb.len() + 3
     let room = width.to_u64() - fixed
-    let name = ui.tokens.fit(terminal.sanitize(folder_name(s.drag.src, "")), if room > 32 { 32 } else { room }, .Middle)
-    let label = "${verb} ${name}"
-    let w = fixed + std.text.str_width(name)
+    let names = drag_lines(s.drag, rows.to_u64())
+    let w = fixed
+    for name in names { w = std.num.max(w, fixed + std.num.min(room, std.text.str_width(name))) }
+    w = std.num.min(w, fixed + 36)
+    let height = names.len()
     let x = if s.drag.col + 2 + w <= width.to_u64() { s.drag.col + 2 } else { width.to_u64() - w }
-    let y = if s.drag.row + 3 < rows.to_u64() { s.drag.row + 1 } else if s.drag.row > 0 { s.drag.row - 1 } else { 0 }
+    let y = if s.drag.row + height < rows.to_u64() { s.drag.row + 1 } else if s.drag.row >= height { s.drag.row - height } else { 0 }
     let bg = shade(th, s.peek.ground, 0x3A3F4B, th.text.foreground, 22)
     v.overlay("drag_label", tui.Overlay {
         anchor: .Absolute, offset_x: x.to_i16(), offset_y: y.to_i16(),
-        width: .fixed(w.to_u16()), height: .fixed(1), background: bg,
+        width: .fixed(w.to_u16()), height: .fixed(height.to_u16()), background: bg,
         backdrop: false, trap_focus: false,
     }) { mut v =>
-        v.row(width: .Fill, height: .fixed(1), padding: .x(1), background: bg) { mut v =>
-            draw_icon(mut v, s.drag.icon, s.icons)
-            v.text(label, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+        for i in 0..height {
+            v.row(width: .Fill, height: .fixed(1), padding: .x(1), background: bg) { mut v =>
+                if i == 0 {
+                    draw_icon(mut v, s.drag.icon, s.icons)
+                    v.text("${verb} ", foreground: th.title.foreground, bold: true)
+                } else { v.spacer(.fixed((fixed - 2).to_u16()), .fixed(1)) }
+                v.text(ui.tokens.fit(names[i], w - fixed, .Middle), width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+            }
         }
     }
 }
@@ -499,6 +557,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 let words = width >= (if on_remote(s) { 80u16 } else { 72u16 })
                 let gap = if width >= 32 { "  " } else { " " }
                 if width >= 48 { bar_button(mut v, "?", gap, th.text.foreground, .ShowHelp) }
+                if !on_remote(s) && width >= 96 { bar_button(mut v, "Terminal here", gap, th.text.foreground, .TerminalHere) }
                 if on_remote(s) && width >= 40 { bar_button(mut v, "Local", gap, th.text.foreground, .SplitLocal) }
                 bar_button(mut v, if words { "${right} Split right" } else { right }, gap, th.text.foreground, .SplitRight)
                 bar_button(mut v, if words { "${down} Split down" } else { down }, gap, th.text.foreground, .SplitDown)
@@ -526,6 +585,10 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
             }
         }
         v.row_keyed("filters", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.sunken) { mut v =>
+            if s.home.len() > 0 {
+                let house = if s.icons is .Nerd { std.text.from_scalar(0xF02DC) } else { "⌂" }
+                filter_button(mut v, "home", house, false, .GoHome)
+            }
             filter_button(mut v, "all", "All", s.filter is .All, .FilterAll)
             if searching {
                 filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
@@ -580,12 +643,19 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                         for row in bounds.0..bounds.1 {
                             let entry = s.entries[s.visible[row]]
                             let is_target = dragging && s.drag.target == .Some(row)
-                            let is_source = dragging && entry.path == s.drag.src && same_machine(s.drag.from, s.net.at)
-                            let selected = !dragging && row == s.table.selected
-                            let bg = if is_target { drop_bg } else { ui.tokens.PackedColor.default() }
+                            let is_source = dragging && (entry.path == s.drag.src || (!s.drag.remote && s.marks.contains(entry.path))) && same_machine(s.drag.from, s.net.at)
+                            let marked = s.marks.contains(entry.path)
+                            let selected = !dragging && (marked || row == s.table.selected)
+                            let bg = if is_target { drop_bg } else if marked { th.selected } else { ui.tokens.PackedColor.default() }
                             v.indexed(row) { mut v =>
                                 v.row_keyed("tr", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), selected: selected, background: bg) { mut v =>
                                     v.row(width: .Fill, height: .fixed(1)) { mut v =>
+                                        let indent = if searching { 0u16 } else { std.num.min(entry.depth * 2, lw.to_u64() / 3).to_u16() + 2 }
+                                        if !searching {
+                                            let mark = if !entry.is_dir { "  " } else if s.branches.contains(entry.path) { "▾ " } else { "▸ " }
+                                            let pad = " ".repeat(indent.to_u64() - 2)
+                                            v.text("${pad}${mark}", foreground: th.quiet.foreground)
+                                        }
                                         draw_icon(mut v, if is_target { open_folder_icon() } else { icon_for(entry) }, s.icons)
                                         if renaming && entry.path == s.renaming.path {
                                             let icon_w: u16 = match style {
@@ -594,7 +664,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                                                 .Off => 0,
                                             }
                                             // Leave a cell for the scrollbar.
-                                            let room: u16 = if lw > icon_w + 4 { lw - icon_w - 3 } else { 1 }
+                                            let room: u16 = if lw > indent + icon_w + 4 { lw - indent - icon_w - 3 } else { 1 }
                                             s.renaming.input.sync_scroll(room, 1)
                                             tui.text_input_themed(mut v, "rename", mut s.renaming.input, "New name", width: .Fill, height: .fixed(1), background: shade(th, s.peek.ground, 0x24405F, th.link.foreground, 28))
                                         } else if searching {
@@ -655,7 +725,16 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         } else {
             if s.notice.len() > 0 {
                 v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
-                    v.text_untrusted(s.notice, foreground: if s.notice_bad { th.danger.foreground } else { th.ok.foreground }, bold: true)
+                    v.text_untrusted(s.notice, width: .Fill, height: .fixed(1), foreground: if s.notice_bad { th.danger.foreground } else { th.ok.foreground }, bold: true)
+                    if s.history.len() > 0 { bar_button(mut v, "Undo", " ", th.text.foreground, .UndoFiles) }
+                }
+            } else if s.marks.len() > 0 || (selection_count(s) > 0 && s.error.len() == 0 && s.progress.len() == 0 && !searching) {
+                v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { mut v =>
+                    v.text("${selection_count(s)} selected", foreground: th.accent.foreground, bold: true)
+                    bar_button(mut v, "Copy name", "", th.text.foreground, .CopyNames)
+                    bar_button(mut v, "Copy path", "", th.text.foreground, .CopyPaths)
+                    bar_button(mut v, "Delete", "", th.danger.foreground, .DeleteFiles)
+                    if s.history.len() > 0 { bar_button(mut v, "Undo", "", th.text.foreground, .UndoFiles) }
                 }
             } else {
                 let left = if s.error.len() > 0 { s.error.clone() }
@@ -664,7 +743,14 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                     else { terminal.sanitize(shown_path(s)) }
                 tui.kit.status_bar(mut v, "status", left, if on_remote(s) { "over SSH" } else { "in this terminal" })
             }
-            if s.peek.resizing {
+            if s.marks.len() > 0 && !s.peek.resizing {
+                tui.kit.key_hints(mut v, "hints", [
+                    tui.kit.KeyHint { key: "drag", label: "move" },
+                    tui.kit.KeyHint { key: "alt+drag", label: "copy" },
+                    tui.kit.KeyHint { key: "F6", label: "keep" },
+                    tui.kit.KeyHint { key: "esc", label: "clear" },
+                ])
+            } else if s.peek.resizing {
                 tui.kit.key_hints(mut v, "hints", [
                     tui.kit.KeyHint { key: "drag", label: "resize preview" },
                     tui.kit.KeyHint { key: "double-click", label: "reset" },
@@ -678,11 +764,14 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 ])
             } else {
                 let peek_key = if peek_fits(s) { peek_hint(s.cmd_rename, s.search.text().len() > 0) } else { "" }
-                tui.kit.key_hints(mut v, "hints", browse_hints(width, s.ext_mod, peek_shown(s), s.cmd_rename, peek_key))
+                draw_browse_hints(mut v, browse_hints(width, s.ext_mod, peek_shown(s), s.cmd_rename, peek_key), s.dir != s.start_dir)
             }
         }
         draw_drag_label(s, mut v, width, rows)
         draw_ask(s, mut v)
+        if s.deleting.len() > 0 {
+            tui.kit.confirm_dialog(mut v, "delete", "Delete files?", delete_prompt(s), .DeleteYes, .DeleteNo, ok_label: "Delete")
+        }
         if s.clash.src.len() > 0 {
             let name = terminal.sanitize(folder_name(s.clash.src, ""))
             let dir = terminal.sanitize(folder_name(s.clash.dir, s.home))
@@ -725,9 +814,20 @@ pub fn on_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
 
 fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
     if msg is .Wake { return if s.pending is .Stay { .Redraw } else { .Quit } }
+    if s.deleting.len() > 0 {
+        if msg is .DeleteYes { confirm_delete(mut s) }
+        else if msg is .DeleteNo { s.deleting = [] }
+        return .Redraw
+    }
     // Clicking another control abandons the edit.
     if s.renaming.path.len() > 0 { end_rename(mut s) }
     match move msg {
+        .DeleteYes | .DeleteNo => .None,
+        .CopyNames => { copy_chosen(mut s, false); .Redraw },
+        .CopyPaths => { copy_chosen(mut s, true); .Redraw },
+        .TerminalHere => { terminal_here(mut s); .Redraw },
+        .DeleteFiles => { ask_delete(mut s); .Redraw },
+        .UndoFiles => { undo_last(mut s); .Redraw },
         .Wake => .None,
         .AskYes => { settle_ask(mut s, true); .Redraw },
         .AskNo => { settle_ask(mut s, false); .Redraw },
@@ -828,6 +928,14 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
             go_up(mut s)
             .Redraw
         },
+        .GoHome => {
+            if s.home.len() > 0 {
+                let home = s.home.clone()
+                s.filter = .All
+                enter_dir(mut s, move home)
+            }
+            .Redraw
+        },
         .GoHere => leave_view(mut s, true),
         .ConfirmOpen => accept_confirm(mut s),
         .PeekPrev => { let _ = turn_peek(mut s, false); .Redraw },
@@ -844,12 +952,20 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
 }
 
 pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    let previous = s.table.selected
     let act = handle_event(mut s, ev, rx)
+    if previous != s.table.selected && !range_key(ev) && s.drag.held.len() == 0 {
+        end_range(mut s)
+    }
     if !(act is .Quit) { follow_peek(mut s) }
     act
 }
 
 fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    if s.deleting.len() > 0 {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { s.deleting = [] }
+        return .Redraw
+    }
     if ev is .Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
@@ -921,6 +1037,7 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     }
     if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
         if net_escape(mut s) { return .Redraw }
+        if s.marks.len() > 0 { s.anchor = .None; s.marks = Set.new<str>(); return .Redraw }
         if s.search.text().len() > 0 {
             s.search.clear()
             apply_view(mut s)
@@ -933,6 +1050,29 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         return leave_view(mut s, false)
     }
     if tui.matches_chord(tui.chord(terminal.KEY_F1, 0), ev) { return show_help(mut s) }
+    if range_key(ev) {
+        extend_range(mut s, tui.matches_chord(tui.chord(terminal.KEY_DOWN, terminal.MOD_SHIFT), ev))
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 5, 0), ev) { toggle_mark(mut s); return .Redraw }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 6, 0), ev) { return on_msg(mut s, .CopyNames) }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 7, 0), ev) { return on_msg(mut s, .CopyPaths) }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 8, 0), ev) { return on_msg(mut s, .TerminalHere) }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 10, 0), ev) || (s.search.text().len() == 0 &&
+        (tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('z', terminal.MOD_SUPER), ev))) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .UndoFiles)
+    }
+    // The key labelled Delete on a Mac sends Backspace without Fn.
+    let backspace = tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev)
+    if s.search.text().len() == 0 && (backspace || tui.matches_chord(tui.chord(terminal.KEY_DELETE, 0), ev)) {
+        if backspace && std.os.target_os() != 1u8 {
+            go_up(mut s)
+            return .Redraw
+        }
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .DeleteFiles)
+    }
     if !on_remote(s) && tui.matches_chord(tui.chord(terminal.KEY_F1 + 2, 0), ev) { return on_msg(mut s, .ToggleContent) }
     if s.search.text().len() > 0 {
         if tui.matches_chord(tui.chord(terminal.KEY_F1 + 3, 0), ev) { return on_msg(mut s, .ToggleCase) }
@@ -949,6 +1089,10 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         return .Redraw
     }
     if peek_shown(s) {
+        if s.peek.focused {
+            if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) { scroll_peek(mut s, false, 1); return .Redraw }
+            if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) { scroll_peek(mut s, true, 1); return .Redraw }
+        }
         if tui.matches_chord(tui.chord(terminal.KEY_LEFT, terminal.MOD_SHIFT), ev) { nudge_split(mut s, false); return .Redraw }
         if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, terminal.MOD_SHIFT), ev) { nudge_split(mut s, true); return .Redraw }
         let step = std.num.max(s.peek.rows, 2) - 1
@@ -969,17 +1113,13 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         apply_view(mut s)
         return .Redraw
     }
-    if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) && s.search.text().len() == 0 {
-        go_up(mut s)
-        return .Redraw
-    }
     if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) {
-        go_up(mut s)
+        browse_left(mut s)
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
-        open_selected(mut s)
-        return if s.pending is .Open { .. } { .Quit } else { .Redraw }
+        browse_right(mut s)
+        return .Redraw
     }
     if ev is .Mouse { kind, button, col, row, mods, .. } {
         if over_peek(s, col.to_u64()) && s.drag.src.len() == 0 {

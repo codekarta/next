@@ -1,0 +1,200 @@
+namespace files
+
+test "shift selection grows, shrinks and preserves items kept with F6" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/w", "")
+        s.folder = [sample("a", false), sample("b", false), sample("c", false), sample("d", false)]
+        apply_view(mut s)
+        let app = tui.TestApp.new<Msg>(120, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert !app.contains("[ ]") && app.contains("1 selected")
+        assert chosen(s) == ["/w/a"]
+        send(mut s, press(terminal.KEY_END))
+        send(mut s, press(terminal.KEY_F1 + 5))
+        assert s.marks.contains("/w/d") && s.pending is .Stay
+        send(mut s, press(terminal.KEY_HOME))
+        assert selection_count(s) == 2 && chosen(s) == ["/w/d", "/w/a"]
+        let down = chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT)
+        route(mut app, mut s, down)
+        assert s.marks.len() == 3 && s.marks.contains("/w/a") && s.marks.contains("/w/b")
+        route(mut app, mut s, down)
+        assert s.marks.len() == 4
+        route(mut app, mut s, chord_ev(terminal.KEY_UP, terminal.MOD_SHIFT))
+        assert s.marks.len() == 3 && !s.marks.contains("/w/c")
+        send(mut s, press(terminal.KEY_ESCAPE))
+        assert s.marks.len() == 0
+        send(mut s, press(terminal.KEY_F1 + 5))
+        send(mut s, press(terminal.KEY_F1 + 6))
+        assert s.outbox == terminal.clip_seq("b")
+        s.outbox = ""
+        send(mut s, press(terminal.KEY_F1 + 7))
+        assert s.outbox == terminal.clip_seq("/w/b")
+        s.token = "abcd"
+        s.outbox = ""
+        send(mut s, press(terminal.KEY_F1 + 8))
+        assert s.outbox.contains("shell=1;path=2f77")
+    }
+}
+
+test "drag selected paths together, handle collisions and confirm file deletion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-group")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let box = std.path.join(root, "box")
+            std.sys.Fs.make_dir_all(box)?
+            let a = std.path.join(root, "a.txt")
+            let b = std.path.join(root, "b.txt")
+            std.sys.write_text(a, "one")?
+            std.sys.write_text(b, "two")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            send(mut s, press(terminal.KEY_DELETE))
+            assert s.deleting.len() == 0
+            send(mut s, press(terminal.KEY_DOWN))
+            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            assert s.marks.len() == 2
+            send(mut s, mouse(terminal.MOUSE_PRESS, 8, 7, 0))
+            send(mut s, mouse(terminal.MOUSE_DRAG, 8, 6, terminal.MOD_ALT))
+            assert drag_name(s.drag).contains("2 items")
+            send(mut s, mouse(terminal.MOUSE_RELEASE, 8, 6, terminal.MOD_ALT))
+            assert std.sys.Fs.read_text(std.path.join(box, "a.txt"))? == "one"
+            assert std.sys.Fs.read_text(std.path.join(box, "b.txt"))? == "two"
+            select_path(mut s, a)
+            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            drag_to(mut s, 7, 6, 0)
+            assert s.clash.src == a
+            settle_clash(mut s, true)
+            assert s.clash.src == b
+            settle_clash(mut s, false)
+            assert !path_taken(a) && path_taken(b)
+            let app = tui.TestApp.new<Msg>(110, 24)
+            select_path(mut s, b)
+            route(mut app, mut s, press(terminal.KEY_DELETE))
+            assert s.deleting.len() == 1 && path_taken(b)
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.deleting.len() == 0 && path_taken(b)
+            route(mut app, mut s, press(terminal.KEY_DELETE))
+            route(mut app, mut s, press(terminal.KEY_TAB))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert !path_taken(b) && path_taken(box)
+            true
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "a split receives a complete group and copies both names before deletion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-group-split")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let dest = std.path.join(root, "dest")
+            std.sys.Fs.make_dir_all(dest)?
+            let a = std.path.join(root, "one file")
+            let b = std.path.join(root, "two;files")
+            std.sys.write_text(a, "a")?
+            std.sys.write_text(b, "b")?
+            let s = State.blank(dest.clone(), "")
+            s.token = "abcd"
+            refresh(mut s)
+            let payload = hex_encode(drag_payload([a.clone(), b.clone()]))
+            let _ = wire(mut s, "abcd;drop;20;copy;${payload}")
+            assert s.visible.len() == 2 && s.notice.contains("2 of 2")
+            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            copy_chosen(mut s, false)
+            assert s.outbox.contains(terminal.clip_seq("one file\ntwo;files"))
+            ask_delete(mut s)
+            assert s.deleting.len() == 2
+            confirm_delete(mut s)
+            assert s.visible.len() == 0 && path_taken(a) && path_taken(b)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "remote deletion, rename and move can be undone in the same pane" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let server = local_sftp_server()
+        if server.len() > 0 {
+            let tmp = std.r#test.TempDir.with_prefix("files-delete-sftp")?
+            let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp)) ?? ""
+            let ok = try {
+                let path = std.path.join(root, "a")
+                std.sys.write_text(path, "test")?
+                let s = State.blank(root.clone(), "")
+                s.net.root = root.clone()
+                s.net.at = test_host("aaaaaaaa", "example", server)
+                let hub = Hub.new()
+                defer Hub.close(move hub)
+                refresh(mut s)
+                settle_net(mut s, hub)
+                ask_delete(mut s)
+                assert path_taken(path) && delete_prompt(s).contains("example")
+                confirm_delete(mut s)
+                settle_net(mut s, hub)
+                assert !path_taken(path) && s.visible.len() == 0
+                undo_last(mut s)
+                settle_net(mut s, hub)
+                assert path_taken(path) && s.visible.len() == 1 && s.history.len() == 0
+                start_rename(mut s)
+                s.renaming.input.set_text("renamed")
+                finish_rename(mut s)
+                settle_net(mut s, hub)
+                assert !path_taken(path) && s.history.len() == 1
+                undo_last(mut s)
+                settle_net(mut s, hub)
+                assert path_taken(path) && s.history.len() == 0
+                let dir = std.path.join(root, "box")
+                std.sys.Fs.make_dir_all(dir)?
+                let at = s.net.at.clone()
+                let result = remote_transfer(at, at, path, dir, .Move, false, root, hub.meter)
+                take_report(mut s, .Carried { from: at, src: path.clone(), dir, op: .Move, result })
+                settle_net(mut s, hub)
+                assert !path_taken(path) && s.history.len() == 1
+                undo_last(mut s)
+                settle_net(mut s, hub)
+                assert path_taken(path) && s.history.len() == 0
+                true
+            } catch { std.sys.IoError { .. } => false }
+            std.r#test.TempDir.close(move tmp)?
+            assert ok
+        }
+    }
+}
+
+test "a drag lists five names and counts only the extras" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/w", "")
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            s.folder.push(sample(name, name == "a"))
+        }
+        apply_view(mut s)
+        let down = chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT)
+        for _ in 0..4 { send(mut s, down) }
+        assert selection_count(s) == 5
+        assert drag_lines(Drag { paths: chosen(s) }, 24) == ["a", "b", "c", "d", "e"]
+        for _ in 0..3 { send(mut s, down) }
+        // An older window sets a token but only handles single-file drags.
+        s.token = "abcd"
+        send(mut s, mouse(terminal.MOUSE_PRESS, 2, 7, 0))
+        send(mut s, mouse(terminal.MOUSE_DRAG, 7, 8, 0))
+        assert s.outbox.contains("op=drag-group;") && !s.drag.window_label
+        assert drag_lines(s.drag, 24) == ["a", "b", "c", "d", "e", "+3 more"]
+        let app = tui.TestApp.new<Msg>(120, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("+3 more")
+        let _ = wire(mut s, "abcd;group-label")
+        assert s.drag.window_label
+        app.draw { mut v => draw(mut s, mut v) }
+        assert !app.contains("+3 more")
+        send(mut s, press(terminal.KEY_ESCAPE))
+        let _ = wire(mut s, "abcd;group-label")
+        assert !s.drag.window_label
+        send(mut s, press(terminal.KEY_DOWN))
+        assert chosen(s) == ["/w/c"]
+    }
+}

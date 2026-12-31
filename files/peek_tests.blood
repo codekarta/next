@@ -89,6 +89,16 @@ fn shown_state() -> State {
     s
 }
 
+test "navigation skips the preview delay only for images" {
+    let s = shown_state()
+    for name in ["photo.PNG", "other.jpg", "report.pdf"] {
+        s.entries = [sample(name, false)]
+        follow_peek(mut s)
+        assert s.peek.wanted && s.peek.path.ends_with(name)
+        assert s.peek.delay == (name == "report.pdf")
+    }
+}
+
 test "previews scroll, turn pages, and release images" {
     provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
         let s = shown_state()

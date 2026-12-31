@@ -9,7 +9,7 @@ pub fn allowed_op(from: Session, to: Session, op: Transfer) -> Transfer {
 
 @derive(std.Eq)
 pub enum Moved {
-    Done { dest: str },
+    Done { dest: str, moved_attrs: Option<Attrs> },
     Clash,
     Failed { reason: str },
 }
@@ -185,14 +185,14 @@ fn move_within(s: Session, mut c: Sftp, src: str, dir: str, op: Transfer, keep_b
     }
     if op is .Move {
         c.rename(src, dest)?
-        return .Done { dest }
+        return .Done { dest, moved_attrs: .Some(a) }
     }
     let tmp = std.path.join(dir, temp_name())
     errdefer c.discard(tmp, 0)
     let _ = remote_run(s, "cp -RPp ${sh_quote(src)} ${sh_quote(tmp)}", 1_000_000, m)?
     m.check()?
     c.rename(tmp, dest)?
-    .Done { dest }
+    .Done { dest, moved_attrs: .None }
 }
 
 fn send_up(mut c: Sftp, src: str, dir: str, keep_both: bool, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
@@ -205,7 +205,7 @@ fn send_up(mut c: Sftp, src: str, dir: str, keep_both: bool, m: Meter) -> Moved 
         if dest.len() == 0 { return .Failed { reason: "No free name in this folder" } }
     }
     send_into(mut c, src, dir, dest, m)?
-    .Done { dest }
+    .Done { dest, moved_attrs: .None }
 }
 
 fn fetch_down(mut c: Sftp, src: str, dir: str, keep_both: bool, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
@@ -218,7 +218,7 @@ fn fetch_down(mut c: Sftp, src: str, dir: str, keep_both: bool, m: Meter) -> Mov
         if dest.len() == 0 { return .Failed { reason: "No free name in this folder" } }
     }
     fetch_into(mut c, src, dir, dest, m)?
-    .Done { dest }
+    .Done { dest, moved_attrs: .None }
 }
 
 fn relay(from: Session, to: Session, src: str, dir: str, keep_both: bool, scratch: str, m: Meter) -> Moved needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {

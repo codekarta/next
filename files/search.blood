@@ -28,6 +28,7 @@ fn Search.read_contents(q: Search) -> bool {
 pub struct NameMatcher {
     query: str,
     needle: str,
+    terms: Vec<str> = [],
     sensitive: bool,
     fuzzy: fuzzy.Matcher,
     glob: Option<walk.Glob> = .None,
@@ -49,7 +50,9 @@ fn NameMatcher.new(query: str, sensitive: bool) -> NameMatcher {
                 m.regex = .Some(re)
             }
         },
-        .Fuzzy => (),
+        .Fuzzy => {
+            if !query.contains("/") { m.terms = std.text.split_whitespace(m.needle) }
+        },
     }
     m
 }
@@ -74,6 +77,16 @@ fn NameMatcher.rank(mut m: NameMatcher, e: Entry) -> Option<u64> {
         return .Some(base + 2)
     }
     if name.contains(m.needle) { return .Some(if nested { 7 } else { 4 }) }
+    if m.terms.len() > 1 {
+        let all_found = true
+        for term in m.terms {
+            if !name.contains(term) {
+                all_found = false
+                break
+            }
+        }
+        if all_found { return .Some(if nested { 7 } else { 4 }) }
+    }
     if m.fuzzy.score_only(m.query, target) is .Some(_) { return .Some(8) }
     // Also allow a missing letter in the filename (config → confg.json).
     if m.needle.len() >= 5 && !m.query.contains("/") {

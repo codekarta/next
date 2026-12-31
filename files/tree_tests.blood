@@ -1,0 +1,108 @@
+namespace files
+
+test "arrows expand and collapse nested folders without changing the root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-tree")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let outer = std.path.join(root, "outer")
+            let inner = std.path.join(outer, "inner")
+            std.sys.Fs.make_dir_all(inner)?
+            std.sys.write_text(std.path.join(inner, "note.txt"), "hello")?
+            std.sys.write_text(std.path.join(inner, ".hidden"), "hidden")?
+            let s = peek_state(root)
+            let app = tui.TestApp.new<Msg>(120, 24)
+            let right = press(terminal.KEY_RIGHT)
+            let left = press(terminal.KEY_LEFT)
+            route(mut app, mut s, right)
+            assert s.dir == root && s.visible.len() == 2 && s.table.selected == 0
+            route(mut app, mut s, right)
+            assert s.table.selected == 1
+            route(mut app, mut s, right)
+            assert s.visible.len() == 3 && s.entries[s.visible[2]].depth == 2
+            s.filter = .Folders
+            apply_view(mut s)
+            assert s.visible.len() == 2
+            s.filter = .All
+            let _ = s.search.insert("outer")
+            apply_view(mut s)
+            assert s.visible.len() == 1
+            send(mut s, right)
+            assert s.dir == root && s.search.text() == "outer"
+            send(mut s, press(terminal.KEY_ESCAPE))
+            assert s.visible.len() == 3
+            route(mut app, mut s, right)
+            route(mut app, mut s, right)
+            route(mut app, mut s, right)
+            assert peek_shown(s) && s.pending is .Stay
+            route(mut app, mut s, left)
+            assert !peek_shown(s) && s.table.selected == 2
+            route(mut app, mut s, left)
+            assert s.table.selected == 1
+            route(mut app, mut s, left)
+            assert s.visible.len() == 2 && s.table.selected == 1
+            route(mut app, mut s, left)
+            route(mut app, mut s, left)
+            assert s.visible.len() == 1 && s.dir == root
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.dir == outer
+            route(mut app, mut s, left)
+            assert s.dir == root
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "right previews files, follows selection and focuses scrolling on a second press" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        close_peek(mut s)
+        s.entries.push(sample("b.txt", false))
+        s.visible.push(1)
+        send(mut s, press(terminal.KEY_RIGHT))
+        assert peek_shown(s) && !s.peek.focused
+        send(mut s, press(terminal.KEY_DOWN))
+        assert s.peek.path == "/w/b.txt"
+        feed(mut s, "text 0 1 \n${std.text.repeat("line\n", 40)}")
+        send(mut s, press(terminal.KEY_RIGHT))
+        send(mut s, press(terminal.KEY_DOWN))
+        assert s.peek.focused && s.peek.top == 1
+        send(mut s, press(terminal.KEY_LEFT))
+        assert !peek_shown(s) && !s.peek.focused && s.dir == "/w"
+        size_peek(mut s, 80)
+        send(mut s, press(terminal.KEY_RIGHT))
+        assert !peek_shown(s) && s.notice.contains("90 columns") && s.pending is .Stay
+    }
+}
+
+test "SFTP expands only the selected folder and keeps the remote root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let server = local_sftp_server()
+        if server.len() > 0 {
+            let tmp = std.r#test.TempDir.with_prefix("files-tree-sftp")?
+            let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp)) ?? ""
+            let ok = try {
+                let outer = std.path.join(root, "outer")
+                std.sys.Fs.make_dir_all(std.path.join(outer, "inner"))?
+                let s = State.blank(root.clone(), "")
+                s.net.root = root.clone()
+                s.net.at = test_host("aaaaaaaa", "example", server)
+                let hub = Hub.new()
+                defer Hub.close(move hub)
+                refresh(mut s)
+                settle_net(mut s, hub)
+                send(mut s, press(terminal.KEY_RIGHT))
+                assert s.net.want_expand == outer && !s.net.want_list
+                settle_net(mut s, hub)
+                assert s.dir == root && s.visible.len() == 2 && s.entries[1].name == "inner"
+                send(mut s, press(terminal.KEY_LEFT))
+                assert s.visible.len() == 1 && s.dir == root
+                true
+            } catch { std.sys.IoError { .. } => false }
+            std.r#test.TempDir.close(move tmp)?
+            assert ok
+        }
+    }
+}

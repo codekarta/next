@@ -16,6 +16,8 @@ test "browser chrome shows search and filters" {
         assert app.contains("PDF")
         assert app.contains("Sheet")
         assert app.contains("Hidden off")
+        assert app.contains("g cd here")
+        assert app.contains("esc close")
         assert app.contains("Name")
     }
 }
@@ -174,6 +176,24 @@ fn route(mut app: tui.TestApp<Msg>, mut s: State, ev: terminal.Event) needs { st
         let _ = on_msg(mut s, move msg)
     } else {
         let _ = on_event(mut s, ev, [])
+    }
+}
+
+test "Home clears search and filters without changing the starting directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-home")?
+        let home = std.r#test.TempDir.path(tmp)
+        let start = std.path.join(home, "work")
+        let s = State.blank(start.clone(), home.clone())
+        s.filter = .Files
+        let _ = s.search.insert("report")
+        let app = tui.TestApp.new<Msg>(100, 24)
+        route(mut app, mut s, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 2, row: 4, mods: 0 })
+        assert s.dir == home && s.start_dir == start
+        assert s.filter is .All && s.search.text().len() == 0
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("g cd here")
+        std.r#test.TempDir.close(move tmp)?
     }
 }
 

@@ -179,7 +179,7 @@ fn exercise_sftp(root: str, server: str) needs { std.sys.Fs, std.sys.Process, st
     assert (st.mode & 0o777) == 0o640 && secs_of(st.modified.ns) == 1_600_000_000
     assert std.sys.Fs.read_link(std.path.join(up, "tree/link"))? == "in/it's big.txt"
     assert remote_transfer(here, one, tree, up, .Copy, false, root, m) is .Clash
-    assert remote_transfer(here, one, tree, up, .Copy, true, root, m) == Moved.Done { dest: std.path.join(up, "tree 2") }
+    assert remote_transfer(here, one, tree, up, .Copy, true, root, m) == Moved.Done { dest: std.path.join(up, "tree 2"), moved_attrs: .None }
 
     // Download.
     assert remote_transfer(one, here, std.path.join(up, "tree 2"), down, .Move, false, root, m) is .Done { .. }

@@ -1,0 +1,82 @@
+namespace files
+
+// Keep search's folder snapshot flat. Sort and filter siblings independently.
+fn append_level(s: State, items: Vec<Entry>, depth: u64, mut rows: Vec<Entry>) {
+    let order = visible_indices(items, "", s.filter, s.show_hidden, s.sort_col, s.sort_desc)
+    for i in order {
+        let item = items[i].clone()
+        item.depth = depth
+        rows.push(move item)
+        if items[i].is_dir && s.branches.get_view(items[i].path) is .Some(children) {
+            append_level(s, children, depth + 1, mut rows)
+        }
+    }
+}
+
+fn browse_rows(mut s: State) {
+    let rows = Vec.with_capacity<Entry>(s.folder.len())
+    append_level(s, s.folder, 0, mut rows)
+    s.entries = rows
+    s.visible = []
+    for i in 0..s.entries.len() { s.visible.push(i) }
+    s.table.clamp(s.visible.len(), s.view_rows)
+}
+
+fn expand_folder(mut s: State, move path: str, move children: Vec<Entry>) {
+    s.branches.insert(move path, move children)
+    browse_rows(mut s)
+}
+
+fn browse_right(mut s: State) needs { std.sys.Fs } {
+    let .Some(item) = selected_entry(s) else { return }
+    if !item.is_dir {
+        if peek_shown(s) { s.peek.focused = true }
+        else if s.peek.loader.len() == 0 { say(mut s, "Preview unavailable", true) }
+        else { toggle_peek(mut s) }
+        return
+    }
+    if s.search.text().len() > 0 {
+        say(mut s, "Press Enter to open this search result", false)
+        return
+    }
+    if s.branches.contains(item.path) {
+        let next = s.table.selected + 1
+        if next < s.visible.len() && s.entries[s.visible[next]].depth > item.depth {
+            s.table.select(next, s.visible.len(), s.view_rows)
+        }
+        return
+    }
+    if on_remote(s) {
+        s.net.want_expand = item.path.clone()
+        return
+    }
+    match try load_dir(item.path) {
+        .Ok(children) => expand_folder(mut s, item.path.clone(), move children),
+        .Err(_) => say(mut s, "Cannot read this folder", true),
+    }
+}
+
+fn collapse_folder(mut s: State, path: str) {
+    let .Some(children) = s.branches.remove(path) else { return }
+    for child in children {
+        if child.is_dir { collapse_folder(mut s, child.path) }
+    }
+}
+
+fn browse_left(mut s: State) needs { std.sys.Fs } {
+    if peek_shown(s) { close_peek(mut s); return }
+    if s.search.text().len() == 0 && selected_entry(s) is .Some(item) {
+        if s.branches.contains(item.path) {
+            s.anchor = .None
+            s.marks = Set.new<str>()
+            collapse_folder(mut s, item.path)
+            browse_rows(mut s)
+            return
+        }
+        if item.depth > 0 {
+            select_path(mut s, parent_path(item.path))
+            return
+        }
+    }
+    go_up(mut s)
+}

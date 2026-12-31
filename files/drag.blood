@@ -4,12 +4,13 @@ namespace files
 //
 // `files` tells Next about a drag with `OSC 3008 ; start=next-files ; op=... ST`.
 // Next answers inside a bracketed paste that starts with this process's token:
-//   <token>;over;<row>;<op>;<hex path>[;<ssh session>]
-//   <token>;drop;<row>;<op>;<hex path>[;<ssh session>]
+//   <token>;over;<row>;<op>;<hex NUL-separated paths>[;<ssh session>]
+//   <token>;drop;<row>;<op>;<hex NUL-separated paths>[;<ssh session>]
 //   <token>;show;<hex path>;<can cd> | <token>;cancd;<can cd>   (SSH files mode)
 //   <token>;rename            (Cmd+R on macOS)
 //   <token>;ext;<row>;<col>   (Cmd-click, which mouse reports cannot carry)
 //   <token>;ext               (Cmd+Enter on macOS)
+//   <token>;group-label       (Next took over the multi-item pointer label)
 //   <token>;away | <token>;leave | <token>;end | <token>;refresh | <token>;quit
 // Next draws the dragged item beside the pointer. Other terminals get that label from `draw`.
 
@@ -17,6 +18,8 @@ const LIST_TOP: u64 = 6
 const MAX_WIRE_PATH: u64 = 4096
 
 pub struct Drag {
+    pub paths: Vec<str> = [],
+    pub window_label: bool = false,
     /// Item under the held mouse button in this view.
     pub held: str = "",
     pub held_col: u64 = 0,
@@ -83,7 +86,10 @@ pub fn wire_drag(path: str, icon: Icon, style: IconStyle) -> str {
         .Emoji => icon.emoji,
         .Off => 0,
     }
-    wire_message("op=drag;path=${hex_encode(path)};icon=${std.text.fmt_hex_u64(glyph.to_u64(), 6)};color=${std.text.fmt_hex_u64(icon.color.to_u64(), 6)}")
+    // Older windows interpret the entire payload as one path. They ignore
+    // drag-group, leaving Files in charge of drawing the list in this pane.
+    let op = if path.contains("\x00") { "drag-group" } else { "drag" }
+    wire_message("op=${op};path=${hex_encode(path)};icon=${std.text.fmt_hex_u64(glyph.to_u64(), 6)};color=${std.text.fmt_hex_u64(icon.color.to_u64(), 6)}")
 }
 
 /// Asks Next for a new split that opens `files` in the current folder.
@@ -160,6 +166,43 @@ fn end_drag(mut s: State) {
     s.drag = Drag {}
 }
 
+fn drag_lines(d: Drag, rows: u64) -> Vec<str> {
+    if d.paths.len() == 0 { return [terminal.sanitize(folder_name(d.src, ""))] }
+    let names = Vec.new<str>()
+    let count = std.num.min(std.num.min(5, rows - 1), d.paths.len())
+    for i in 0..count { names.push(terminal.sanitize(folder_name(d.paths[i], ""))) }
+    if count < d.paths.len() { names.push("+${d.paths.len() - count} more") }
+    names
+}
+
+fn drag_name(d: Drag) -> str {
+    let first = folder_name(d.src, "")
+    if d.paths.len() < 2 { return first }
+    "${d.paths.len()} items · ${first} +${d.paths.len() - 1}"
+}
+
+// NUL cannot occur in a filesystem path. Hex encoding keeps the OSC payload printable.
+fn drag_payload(paths: Vec<str>) -> str {
+    let out = ""
+    for path in paths {
+        if out.len() > 0 { out.push("\x00") }
+        out.push(path)
+    }
+    out
+}
+
+fn drag_paths(s: State) -> Vec<str> {
+    if !s.marks.contains(s.drag.held) { return [s.drag.held.clone()] }
+    let paths = Vec.new<str>()
+    for path in s.marks.items_view() {
+        // A folder already carries everything below it.
+        let parent = parent_path(path)
+        while parent != parent_path(parent) && !s.marks.contains(parent) { parent = parent_path(parent) }
+        if !s.marks.contains(parent) { paths.push(path.clone()) }
+    }
+    paths
+}
+
 fn cancel_drag(mut s: State) {
     if s.drag.src.len() > 0 && !s.drag.remote { send_wire(mut s, "op=cancel") }
     end_drag(mut s)
@@ -186,6 +229,7 @@ fn select_path(mut s: State, path: str) {
 fn finish_transfer(mut s: State, src: str, dir: str, op: Transfer, keep_both: bool) needs { std.sys.Fs } {
     match transfer(src, dir, op, keep_both) {
         .Done { dest } => {
+            if op is .Move { remember_move(mut s, local_change(src, dest)) }
             reload(mut s)
             select_path(mut s, dest)
             let name = folder_name(dest, "")
@@ -208,12 +252,27 @@ fn drop_here(mut s: State) needs { std.sys.Fs } {
     let problem = s.drag.problem.clone()
     let remote = s.drag.remote
     let from = s.drag.from.clone()
+    let paths = std.mem.replace(mut s.drag.paths, [])
     end_drag(mut s)
     if dest.len() == 0 {
         if remote {
             s.notice = problem
             s.notice_bad = true
         }
+        return
+    }
+    if s.batch.paths.len() > 0 || !(s.net.working is .Idle) || !(s.net.work is .Idle) {
+        say(mut s, "Wait for the current transfer to finish", true)
+        return
+    }
+    if paths.len() > 1 {
+        for path in paths {
+            let why = if on_remote(s) || from.is_remote() { cached_problem(path, dest, same_machine(from, s.net.at)) }
+                else { transfer_problem(path, dest) }
+            if why.len() > 0 { say(mut s, "${folder_name(path, "")}: ${why}", true); return }
+        }
+        s.batch = DragBatch { paths, dir: dest, op, from }
+        continue_batch(mut s, false)
         return
     }
     if on_remote(s) || from.is_remote() {
@@ -231,6 +290,10 @@ fn drop_here(mut s: State) needs { std.sys.Fs } {
 fn settle_clash(mut s: State, keep_both: bool) needs { std.sys.Fs } {
     let c = s.clash.clone()
     s.clash = Clash {}
+    if s.batch.paths.len() > 0 {
+        if keep_both { continue_batch(mut s, true) } else { finish_batch(mut s, "Cancelled") }
+        return
+    }
     if !keep_both || c.src.len() == 0 { return }
     if on_remote(s) || c.from.is_remote() {
         queue_carry(mut s, c.from, c.src, c.dir, c.op, true)
@@ -257,8 +320,14 @@ fn on_mouse(mut s: State, kind: u8, button: u8, col: u64, row: u64, mods: u8) ->
         s.peek.edge_clicked = false
         if over_peek(s, col) { return idle }
         let .Some(i) = list_row_at(s, row) else { return idle }
-        s.table.select(i, s.visible.len(), s.view_rows)
         s.drag.held = entry_at(s, i).path
+        if i != s.table.selected && !s.marks.contains(s.drag.held) {
+            s.anchor = .None
+            s.marks = Set.new<str>()
+        } else if s.marks.len() > 0 && selected_entry(s) is .Some(current) {
+            let _ = s.marks.insert(current.path.clone())
+        }
+        s.table.select(i, s.visible.len(), s.view_rows)
         s.drag.held_col = col
         s.drag.held_row = row
         s.drag.held_ext = s.ext_mod != 0 && (mods & s.ext_mod) != 0
@@ -270,7 +339,9 @@ fn on_mouse(mut s: State, kind: u8, button: u8, col: u64, row: u64, mods: u8) ->
             let dx = if col > s.drag.held_col { col - s.drag.held_col } else { s.drag.held_col - col }
             // A small sideways slip is still a click.
             if row == s.drag.held_row && dx < 3 { return .None }
-            s.drag.src = s.drag.held.clone()
+            s.drag.paths = drag_paths(s)
+            if s.drag.paths.len() == 0 { end_drag(mut s); return .Redraw }
+            s.drag.src = s.drag.paths[0].clone()
             s.drag.from = s.net.at.clone()
             for entry in s.entries {
                 if entry.path == s.drag.src {
@@ -278,8 +349,10 @@ fn on_mouse(mut s: State, kind: u8, button: u8, col: u64, row: u64, mods: u8) ->
                     break
                 }
             }
-            if s.token.len() > 0 && s.drag.src.len() <= MAX_WIRE_PATH {
-                s.outbox.push(wire_drag(s.drag.src, s.drag.icon, s.icons))
+            let payload = drag_payload(s.drag.paths)
+            if s.token.len() > 0 && payload.len() <= MAX_WIRE_PATH {
+                s.drag.window_label = s.drag.paths.len() == 1
+                s.outbox.push(wire_drag(payload, s.drag.icon, s.icons))
             }
         }
         s.drag.away = false
@@ -330,6 +403,9 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
     if parts.len() < 2 { return true }
     let busy = s.confirm_path.len() > 0 || s.clash.src.len() > 0 || s.renaming.path.len() > 0 || !(s.net.ask is .None)
     match parts[1] {
+        "group-label" => {
+            if !s.drag.remote && s.drag.paths.len() > 1 { s.drag.window_label = true }
+        },
         "refresh" => {
             if s.renaming.path.len() > 0 && on_remote(s) {
                 reload(mut s)
@@ -360,6 +436,13 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
         "rename" => {
             if !busy && s.cmd_rename { start_rename(mut s) }
         },
+        "undo" => {
+            if s.cmd_rename {
+                let key = terminal.Event.Key { code: 'z', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+                if s.renaming.path.len() > 0 { let _ = rename_key(mut s, key) }
+                else if !busy { let _ = on_input(mut s, key) }
+            }
+        },
         "ext" => {
             if !busy && parts.len() == 2 && s.ext_mod == terminal.MOD_SUPER && s.drag.src.len() == 0 {
                 s.notice = ""
@@ -380,11 +463,13 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
         "over" | "drop" => {
             if busy || (parts.len() != 5 && parts.len() != 6) { return true }
             let row = std.num.parse_u64(parts[2]) ?? 0
-            let src = hex_decode(parts[4])
-            if src.len() == 0 { return true }
+            let paths = hex_decode(parts[4]).split("\x00")
+            if paths.len() == 0 { return true }
+            for path in paths { if !std.path.is_abs(path) { return true } }
+            let src = paths[0].clone()
             let id = if parts.len() == 6 { parts[5].clone() } else { "" }
             end_resize(mut s)
-            if !s.drag.remote || s.drag.src != src || s.drag.from.id != id {
+            if !s.drag.remote || s.drag.paths != paths || s.drag.from.id != id {
                 end_drag(mut s)
                 if id.len() > 0 {
                     // Never mistake a remote path for a local one.
@@ -393,7 +478,9 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
                     s.drag.from = from
                 }
                 s.drag.src = src
+                s.drag.paths = paths
                 s.drag.remote = true
+                s.drag.window_label = true
             }
             s.drag.op = allowed_op(s.drag.from, s.net.at, if parts[3] == "copy" { .Copy } else { .Move })
             aim(mut s, 0, row)
@@ -405,9 +492,60 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
 }
 
 fn drag_status(s: State) -> str {
-    let name = folder_name(s.drag.src, "")
+    let name = drag_name(s.drag)
+    if s.token.len() > 0 && drag_payload(s.drag.paths).len() > MAX_WIRE_PATH { return "${name} · too large for another split" }
     let verb = transfer_verb(s.drag.op)
     if s.drag.away { return "${name}: release in another split" }
+    if s.drag.paths.len() > 1 && !s.drag.window_label && s.drag.dest.len() == 0 {
+        return "${verb} ${name}: drop on a folder in this pane"
+    }
     if s.drag.dest.len() == 0 { return "${verb} ${name}: ${s.drag.problem}" }
     "${verb} ${name} to ${folder_name(s.drag.dest, s.home)}"
+}
+
+// A group pauses for each name clash. Remote work resumes from take_report.
+pub struct DragBatch {
+    pub changes: Vec<Change> = [],
+    pub paths: Vec<str> = [],
+    pub done: u64 = 0,
+    pub dir: str = "",
+    pub op: Transfer = .Move,
+    pub from: Session = Session {},
+}
+
+fn finish_batch(mut s: State, reason: str) needs { std.sys.Fs } {
+    let b = std.mem.replace(mut s.batch, DragBatch {})
+    if b.changes.len() > 0 { s.history.push(UndoStep { action: "move", items: b.changes }) }
+    let text = "${transfer_done(b.op)} ${b.done} of ${b.paths.len()} items"
+    if reason.len() > 0 { text.push(" · ${reason}") }
+    reload(mut s)
+    note_after(mut s, "", move text, reason.len() > 0)
+    send_wire(mut s, "op=changed")
+}
+
+fn continue_batch(mut s: State, keep: bool) needs { std.sys.Fs } {
+    let numbered = keep
+    while s.batch.done < s.batch.paths.len() {
+        let src = s.batch.paths[s.batch.done].clone()
+        let dir = s.batch.dir.clone()
+        let op = s.batch.op
+        if on_remote(s) || s.batch.from.is_remote() {
+            let from = s.batch.from.clone()
+            queue_carry(mut s, from, src, dir, op, numbered)
+            return
+        }
+        if !numbered && transfer_conflicts(src, dir) {
+            s.clash = Clash { src, dir, op }
+            return
+        }
+        match transfer(src, dir, op, numbered) {
+            .Done { dest } => {
+                if op is .Move { remember_move(mut s, local_change(src, dest)) }
+                s.batch.done += 1
+            },
+            .Failed { reason } => { finish_batch(mut s, reason); return },
+        }
+        numbered = false
+    }
+    finish_batch(mut s, "")
 }

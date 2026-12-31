@@ -1,0 +1,95 @@
+namespace files
+
+test "undo grouped moves with numbered names and renames in reverse order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-undo")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let dir = std.path.join(root, "box")
+            std.sys.Fs.make_dir_all(dir)?
+            let a = std.path.join(root, "a.txt")
+            let b = std.path.join(root, "b.txt")
+            let taken = std.path.join(dir, "a.txt")
+            std.sys.write_text(a, "one")?
+            std.sys.write_text(b, "two")?
+            std.sys.write_text(taken, "original")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            select_path(mut s, a)
+            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            drag_to(mut s, 7, 6, 0)
+            settle_clash(mut s, true)
+            assert s.history.len() == 1 && !path_taken(a) && !path_taken(b)
+            assert path_taken(std.path.join(dir, "a 2.txt"))
+            start_rename(mut s)
+            s.renaming.input.set_text("newbox")
+            finish_rename(mut s)
+            assert !path_taken(dir) && s.history.len() == 2
+            open_selected(mut s)
+            assert s.dir == std.path.join(root, "newbox")
+            s.token = "abcd"
+            s.cmd_rename = true
+            let _ = wire(mut s, "abcd;undo")
+            assert path_taken(dir) && s.history.len() == 1
+            assert s.dir == dir && s.error.len() == 0
+            send(mut s, chord_ev('z', terminal.MOD_CTRL))
+            assert s.history.len() == 0
+            assert std.sys.Fs.read_text(taken)? == "original"
+            assert std.sys.Fs.read_text(a)? == "one" && std.sys.Fs.read_text(b)? == "two"
+            assert !path_taken(std.path.join(dir, "a 2.txt"))
+            true
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "platform delete keys prompt and undo can retry after a name conflict" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-undo-delete")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let dir = std.path.join(root, "box")
+            std.sys.Fs.make_dir_all(dir)?
+            let a = std.path.join(dir, "a")
+            let b = std.path.join(dir, "b")
+            std.sys.write_text(a, "one")?
+            std.sys.write_text(b, "two")?
+            let s = State.blank(dir.clone(), "")
+            refresh(mut s)
+            send(mut s, press('a'))
+            send(mut s, press(terminal.KEY_BACKSPACE))
+            assert s.search.text() == "" && s.deleting.len() == 0 && s.dir == dir
+            send(mut s, press(terminal.KEY_BACKSPACE))
+            if std.os.target_os() == 1u8 {
+                assert s.dir == dir && s.deleting == [a.clone()] && path_taken(a)
+                send(mut s, press(terminal.KEY_ESCAPE))
+                assert s.deleting.len() == 0 && path_taken(a)
+                send(mut s, press(terminal.KEY_LEFT))
+            }
+            assert s.dir == root && s.deleting.len() == 0
+            send(mut s, press(terminal.KEY_ENTER))
+            send(mut s, press(terminal.KEY_F1 + 9))
+            assert s.dir == dir && s.deleting.len() == 0
+            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            send(mut s, press(terminal.KEY_DELETE))
+            assert s.deleting.len() == 2 && path_taken(a)
+            let _ = on_msg(mut s, .DeleteYes)
+            assert !path_taken(a) && !path_taken(b) && s.history.len() == 1
+            let app = tui.TestApp.new<Msg>(110, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Undo")
+            std.sys.write_text(a, "unrelated")?
+            send(mut s, press(terminal.KEY_F1 + 10))
+            assert s.notice_bad && s.history.len() == 1
+            assert std.sys.Fs.read_text(a)? == "unrelated" && std.sys.Fs.read_text(b)? == "two"
+            std.sys.Fs.remove(a)?
+            let _ = on_msg(mut s, .UndoFiles)
+            assert std.sys.Fs.read_text(a)? == "one" && s.history.len() == 0
+            assert std.sys.Fs.list(dir)?.len() == 2
+            true
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

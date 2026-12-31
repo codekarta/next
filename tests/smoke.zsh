@@ -56,6 +56,33 @@ LBUFFER='cd nested'
 RBUFFER=''
 _suggest
 [[ $POSTDISPLAY == / && $_candidate == nested ]]
+(
+  export HOME="$tmp/home space"
+  mkdir -p "$HOME/Projects"
+  touch "$HOME/Projects/My notes.txt" "$HOME/Profile"
+  LBUFFER='cd ~'
+  _suggest
+  [[ $POSTDISPLAY == / ]]
+  _accept_path
+  [[ $LBUFFER == 'cd ~/' ]]
+  LBUFFER+='pr'
+  _suggest
+  [[ $POSTDISPLAY == 'ojects/' ]]
+  _accept_path
+  [[ $LBUFFER == 'cd ~/Projects/' ]]
+  LBUFFER='cat ~/Projects/my'
+  _suggest
+  [[ $POSTDISPLAY == ' notes.txt' ]]
+  _accept_path
+  [[ $LBUFFER == 'cat ~/Projects/My\ notes.txt' ]]
+  LBUFFER='open ~/Pr'
+  _suggest
+  [[ $POSTDISPLAY == 'ofile (2 '* ]]
+  _menu_show
+  _menu_move 1
+  _insert_candidate
+  [[ $LBUFFER == 'open ~/Projects/' ]]
+)
 # Same-case matches come first, each group in alphabetical order.
 _rank_names a ABC abd abcd
 [[ ${(j:,:)reply} == abcd,abd,ABC ]]

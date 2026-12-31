@@ -15,7 +15,7 @@ These features go beyond a plain shell. Several also work in an external termina
 11. Browse the current folder in a full-screen terminal view with `files`.
 12. Search names in the current folder and its subfolders, filter by folders, files, images, docs, PDF, or sheets, sort columns, and show hidden items in `files`.
 13. Open a folder or file from `files` without leaving the terminal. Text, images, and known previews open directly. Unknown binary files stay closed. Executables ask for confirmation first.
-14. Press Left to go up a folder and Right to enter the selected folder or open the selected file in `files`.
+14. Press Enter to enter the selected folder or open the selected file in `files`. Press Left at the top level to go up a folder.
 15. Press `g` in `files` to leave the browser and `cd` to the folder you were viewing.
 16. Press Ctrl-G before a click in an external terminal to enable one-time mouse navigation.
 17. Print files with syntax highlighting using `cats`.
@@ -144,3 +144,15 @@ These features go beyond a plain shell. Several also work in an external termina
 139. Turn on Content beside the local search bar to search inside files with at least three characters. Each matching file shows its best matching line and line number. Whole words rank above partial matches. Choose Content in the filter row for text results alone.
 140. Search ignores case by default. Toggle Case to match capitalization, or Include ignored to search build folders, dependencies, Git metadata and binary content.
 141. On macOS, searching from Home matches protected folders by name. Open Desktop, Documents, Downloads, Library, Pictures, Movies, Music or Trash directly to search inside them.
+142. In `files`, search for words in any order within a file or folder name. For example, `team photo` finds `team-summer-photo.jpg`.
+143. Expand folders inline in local and SSH `files` with Right. Press Right again to select the first child. Left collapses a folder, selects the parent of a nested item, or goes up from the top level. Search results stay flat.
+144. Press Right on a file to preview it. Up and Down update the preview as you browse. Press Right again to scroll with Up and Down, or Left to close the preview.
+145. The current row in Files is selected. Shift+Up and Shift+Down extend or shrink the highlight. F6 keeps a row selected as you move. Drag any highlighted name to move the group, or hold Alt or Ctrl to copy.
+146. Copy selected names with F7 or full paths with F8, one per line.
+147. With an empty search, press Delete to confirm deletion of selected files. On Mac, Delete works without Fn. Files keeps originals in hidden `.next-trash-…` folders alongside them. These folders remain on disk after closing Files. Press `.` to see them.
+148. In a local Next window, use Terminal here or F9 to open a shell beside Files at the highlighted folder or the folder containing the highlighted file.
+149. The Files footer highlights `g cd here` when you browse away from the starting folder. Press Esc to close without changing the shell directory.
+150. Click the Home icon before All in Files to open your local or remote home folder and reset the search and filter.
+151. With the Files preview pane open, moving to an image starts loading it immediately. Other files retain the 150 ms navigation delay.
+152. While dragging in Files, see up to five file and folder names beside the pointer. A final line shows how many more items are moving. In older Next windows, Files draws the list inside its own pane.
+153. Undo moves, deletions and renames in local and SSH Files with Undo or F11. Each pane keeps its own history until closed. Undo a group in one step in the destination pane. If the original name is occupied, free the name and retry.

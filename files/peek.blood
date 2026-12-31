@@ -23,6 +23,7 @@ pub enum PeekKind {
 }
 
 pub struct Peek {
+    pub focused: bool = false,
     /// The `view` binary and a scratch folder. Empty disables the side preview.
     pub loader: str = "",
     pub scratch: str = "",
@@ -217,6 +218,7 @@ fn request_peek(mut s: State, delay: bool) {
 }
 
 fn show_peek(mut s: State, entry: Entry, delay: bool) {
+    s.peek.focused = false
     drop_image(mut s)
     s.peek.path = entry.path.clone()
     s.peek.is_dir = entry.is_dir
@@ -239,6 +241,7 @@ fn show_peek(mut s: State, entry: Entry, delay: bool) {
 }
 
 fn close_peek(mut s: State) {
+    s.peek.focused = false
     drop_image(mut s)
     s.peek.kind = .Closed
     s.peek.path = ""
@@ -256,7 +259,9 @@ fn follow_peek(mut s: State) {
         close_peek(mut s)
         return
     }
-    if entry.path != s.peek.path { show_peek(mut s, entry, true) }
+    if entry.path != s.peek.path {
+        show_peek(mut s, entry, !is_image_suffix(suffix_of(entry.path)))
+    }
 }
 
 fn turn_peek(mut s: State, forward: bool) -> bool {
@@ -634,7 +639,7 @@ fn draw_peek(s: State, mut v: tui.View<Msg>) {
     let pane = (s.width - list_width(s)).to_u16()
     v.row_keyed("peek", width: .fixed(pane), min_width: pane, height: .Fill) { mut v =>
         v.col_keyed("peek_edge", width: .fixed(1), min_width: 1, height: .Fill) { mut v =>
-            let lit = p.resizing || p.hover_edge
+            let lit = p.focused || p.resizing || p.hover_edge
             let line = if lit { "┃" } else { "│" }
             let ink = if lit { th.accent.foreground } else { th.quiet.foreground }
             for _ in 0..s.view_rows + 1 { v.text(line, width: .fixed(1), height: .fixed(1), foreground: ink) }

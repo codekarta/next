@@ -56,7 +56,7 @@ These are unused by this project in the native window. Check again before relyin
 |---|---|
 | Window-wide on macOS | `Cmd` with B, I, J, O, U, Y |
 | Window-wide on Linux and Windows | `Ctrl+Shift` with D, H, I, J, M, R, U, Y |
-| Files browser | `Ctrl` with B, F, G, L, N, T, V, X, and `F6`–`F12` |
+| Files browser | `Ctrl` with B, F, G, L, N, T, V, X, and `F10`, `F12` |
 | Editor Normal mode | `K`, `Q`, `U`, `[`, `]`, `\`, `!` (`Ctrl+K` and `Ctrl+W` are used only in Markdown files) |
 | Editor `Space` menu | Any key not listed under [Space menu](#space-menu), such as `b`, `c`, `d`, `g` |
 
@@ -66,7 +66,7 @@ These are unused by this project in the native window. Check again before relyin
 |---|---|---|
 | `q` | Help screen with an empty search | Closes help, so a search cannot start with `q`. Run `help quit` to search for such a word. |
 | `g`, `q`, `.`, `Space` | Files browser with an empty search | These run commands, so a search cannot start with them. |
-| `Left`, `Right` | Files browser while searching | These navigate folders, so they cannot move the caret in the search box. |
+| `Left`, `Right` | Files browser while searching | These control previews and navigation. Use modified arrows to move by word in the search box. |
 | `Home`, `End`, `Ctrl+A`, `Ctrl+E` | Files browser while searching | These move the caret in the search box and also jump to the first or last list item. |
 | `Enter` | Files confirmation dialogs | The dialog focuses Cancel first, so `Enter` cancels. The handler in `files/view.blood` intends `Enter` to confirm, but the dialog receives the key first. |
 | `Ctrl+C` | Files browser | Quits `files`, including from a confirmation dialog or during a drag. While a status notice is showing, the first press only clears the notice. |
@@ -245,14 +245,24 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `F4` | Toggle case sensitivity | Files list while searching |
 | `F5` | Include or skip ignored folders and binary content | Local Files list while searching |
 | `Up` / `Down` | Move selection | Files list |
+| `Shift+Up` / `Shift+Down` | Select a range from the starting row. Reverse direction to shrink it. | Files list and search results |
+| `F6` | Keep the current item selected while moving, or release it | Files list and search results |
+| `F7` / `F8` | Copy names / full paths, one per line, for the highlighted selection | Files list and search results |
+| `F9` | Open a shell split in the highlighted folder or the highlighted file's containing folder | Local Files in the native window |
+| `Delete` (on Mac, with or without `Fn`) | Confirm deletion of selected files. Cancel is selected first. | Files list with empty search |
+| `Cmd+Z` on macOS in Next, `Ctrl+Z` | Undo the last move, deletion or rename in this pane. For a drop across splits, undo in the destination pane. | Files list with empty search |
+| `F11` | Undo the last file operation, including while searching | Files list and search results |
 | `PageUp` / `PageDown` | Move one page | Files list with preview closed |
 | `Ctrl+U` | Move one page up | Files list with empty search |
 | `Ctrl+D` | Move one page down | Files list |
 | `Home` / `End` | First / last item | Files list |
-| `Enter`, `Right` | Open the selected item | Files list |
-| `Left` | Go up a folder | Files list |
-| `Backspace` | Go up a folder | Files list with empty search |
-| `Backspace` | Delete a character | Files list while searching |
+| `Enter` | Enter the selected folder or open the file | Files list and search results |
+| `Right` | Expand a folder inline, then select its first visible child | Files list with empty search |
+| `Right` | Preview a file, then focus its preview | Files list and search results |
+| `Left` | Close the preview first, then collapse an expanded folder, select a nested item's parent, or go up from the top level | Files list |
+| `Left` | Close the preview, or go up a folder if closed | Files search results |
+| `Backspace` | Go up a folder | Files list with empty search on Linux and Windows |
+| `Backspace` (`Delete` on Mac) | Delete a character | Files list while searching |
 | `Tab` / `Shift+Tab` | Next / previous filter | Files list |
 | `.` | Show or hide hidden items | Files list with empty search |
 | `F1` | Open help for the files browser, or for SSH in SSH files mode | Files list |
@@ -266,7 +276,7 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `Ctrl+P` | Open or close the preview | Files list, everywhere else |
 | `g` | Leave and `cd` to this folder | Files list with empty search |
 | `q` | Quit | Files list with empty search |
-| `Esc` | Clear the search, then close the preview, then quit | Files list |
+| `Esc` | Return to the current row, then search, then close the preview, then quit | Files list |
 | `Ctrl+C` | Quit | Files list, preview, drag, dialogs |
 
 ### Preview panel
@@ -275,6 +285,8 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 
 | Shortcut | Action | Active in |
 |---|---|---|
+| `Up` / `Down` | Scroll the preview or turn a drawn page. Before focus, selection changes update the preview. | Files preview focused with `Right` |
+| `Left` | Close the preview and return to the list | Files preview |
 | `PageUp` / `PageDown` | Scroll the preview, or turn a drawn page | Files preview |
 | `Shift+Left` / `Shift+Right` | Move the divider left / right to resize the preview | Files preview |
 | Drag the divider | Resize the preview | Files preview |
@@ -314,7 +326,12 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 
 | Action | Result | Active in |
 |---|---|---|
-| Click a folder | Enter it | Files list |
+| Drag a highlighted row | Show up to five names and the remaining count beside the pointer. A selected folder includes its children once. | Files list and search results |
+| Click Copy name, Copy path or Delete | Act on the highlighted selection. Delete asks for confirmation. | Files selection bar |
+| Click Undo | Undo the last move, deletion or rename in this pane | Files status bar |
+| Click Terminal here | Open a shell beside Files at the highlighted folder or file's parent | Local Files toolbar in native windows at least 96 columns wide |
+| Click a folder name | Enter it | Files list |
+| Click the Home icon before All | Open the local or remote home folder, clear search and select All | Files filter bar when the home folder is known |
 | Click Content on the right of the search bar | Toggle content search | Local Files list |
 | Click All, Files, Folders or Content | Choose a search mode. Content appears when enabled locally. | Files list while searching |
 | Click Case or Aa | Toggle case sensitivity | Files list while searching |

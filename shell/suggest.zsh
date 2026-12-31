@@ -47,12 +47,21 @@ _find_matches() {
   local word=${LBUFFER##*[[:space:]]}
   [[ $word != *[\'\"\\]* ]] || return 0
   local cmd=${${LBUFFER%%[[:space:]]*}:t:l}
+  [[ $cmd == help && $LBUFFER != "$word" ]] && return 0
+  # Keep filesystem paths expanded for globbing, ranking and directory checks.
+  if [[ $word == '~' && -d $HOME ]]; then
+    _suggest_word=$HOME
+    _matches=( "$_suggest_word" )
+    _menu_cut=0
+    return 0
+  elif [[ $word == '~/'* ]]; then
+    [[ -n $HOME ]] || return 0
+    word=${HOME%/}${word[2,-1]}
+  fi
   _suggest_word=$word
   _menu_cut=$(( $#word - ${#${word##*/}} ))
   if [[ $LBUFFER == "$word" ]]; then
     _collect_matches "$word" ''
-  elif [[ $cmd == help ]]; then
-    return 0
   elif [[ $cmd == cd ]]; then
     _collect_matches "$word" dirs
   elif [[ $cmd == (cat|cats|open|edit) ]]; then
@@ -213,7 +222,16 @@ _insert_candidate() {
   [[ -d $file ]] && file+=/
   _menu_close
   _menu_clear_marks
-  LBUFFER=${LBUFFER[1,-1-$#word]}${(q)file}
+  # Quote only the suffix so Zsh can still expand the leading tilde.
+  if [[ $word == '~' ]]; then
+    file='~/'
+  elif [[ $word == '~/'* ]]; then
+    file=${file#"${HOME%/}"}
+    file='~'${(q)file}
+  else
+    file=${(q)file}
+  fi
+  LBUFFER=${LBUFFER[1,-1-$#word]}$file
   POSTDISPLAY=''
   _suggest_active=0
   _suggest_key=''
