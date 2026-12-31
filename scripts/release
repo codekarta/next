@@ -314,11 +314,11 @@ main() {
     fi
     prepare_notes
     vendor_updates=
-    if [ "$keep_vendors" = 0 ]; then
+    if [ "$keep_vendors" = 0 ] && [ -x scripts/update-vendors ]; then
       say "Checking for newer vendor tools"
       vendor_out=$(./scripts/update-vendors --quiet 2>&1) || vendor_out=
       [ -z "$vendor_out" ] || printf '%s\n' "$vendor_out"
-      vendor_updates=$(git diff --name-only scripts/fetch-pdfium scripts/fetch-office2pdf scripts/fetch-blood-browser)
+      vendor_updates=$(git diff --name-only -- scripts/fetch-pdfium scripts/fetch-office2pdf scripts/fetch-blood-browser)
       if [ -n "$vendor_updates" ]; then
         echo "Will also commit updated vendor tool pins:"
         printf '%s\n' "$vendor_updates" | sed 's/^/  /'
