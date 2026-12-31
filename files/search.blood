@@ -8,6 +8,7 @@ pub struct Search {
     pub hidden: bool = false,
     pub filter: Filter = .All,
     pub dir: str = "",
+    pub mac_home: str = "",
     pub generation: u64 = 0,
     pub col: u64 = 0,
     pub desc: bool = false,

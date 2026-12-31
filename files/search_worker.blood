@@ -75,6 +75,19 @@ fn collect_hit(mut best: std.BinaryHeap<Candidate>, mut hits: Vec<Entry>, move e
     hits.push(move e)
 }
 
+// Keep protected folders as name matches. Only an explicitly opened folder
+// can be a search root across one of these macOS privacy boundaries.
+fn protected_folder(parent: str, name: str, home: str) -> bool {
+    if home.len() == 0 { return false }
+    if parent == "/" { return name == "Volumes" }
+    if parent != home { return false }
+    match ascii_lower(name) {
+        "desktop" | "documents" | "downloads" | "library" | "pictures"
+        | "movies" | "music" | ".trash" => true,
+        _ => false,
+    }
+}
+
 // Each directory is listed once. Only real directories enter the FIFO.
 fn scan_names(p: SearchPool, q: Search, mut cache: Vec<Entry>, reuse: bool) needs { std.sys.Fs } {
     if p.current.load(.Relaxed) != q.generation { return }
@@ -92,10 +105,12 @@ fn scan_names(p: SearchPool, q: Search, mut cache: Vec<Entry>, reuse: bool) need
         return
     }
     let folder = try { load_dir(q.dir)? } catch { _ => return }
+    let root = if q.mac_home.len() > 0 { std.sys.Fs.resolve(q.dir) ?? q.dir.clone() } else { q.dir.clone() }
+    let home = if q.mac_home.len() > 0 { std.sys.Fs.resolve(q.mac_home) ?? q.mac_home.clone() } else { "" }
     let queue = Vec.new<str>()
     for e in folder {
         if !allowed(e, q) { continue }
-        if e.kind is .Folder { queue.push(e.name.clone()) }
+        if e.kind is .Folder && !protected_folder(root, e.name, home) { queue.push(e.name.clone()) }
         cache.push(e.clone())
     }
     p.emit(q, .Folder { entries: move folder })
@@ -105,6 +120,7 @@ fn scan_names(p: SearchPool, q: Search, mut cache: Vec<Entry>, reuse: bool) need
         let parent = queue[i].clone()
         i += 1
         let path = std.path.join(q.dir, parent)
+        let scope_path = if root == q.dir { path.clone() } else { std.path.join(root, parent) }
         let listing = try { std.sys.Fs.list(path)? } catch { _ => continue }
         for item in listing {
             if p.current.load(.Relaxed) != q.generation { return }
@@ -112,7 +128,7 @@ fn scan_names(p: SearchPool, q: Search, mut cache: Vec<Entry>, reuse: bool) need
             if !q.include && excluded(item.name) { continue }
             let rel = "${parent}/${item.name}"
             let dir = item.kind is .Dir
-            if dir { queue.push(rel.clone()) }
+            if dir && !protected_folder(scope_path, item.name, home) { queue.push(rel.clone()) }
             let e = if item.kind is .Symlink {
                 entry_from_stat(move rel, std.path.join(path, item.name), item.kind, item.hidden)
             } else {

@@ -143,3 +143,4 @@ These features go beyond a plain shell. Several also work in an external termina
 138. In `files`, see current-folder matches immediately. Exact names, stems, prefixes and substrings here come before nested matches, followed by fuzzy names. Local search visits shallow folders first and keeps the best 300 results across up to 100,000 entries.
 139. Turn on Content beside the local search bar to search inside files with at least three characters. Each matching file shows its best matching line and line number. Whole words rank above partial matches. Choose Content in the filter row for text results alone.
 140. Search ignores case by default. Toggle Case to match capitalization, or Include ignored to search build folders, dependencies, Git metadata and binary content.
+141. On macOS, searching from Home matches protected folders by name. Open Desktop, Documents, Downloads, Library, Pictures, Movies, Music or Trash directly to search inside them.

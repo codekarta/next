@@ -170,6 +170,7 @@ pub fn apply_view(mut s: State) needs { std.sys.Fs } {
     s.request.generation += 1
     s.request.query = query.clone()
     s.request.dir = s.dir.clone()
+    if std.os.target_os() == 1u8 && !on_remote(s) { s.request.mac_home = s.home.clone() }
     s.request.hidden = s.show_hidden
     s.request.filter = s.filter
     s.request.col = s.sort_col
