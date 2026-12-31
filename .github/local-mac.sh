@@ -38,7 +38,9 @@ case $cmd in
       [ "$run" != "${GITHUB_RUN_ID:-}" ] || continue
       found=$(gh api "repos/$repo/actions/runs/$run/artifacts?name=installers-linux" \
         --jq '[.artifacts[] | select(.expired | not)] | length')
-      if [ "$found" != 0 ]; then
+      found_arm=$(gh api "repos/$repo/actions/runs/$run/artifacts?name=installers-linux-arm64" \
+        --jq '[.artifacts[] | select(.expired | not)] | length')
+      if [ "$found" != 0 ] && [ "$found_arm" != 0 ]; then
         echo "$run"
         exit 0
       fi

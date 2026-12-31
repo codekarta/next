@@ -39,13 +39,29 @@ jobs:
           run-id: ${{ inputs.linux_run }}
           github-token: ${{ github.token }}
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: installers-linux-arm64
+          run-id: ${{ inputs.linux_run }}
+          github-token: ${{ github.token }}
+          path: dist-arm64
       - env:
           VERSION: ${{ inputs.version }}
-        run: test -f "dist/next-terminal_${VERSION}_amd64.deb" && test -f "dist/next-terminal-$VERSION-windows-x64-setup.exe"
+        run: |
+          test -f "dist/next-terminal_${VERSION}_amd64.deb"
+          test -f "dist/next-terminal-$VERSION-windows-x64-setup.exe"
+          test -f "dist-arm64/next-terminal_${VERSION}_arm64.deb"
       - uses: actions/upload-artifact@v7
         with:
           name: installers-linux
           path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-linux-arm64
+          path: dist-arm64/*
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
@@ -57,8 +73,8 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(inputs.local_mac
-            && '[{"os":"linux","runner":"ubuntu-24.04"}]'
-            || '[{"os":"macos","runner":"macos-15"},{"os":"linux","runner":"ubuntu-24.04"}]') }}
+            && '[{"os":"linux","runner":"ubuntu-24.04"},{"os":"linux-arm64","runner":"ubuntu-24.04-arm"}]'
+            || '[{"os":"macos","runner":"macos-15"},{"os":"linux","runner":"ubuntu-24.04"},{"os":"linux-arm64","runner":"ubuntu-24.04-arm"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -97,7 +113,7 @@ jobs:
       - name: Package
         run: sh packaging/package.sh "$VERSION" dist
       - name: Test the Debian package
-        if: matrix.os == 'linux'
+        if: startsWith(matrix.os, 'linux')
         run: |
           sudo apt-get install -y ./dist/*.deb
           test "$(next --version)" = "next $VERSION"

@@ -61,7 +61,7 @@ install_mac() {
 }
 
 install_portable() {
-  dir=$NAME-$version-linux-x86_64
+  dir=$NAME-$version-linux-$arch
   download "$dir.tar.gz"
   tar -xzf "$tmp/$dir.tar.gz" -C "$tmp"
   dest=${XDG_DATA_HOME:-$HOME/.local/share}/$NAME
@@ -78,7 +78,11 @@ install_portable() {
 }
 
 install_linux() {
-  [ "$(uname -m)" = x86_64 ] || die "Linux builds are available for x86-64 only"
+  case $(uname -m) in
+    x86_64) arch=x86_64 debarch=amd64 ;;
+    aarch64|arm64) arch=aarch64 debarch=arm64 ;;
+    *) die "Linux builds are available for x86-64 and ARM64 only (found $(uname -m))" ;;
+  esac
   glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')
   [ -n "$glibc" ] || die "Next needs a glibc-based distribution"
   minor=${glibc#*.}
@@ -89,13 +93,13 @@ install_linux() {
   # apt reads local packages as an unprivileged user.
   chmod 755 "$tmp"
   if has apt-get; then
-    file=${NAME}_${version}_amd64.deb
+    file=${NAME}_${version}_${debarch}.deb
     download "$file"
     chmod 644 "$tmp/$file"
     as_root apt-get update
     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$tmp/$file"
   elif has dnf || has yum; then
-    file=$NAME-$version-1.x86_64.rpm
+    file=$NAME-$version-1.${arch}.rpm
     download "$file"
     pm=yum
     ! has dnf || pm=dnf

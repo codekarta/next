@@ -24,7 +24,7 @@ jobs:
     name: cache-${{ matrix.runner }}
     strategy:
       matrix:
-        runner: [macos-15, ubuntu-24.04]
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
