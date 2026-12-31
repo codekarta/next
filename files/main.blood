@@ -219,6 +219,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if remote { start_remote(mut s) }
         let native = env_or_empty("TERMINAL_NATIVE") == "1"
         s.icons = choose_icon_style(env_or_empty("FILES_ICONS"), native, env_or_empty("TERM"), env_or_empty("TERM_PROGRAM"))
+        load_saved_pins(mut s)
         // Only a Next binary built with the drag patch sets this.
         if env_or_empty("TERMINAL_DRAG") == "1" { s.token = new_token() }
         s.ext_mod = external_mod(std.os.target_os() == 1u8, s.token.len() > 0)

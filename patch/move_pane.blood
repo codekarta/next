@@ -1,0 +1,369 @@
+namespace patch.move_pane
+
+// Lets the focused split pane (terminal, files, SSH files, editor, or viewer) move left,
+// right, up, or down. If a neighbor exists in that direction, the two panes swap places;
+// otherwise the focused pane detaches and re-docks on that edge of the tab layout.
+// Runs after the dividers and help patches, and before brand.
+
+const BEGIN: str = "// ---- move_pane patch begin ----\n"
+const END: str = "// ---- move_pane patch end ----\n\n"
+const LAYOUT_FILE: str = "apps/bterm/layout.blood"
+const LTESTS_FILE: str = "apps/bterm/layout_tests.blood"
+const KEYMAP_FILE: str = "apps/bterm/keymap.blood"
+const KTESTS_FILE: str = "apps/bterm/keymap_tests.blood"
+const CLI_FILE: str = "apps/bterm/cli_cmds.blood"
+const CHROME_FILE: str = "apps/bterm/chrome.blood"
+const MAIN_FILE: str = "apps/bterm/main.blood"
+
+/// (file, old text, new text). Each new text is unique, so running this again changes nothing.
+fn edits() -> Vec<(str, str, str)> {
+    [
+        (KEYMAP_FILE, "    FocusDown,\n", "    FocusDown,\n    MovePaneLeft,\n    MovePaneRight,\n    MovePaneUp,\n    MovePaneDown,\n"),
+        (KEYMAP_FILE, "BT_CLI_ACTIONS: [(BtAction, str); 47]", "BT_CLI_ACTIONS: [(BtAction, str); 51]"),
+        (KEYMAP_FILE, "    (BtAction.FocusDown, \"goto_split:down\"),\n", "    (BtAction.FocusDown, \"goto_split:down\"),\n    (BtAction.MovePaneLeft, \"move_split:left\"),\n    (BtAction.MovePaneRight, \"move_split:right\"),\n    (BtAction.MovePaneUp, \"move_split:up\"),\n    (BtAction.MovePaneDown, \"move_split:down\"),\n"),
+        (KEYMAP_FILE, "            km_set_default(mut bindings, \"Cmd+Opt+Down\", platform, .FocusDown)\n", "            km_set_default(mut bindings, \"Cmd+Opt+Down\", platform, .FocusDown)\n            km_set_default(mut bindings, \"Cmd+Ctrl+Shift+Left\", platform, .MovePaneLeft)\n            km_set_default(mut bindings, \"Cmd+Ctrl+Shift+Right\", platform, .MovePaneRight)\n            km_set_default(mut bindings, \"Cmd+Ctrl+Shift+Up\", platform, .MovePaneUp)\n            km_set_default(mut bindings, \"Cmd+Ctrl+Shift+Down\", platform, .MovePaneDown)\n"),
+        (KEYMAP_FILE, "            km_set_default(mut bindings, \"Ctrl+Shift+Down\", platform, .FocusDown)\n", "            km_set_default(mut bindings, \"Ctrl+Shift+Down\", platform, .FocusDown)\n            km_set_default(mut bindings, \"Ctrl+Alt+Shift+Left\", platform, .MovePaneLeft)\n            km_set_default(mut bindings, \"Ctrl+Alt+Shift+Right\", platform, .MovePaneRight)\n            km_set_default(mut bindings, \"Ctrl+Alt+Shift+Up\", platform, .MovePaneUp)\n            km_set_default(mut bindings, \"Ctrl+Alt+Shift+Down\", platform, .MovePaneDown)\n"),
+        (KEYMAP_FILE, "        | .MoveTabRight\n", "        | .MoveTabRight\n        | .MovePaneLeft\n        | .MovePaneRight\n        | .MovePaneUp\n        | .MovePaneDown\n"),
+        (KEYMAP_FILE, "    km_push_palette_cmd(mut out, bindings, platform, \"Focus Down Pane\", \"Panes\", .FocusDown)\n", "    km_push_palette_cmd(mut out, bindings, platform, \"Focus Down Pane\", \"Panes\", .FocusDown)\n    km_push_palette_cmd(mut out, bindings, platform, \"Move Pane Left\", \"Panes\", .MovePaneLeft)\n    km_push_palette_cmd(mut out, bindings, platform, \"Move Pane Right\", \"Panes\", .MovePaneRight)\n    km_push_palette_cmd(mut out, bindings, platform, \"Move Pane Up\", \"Panes\", .MovePaneUp)\n    km_push_palette_cmd(mut out, bindings, platform, \"Move Pane Down\", \"Panes\", .MovePaneDown)\n"),
+        (CLI_FILE, "        .FocusDown => BtAction.FocusDown,\n", "        .FocusDown => BtAction.FocusDown,\n        .MovePaneLeft => BtAction.MovePaneLeft,\n        .MovePaneRight => BtAction.MovePaneRight,\n        .MovePaneUp => BtAction.MovePaneUp,\n        .MovePaneDown => BtAction.MovePaneDown,\n"),
+        (CHROME_FILE, "        .FocusLeft | .ResizeLeft => \"arrow.left\",\n", "        .FocusLeft | .ResizeLeft | .MovePaneLeft => \"arrow.left\",\n"),
+        (CHROME_FILE, "        .FocusRight | .ResizeRight => \"arrow.right\",\n", "        .FocusRight | .ResizeRight | .MovePaneRight => \"arrow.right\",\n"),
+        (CHROME_FILE, "        .FocusUp | .ResizeUp | .JumpPrevPrompt => \"arrow.up\",\n", "        .FocusUp | .ResizeUp | .MovePaneUp | .JumpPrevPrompt => \"arrow.up\",\n"),
+        (CHROME_FILE, "        .FocusDown | .ResizeDown | .JumpNextPrompt => \"arrow.down\",\n", "        .FocusDown | .ResizeDown | .MovePaneDown | .JumpNextPrompt => \"arrow.down\",\n"),
+        (KTESTS_FILE, "    assert def_mac.bindings.len() == 49\n", "    assert def_mac.bindings.len() == 53\n"),
+        (KTESTS_FILE, "    assert def_other.bindings.len() == 39\n", "    assert def_other.bindings.len() == 43\n"),
+        (KTESTS_FILE, "    assert built.bindings.len() == 50\n", "    assert built.bindings.len() == 54\n"),
+        (KTESTS_FILE, "    assert mac_entries.len() == 35 + BT_THEME_NAMES.len() + 1\n", "    assert mac_entries.len() == 35 + BT_THEME_NAMES.len() + 5\n"),
+        (KTESTS_FILE, "    assert other_entries.len() == 35 + BT_THEME_NAMES.len() + 1\n", "    assert other_entries.len() == 35 + BT_THEME_NAMES.len() + 5\n"),
+        (MAIN_FILE, "        .FocusDown => {\n            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {\n                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)\n                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Down, bounds) {\n                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n                }\n            }\n        }\n", "        .FocusDown => {\n            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {\n                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)\n                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Down, bounds) {\n                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n                }\n            }\n        }\n        .MovePaneLeft => {\n            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {\n                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)\n                if ly_move_dir(mut app.wins[wi].model.ws, NavDir.Left, bounds) {\n                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n                }\n            }\n        }\n        .MovePaneRight => {\n            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {\n                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)\n                if ly_move_dir(mut app.wins[wi].model.ws, NavDir.Right, bounds) {\n                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n                }\n            }\n        }\n        .MovePaneUp => {\n            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {\n                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)\n                if ly_move_dir(mut app.wins[wi].model.ws, NavDir.Up, bounds) {\n                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n                }\n            }\n        }\n        .MovePaneDown => {\n            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {\n                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)\n                if ly_move_dir(mut app.wins[wi].model.ws, NavDir.Down, bounds) {\n                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)\n                }\n            }\n        }\n"),
+    ]
+}
+
+const LAYOUT_CODE: str = r#"priv fn ly_find_nav_target(ws: LyWorkspace, dir: NavDir, bounds: LyRect) -> Option<PaneId> {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return .None
+    }
+    let active: u64 = ws.active
+    if ws.tabs[active].zoomed is .Some(_) {
+        return .None
+    }
+    if ly_pane_count(ws.tabs[active]) <= 1u64 {
+        return .None
+    }
+    let focused_pane: PaneId = ws.tabs[active].focused
+    let safe_bounds: LyRect = ly_sanitize_rect(bounds)
+    if safe_bounds.w <= 0.0f32 || safe_bounds.h <= 0.0f32 {
+        return .None
+    }
+    let local_bounds: LyRect = LyRect { x: 0.0f32, y: 0.0f32, w: safe_bounds.w, h: safe_bounds.h }
+    let layout: LyLayoutResult = ly_compute_rects(ws, local_bounds, 0.0f32)
+    let has_src: bool = false
+    let src_rect: LyRect = LyRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let i: u64 = 0u64
+    while i < layout.panes.len() {
+        if layout.panes[i].pane == focused_pane {
+            src_rect = layout.panes[i].rect
+            has_src = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_src {
+        return .None
+    }
+    let scale: f32 = std.f32.max(1.0f32, std.f32.max(local_bounds.w, local_bounds.h))
+    let eps: f32 = std.f32.max(0.0001f32, scale * 0.000001f32)
+    let has_best: bool = false
+    let best_pane: PaneId = focused_pane
+    let best_score: LyNavScore = LyNavScore { has_overlap: false, primary: 0.0, overlap: 0.0, perp: 0.0 }
+    let j: u64 = 0u64
+    while j < layout.panes.len() {
+        let entry: LyPaneRect = layout.panes[j]
+        if entry.pane != focused_pane && entry.rect.w > 0.0f32 && entry.rect.h > 0.0f32 {
+            if ly_eval_nav_candidate(src_rect, entry.rect, dir, eps) is .Some(score) {
+                if !has_best || ly_nav_is_better(score, best_score, eps) {
+                    has_best = true
+                    best_pane = entry.pane
+                    best_score = score
+                }
+            }
+        }
+        j += 1u64
+    }
+    if !has_best {
+        .None
+    } else {
+        .Some(best_pane)
+    }
+}
+
+priv fn ly_swap_panes(mut ws: LyWorkspace, a: PaneId, b: PaneId) -> bool {
+    if a == b || ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return false
+    }
+    let active: u64 = ws.active
+    let .Some(loc_a) = ly_find_pane_in_tab(ws.tabs[active], a) else {
+        return false
+    }
+    let .Some(loc_b) = ly_find_pane_in_tab(ws.tabs[active], b) else {
+        return false
+    }
+    ws.tabs[active].nodes[loc_a.node_idx] = LyNode.Leaf { pane: b }
+    ws.tabs[active].nodes[loc_b.node_idx] = LyNode.Leaf { pane: a }
+    true
+}
+
+priv fn ly_redock_focused(mut ws: LyWorkspace, dir: NavDir) -> bool {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return false
+    }
+    let active: u64 = ws.active
+    if ws.tabs[active].zoomed is .Some(_) {
+        return false
+    }
+    if ly_pane_count(ws.tabs[active]) <= 1u64 {
+        return false
+    }
+    let focused_pane: PaneId = ws.tabs[active].focused
+    let want_dir: SplitDir = match dir {
+        .Left | .Right => SplitDir.Horizontal,
+        .Up | .Down => SplitDir.Vertical,
+    }
+    let want_first: bool = match dir {
+        .Left | .Up => true,
+        .Right | .Down => false,
+    }
+    let root_idx: u64 = ws.tabs[active].root
+    let node_count: u64 = ws.tabs[active].nodes.len()
+    if root_idx >= node_count {
+        return false
+    }
+    if ws.tabs[active].nodes[root_idx] is .Split { dir: rdir, first: rfirst, second: rsecond, .. } {
+        if rdir == want_dir {
+            let edge_idx: u64 = if want_first { rfirst } else { rsecond }
+            if edge_idx < node_count {
+                if ws.tabs[active].nodes[edge_idx] is .Leaf(p) && p == focused_pane {
+                    return false
+                }
+            }
+        }
+    }
+    let .Some(loc) = ly_find_pane_in_tab(ws.tabs[active], focused_pane) else {
+        return false
+    }
+    if loc.parent_idx == LY_NO_NODE || loc.parent_idx >= node_count {
+        return false
+    }
+    let parent_node: LyNode = ws.tabs[active].nodes[loc.parent_idx]
+    let .Split { first, second, .. } = parent_node else {
+        return false
+    }
+    let sibling_idx: u64 = if loc.is_first { second } else { first }
+    if sibling_idx >= node_count || sibling_idx == loc.parent_idx || sibling_idx == loc.node_idx {
+        return false
+    }
+    let sibling_node: LyNode = ws.tabs[active].nodes[sibling_idx]
+    if sibling_node is .Split { first: sf, second: ss, .. } {
+        if sf == loc.parent_idx || ss == loc.parent_idx {
+            return false
+        }
+    }
+    ws.tabs[active].nodes[loc.parent_idx] = sibling_node
+    let cur_root: u64 = ws.tabs[active].root
+    ly_compact_tab(mut ws.tabs[active], cur_root)
+    let old_root: u64 = ws.tabs[active].root
+    let split_id: SplitId = ly_alloc_split(mut ws)
+    let leaf_idx: u64 = ws.tabs[active].nodes.len()
+    ws.tabs[active].nodes.push(LyNode.Leaf { pane: focused_pane })
+    let new_root: u64 = ws.tabs[active].nodes.len()
+    ws.tabs[active].nodes.push(LyNode.Split {
+        id: split_id,
+        dir: want_dir,
+        ratio: LY_DEFAULT_RATIO,
+        first: if want_first { leaf_idx } else { old_root },
+        second: if want_first { old_root } else { leaf_idx },
+    })
+    ws.tabs[active].root = new_root
+    ly_compact_tab(mut ws.tabs[active], new_root)
+    true
+}
+
+/// Moves the focused pane in `dir`: swaps with the directional neighbor when one exists,
+/// otherwise detaches and re-docks the pane along that edge of the active tab.
+priv fn ly_move_dir(mut ws: LyWorkspace, dir: NavDir, bounds: LyRect) -> bool {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return false
+    }
+    let active: u64 = ws.active
+    if ws.tabs[active].zoomed is .Some(_) {
+        return false
+    }
+    if ly_pane_count(ws.tabs[active]) <= 1u64 {
+        return false
+    }
+    let safe_bounds: LyRect = ly_sanitize_rect(bounds)
+    if safe_bounds.w <= 0.0f32 || safe_bounds.h <= 0.0f32 {
+        return false
+    }
+    if ly_find_nav_target(ws, dir, bounds) is .Some(target) {
+        let focused: PaneId = ws.tabs[active].focused
+        return ly_swap_panes(mut ws, focused, target)
+    }
+    ly_redock_focused(mut ws, dir)
+}"#
+
+const LAYOUT_TESTS: str = r#"fn lyt_rect_of(ws: LyWorkspace, pane: PaneId, bounds: LyRect) -> LyRect {
+    let res = ly_compute_rects(ws, bounds, 0.0f32)
+    for i in 0u64..res.panes.len() {
+        if res.panes[i].pane == pane {
+            return res.panes[i].rect
+        }
+    }
+    LyRect { x: -1.0, y: -1.0, w: 0.0, h: 0.0 }
+}
+
+test "ly_move_dir swaps neighbors and re-docks across axes for two panes" {
+    let bounds = LyRect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 }
+    let (ws, a) = ly_workspace_new()
+    assert !ly_move_dir(mut ws, .Right, bounds)
+    let .Some(b) = ly_split(mut ws, .Horizontal) else { assert false }
+    // Starts as A (left) | B (right), focused on B.
+    assert ly_active_pane(ws) == .Some(b)
+    assert !ly_move_dir(mut ws, .Right, bounds)
+    assert ly_move_dir(mut ws, .Left, bounds)
+    assert ly_active_pane(ws) == .Some(b)
+    assert lyt_rect_of(ws, b, bounds).x < lyt_rect_of(ws, a, bounds).x
+    // Move B down re-docks horizontal split into vertical: A (top) / B (bottom).
+    assert ly_move_dir(mut ws, .Down, bounds)
+    assert ly_active_pane(ws) == .Some(b)
+    let rb = lyt_rect_of(ws, b, bounds)
+    let ra = lyt_rect_of(ws, a, bounds)
+    assert rb.w == 1000.0 && ra.w == 1000.0
+    assert rb.y > ra.y
+    // Move B up swaps with A: B (top) / A (bottom).
+    assert ly_move_dir(mut ws, .Up, bounds)
+    assert lyt_rect_of(ws, b, bounds).y < lyt_rect_of(ws, a, bounds).y
+    assert !ly_move_dir(mut ws, .Up, bounds)
+    // Move B right re-docks back into horizontal: A (left) | B (right).
+    assert ly_move_dir(mut ws, .Right, bounds)
+    assert lyt_rect_of(ws, b, bounds).x > lyt_rect_of(ws, a, bounds).x
+    assert ws.tabs[0].nodes.len() == 3u64
+}
+
+test "ly_move_dir swaps and lifts panes in nested three-pane layouts and respects zoom" {
+    let bounds = LyRect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 }
+    let (ws, a) = ly_workspace_new()
+    let .Some(b) = ly_split(mut ws, .Horizontal) else { assert false }
+    let .Some(c) = ly_split(mut ws, .Vertical) else { assert false }
+    // Layout: A (left full) | (B top-right / C bottom-right), focused on C.
+    assert ly_toggle_zoom(mut ws)
+    assert !ly_move_dir(mut ws, .Up, bounds)
+    assert ly_toggle_zoom(mut ws)
+
+    // C up swaps with B.
+    assert ly_move_dir(mut ws, .Up, bounds)
+    assert lyt_rect_of(ws, c, bounds).y < lyt_rect_of(ws, b, bounds).y
+    assert ly_active_pane(ws) == .Some(c)
+
+    // C up again has no neighbor above, so lifts C across full top width.
+    assert ly_move_dir(mut ws, .Up, bounds)
+    let rc_top = lyt_rect_of(ws, c, bounds)
+    assert rc_top.w == 1000.0 && rc_top.y == 0.0
+    assert lyt_rect_of(ws, a, bounds).y > 0.0 && lyt_rect_of(ws, b, bounds).y > 0.0
+    assert !ly_move_dir(mut ws, .Up, bounds)
+    assert ws.tabs[0].nodes.len() == 5u64
+    assert ly_pane_count(ws.tabs[0]) == 3u64
+
+    // Move B right re-docks into right edge (full height right column).
+    assert ly_focus_pane(mut ws, b)
+    assert ly_move_dir(mut ws, .Right, bounds)
+    let rb_right = lyt_rect_of(ws, b, bounds)
+    assert rb_right.h == 600.0 && rb_right.x > lyt_rect_of(ws, a, bounds).x
+    assert ly_pane_count(ws.tabs[0]) == 3u64
+    assert ws.tabs[0].nodes.len() == 5u64
+}
+
+test "ly_swap_panes preserves split ratios" {
+    let (ws, a) = ly_workspace_new()
+    let .Some(b) = ly_split(mut ws, .Horizontal) else { assert false }
+    let root_id: SplitId = match ws.tabs[0].nodes[ws.tabs[0].root] {
+        .Split { id, .. } => id,
+        .Leaf(_) => { assert false; SplitId { raw: 0u64 } },
+    }
+    assert ly_resize_split(mut ws, root_id, 0.3f32)
+    assert ly_swap_panes(mut ws, a, b)
+    let bounds = LyRect { x: 0.0, y: 0.0, w: 1000.0, h: 500.0 }
+    assert lyt_rect_of(ws, b, bounds).w == 300.0
+    assert lyt_rect_of(ws, a, bounds).w == 700.0
+}"#
+
+const KEYMAP_TESTS: str = r#"test "default keymaps bind move pane actions and parse move_split names" {
+    let texts: Vec<str> = Vec.new<str>()
+    assert km_parse_action("move_split:left", mut texts) == .Some(.MovePaneLeft)
+    assert km_parse_action("move_split:right", mut texts) == .Some(.MovePaneRight)
+    assert km_parse_action("move_split:up", mut texts) == .Some(.MovePaneUp)
+    assert km_parse_action("move_split:down", mut texts) == .Some(.MovePaneDown)
+
+    let mac_map = km_default(.MacOs)
+    let mac_mods = KMT_MOD_PRIMARY | KMT_MOD_CTRL_OTHER_SUPER | KMT_MOD_SHIFT
+    assert km_match_event(mac_map, kmt_key_ev(mac_mods, ui.engine.HOST_KEY_LEFT), .MacOs) == .Some(.MovePaneLeft)
+    assert km_match_event(mac_map, kmt_key_ev(mac_mods, ui.engine.HOST_KEY_RIGHT), .MacOs) == .Some(.MovePaneRight)
+    assert km_match_event(mac_map, kmt_key_ev(mac_mods, ui.engine.HOST_KEY_UP), .MacOs) == .Some(.MovePaneUp)
+    assert km_match_event(mac_map, kmt_key_ev(mac_mods, ui.engine.HOST_KEY_DOWN), .MacOs) == .Some(.MovePaneDown)
+    assert km_match_event_full(mac_map, kmt_key_ev(mac_mods | ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_RIGHT), .MacOs) == BtKeyMatch.Consumed
+
+    let other_map = km_default(.Other)
+    let other_mods = KMT_MOD_PRIMARY | KMT_MOD_OPT | KMT_MOD_SHIFT
+    assert km_match_event(other_map, kmt_key_ev(other_mods, ui.engine.HOST_KEY_LEFT), .Other) == .Some(.MovePaneLeft)
+    assert km_match_event(other_map, kmt_key_ev(other_mods, ui.engine.HOST_KEY_RIGHT), .Other) == .Some(.MovePaneRight)
+    assert km_match_event(other_map, kmt_key_ev(other_mods, ui.engine.HOST_KEY_UP), .Other) == .Some(.MovePaneUp)
+    assert km_match_event(other_map, kmt_key_ev(other_mods, ui.engine.HOST_KEY_DOWN), .Other) == .Some(.MovePaneDown)
+}"#
+
+fn edit(text: str, old: str, new: str) -> str fails { std.NotFound } {
+    if text.contains(new) { return text.clone() }
+    if !text.contains(old) { fail std.NotFound {} }
+    text.replace(old, new)
+}
+
+/// Replaces any appended block from an earlier run so edits stay idempotent.
+fn append_block(text: str, code: str) -> str {
+    let from = text.find(BEGIN) ?? text.len()
+    let base = text[0..from].clone()
+    "${base.trim_end()}\n\n${BEGIN}${code}\n${END}"
+}
+
+fn apply(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    for (file, old, new) in edits() {
+        let path = std.path.join(root, file)
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, edit(text, old, new)?)?
+    }
+    let layout_path = std.path.join(root, LAYOUT_FILE)
+    std.sys.write_text(layout_path, append_block(std.sys.Fs.read_text(layout_path)?, LAYOUT_CODE))?
+    let ltests_path = std.path.join(root, LTESTS_FILE)
+    std.sys.write_text(ltests_path, append_block(std.sys.Fs.read_text(ltests_path)?, LAYOUT_TESTS))?
+    let ktests_path = std.path.join(root, KTESTS_FILE)
+    std.sys.write_text(ktests_path, append_block(std.sys.Fs.read_text(ktests_path)?, KEYMAP_TESTS))?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let root = std.sys.Env.arg(0) ?? ".blood/source"
+    try { apply(root)?; 0 } catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("${root}: missing move_pane patch anchors")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("${root}: cannot apply move_pane patch")
+            1
+        },
+    }
+}
+
+test "move_pane patch edits are idempotent" {
+    let once = edit("a\n", "a\n", "a\nb\n") ?? ""
+    assert (edit(once, "a\n", "a\nb\n") ?? "") == "a\nb\n"
+    let appended = append_block("x\n", "one")
+    assert append_block(appended, "two") == "x\n\n${BEGIN}two\n${END}"
+}

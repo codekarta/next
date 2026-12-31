@@ -124,6 +124,7 @@ Ctrl+Z ;; Suspend the running program
 !n {{Cmd+D|Ctrl+Shift+O}} ;; Split right
 !n {{Cmd+Shift+D|Ctrl+Shift+E}} ;; Split down
 !n {{Cmd+Option+Arrow|Ctrl+Shift+Left / Right}} ;; Move between splits
+!n {{Cmd+Ctrl+Shift+Arrow|Ctrl+Alt+Shift+Arrow}} ;; Move split left, right, up, or down (swap or re-dock)
 !nm Cmd+Ctrl+Arrow ;; Resize split
 !n {{Cmd+Shift+E, Cmd+Ctrl+=|Ctrl+Alt+=}} ;; Make splits equal
 !n {{Cmd+Shift+Enter|Ctrl+Shift+Z}} ;; Zoom split{{| (not in the editor)}}
@@ -182,7 +183,7 @@ Left ;; Close preview, collapse folder, select parent, or go up a folder
 Shift+Up / Shift+Down ;; Extend or shrink a highlighted range of files and folders
 F6 ;; Keep this row selected while moving, or release it. Drag a highlighted row to move the group.
 F7 / F8 ;; Copy names / full paths of the highlighted selection
-!n F9, Terminal here ;; Open a shell split at the highlighted folder or file's parent (local)
+!n F9, Terminal here ;; Open a shell split on the right or bottom (menu) at the highlighted folder or file's parent (local)
 Delete ;; Confirm file deletion with an empty search. Originals stay in hidden .next-trash-… folders.
 F11, Undo ;; Undo a move, deletion or rename in this pane. For a drop, use the destination pane.
 !nm Cmd+Z ;; Undo the last file operation with an empty search
@@ -192,7 +193,8 @@ Ctrl+Z ;; Undo the last file operation with an empty search, or undo text edits 
 PageUp / PageDown ;; Move one page when the preview is closed
 Ctrl+U / Ctrl+D ;; Move one page up (empty search) / down
 Home / End ;; First / last item
-Tab / Shift+Tab ;; Next / previous filter
+Tab / Shift+Tab ;; Next / previous filter, including pinned extension filters
+Ctrl+B ;; Open Pins to pin or unpin the current folder, create an extension filter, or manage pins
 . ;; Show or hide hidden items (empty search)
 !nm F2, Cmd+R ;; Rename
 !o F2, Ctrl+R ;; Rename
@@ -225,6 +227,9 @@ Double-click a file ;; Open it
 !nm Cmd+click ;; Open in the default app
 !xm Option+click ;; Open in the default app
 !o Ctrl+click ;; Open in the default app
+Click a pin ;; Open the pinned folder or apply the extension filter
+Click × beside a pin ;; Remove that pin
+Click + ;; Pin or unpin this folder, add a filter, or manage pins
 Click a column heading ;; Sort, or reverse the sort
 Wheel ;; Scroll the list
 # Moving and copying

@@ -7,6 +7,7 @@ pub struct Search {
     pub content: bool = false,
     pub hidden: bool = false,
     pub filter: Filter = .All,
+    pub extensions: Vec<str> = [],
     pub dir: str = "",
     pub mac_home: str = "",
     pub generation: u64 = 0,
@@ -120,6 +121,7 @@ fn allowed(e: Entry, q: Search) -> bool {
 
 fn name_hit(e: Entry, q: Search, mut m: NameMatcher) -> Option<Entry> {
     if q.filter is .Content || !matches_filter(e, q.filter) { return .None }
+    if !matches_extensions(e, q.extensions) { return .None }
     let .Some(rank) = m.rank(e) else { return .None }
     let hit = e.clone()
     hit.rank = rank

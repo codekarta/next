@@ -56,7 +56,7 @@ These are unused by this project in the native window. Check again before relyin
 |---|---|
 | Window-wide on macOS | `Cmd` with B, I, J, O, U, Y |
 | Window-wide on Linux and Windows | `Ctrl+Shift` with D, H, I, J, M, R, U, Y |
-| Files browser | `Ctrl` with B, F, G, L, N, T, V, X, and `F10`, `F12` |
+| Files browser | `Ctrl` with F, G, L, N, T, V, X, and `F10`, `F12` |
 | Editor Normal mode | `K`, `Q`, `U`, `[`, `]`, `\`, `!` (`Ctrl+K` and `Ctrl+W` are used only in Markdown files) |
 | Editor `Space` menu | Any key not listed under [Space menu](#space-menu), such as `b`, `c`, `d`, `g` |
 
@@ -130,6 +130,7 @@ Active in every view inside the native window, except where the last column says
 | Split down | `Cmd+Shift+D` | `Ctrl+Shift+E` | All views |
 | Focus split left / right | `Cmd+Option+Left` / `Right` | `Ctrl+Shift+Left` / `Right` | All views |
 | Focus split up / down | `Cmd+Option+Up` / `Down` | — | All views |
+| Move split left / right / up / down | `Cmd+Ctrl+Shift+Arrow` | `Ctrl+Alt+Shift+Arrow` | All views (swaps with a neighbor, or re-docks on that edge when none exists) |
 | Resize split | `Cmd+Ctrl+Arrow` | — | All views |
 | Equalize splits | `Cmd+Shift+E`, `Cmd+Ctrl+=` | `Ctrl+Alt+=` | All views |
 | Switch SSH files mode | `Cmd+E` | `Ctrl+Shift+B` | SSH sessions and their files mode, including a viewer or editor opened there (macOS and Linux) |
@@ -248,7 +249,7 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `Shift+Up` / `Shift+Down` | Select a range from the starting row. Reverse direction to shrink it. | Files list and search results |
 | `F6` | Keep the current item selected while moving, or release it | Files list and search results |
 | `F7` / `F8` | Copy names / full paths, one per line, for the highlighted selection | Files list and search results |
-| `F9` | Open a shell split in the highlighted folder or the highlighted file's containing folder | Local Files in the native window |
+| `F9` | Open a shell split on the right in the highlighted folder or the highlighted file's containing folder | Local Files in the native window |
 | `Delete` (on Mac, with or without `Fn`) | Confirm deletion of selected files. Cancel is selected first. | Files list with empty search |
 | `Cmd+Z` on macOS in Next, `Ctrl+Z` | Undo the last move, deletion or rename in this pane. For a drop across splits, undo in the destination pane. | Files list with empty search |
 | `F11` | Undo the last file operation, including while searching | Files list and search results |
@@ -263,7 +264,8 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `Left` | Close the preview, or go up a folder if closed | Files search results |
 | `Backspace` | Go up a folder | Files list with empty search on Linux and Windows |
 | `Backspace` (`Delete` on Mac) | Delete a character | Files list while searching |
-| `Tab` / `Shift+Tab` | Next / previous filter | Files list |
+| `Tab` / `Shift+Tab` | Next / previous filter, including pinned extension filters | Files list |
+| `Ctrl+B` | Open the pins menu to pin or unpin the current folder, create an extension filter, or manage pins | Files list |
 | `.` | Show or hide hidden items | Files list with empty search |
 | `F1` | Open help for the files browser, or for SSH in SSH files mode | Files list |
 | `F2` | Rename | Files list |
@@ -329,9 +331,12 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 | Drag a highlighted row | Show up to five names and the remaining count beside the pointer. A selected folder includes its children once. | Files list and search results |
 | Click Copy name, Copy path or Delete | Act on the highlighted selection. Delete asks for confirmation. | Files selection bar |
 | Click Undo | Undo the last move, deletion or rename in this pane | Files status bar |
-| Click Terminal here | Open a shell beside Files at the highlighted folder or file's parent | Local Files toolbar in native windows at least 96 columns wide |
+| Click `Terminal here ▾` | Open a menu to launch a shell on the right or bottom at the highlighted folder or file's parent (`Esc` or click outside to close) | Local Files toolbar in native windows at least 96 columns wide |
 | Click a folder name | Enter it | Files list |
 | Click the Home icon before All | Open the local or remote home folder, clear search and select All | Files filter bar when the home folder is known |
+| Click a pin | Open the pinned folder, or apply the pinned extension filter | Files filter bar |
+| Click `×` beside a pin | Remove that pin | Files filter bar |
+| Click `+` | Open Pins to pin or unpin this folder, add a filter, or manage pins | Files filter bar |
 | Click Content on the right of the search bar | Toggle content search | Local Files list |
 | Click All, Files, Folders or Content | Choose a search mode. Content appears when enabled locally. | Files list while searching |
 | Click Case or Aa | Toggle case sensitivity | Files list while searching |
@@ -787,6 +792,7 @@ Info is the list shown by commands such as `:reg`, `:marks`, and `:set`.
 | Files browser | `files/view.blood`, `rename.blood`, `drag.blood`, `external.blood`, `peek.blood`, `net.blood` |
 | Files text fields and list | `.blood/source/pkg/tui/input.blood`, `kit/table.blood` |
 | Help screen | `view/help.blood`, `patch/help.blood` |
+| Move split pane | `patch/move_pane.blood` |
 | Viewers | `view/ui.blood`, `view/grid.blood`, `view/md_ui.blood` |
 | Editor modes | `view/vim.blood`, `view/vim_motion.blood` |
 | Editor command line | `view/vim_ex.blood` |

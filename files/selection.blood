@@ -42,7 +42,7 @@ fn copy_chosen(mut s: State, full: bool) {
     say(mut s, if full { "Copied paths: ${paths.len()}" } else { "Copied names: ${paths.len()}" }, false)
 }
 
-fn terminal_here(mut s: State) {
+fn terminal_here(mut s: State, down: bool) {
     if on_remote(s) || s.token.len() == 0 {
         say(mut s, "Terminal splits are available in local Next windows", true)
         return
@@ -51,7 +51,8 @@ fn terminal_here(mut s: State) {
         if e.is_dir { e.path.clone() } else { parent_path(e.path) }
     } else { s.dir.clone() }
     if dir.len() > MAX_WIRE_PATH { say(mut s, "Path too long for a split", true); return }
-    send_wire(mut s, "op=split;side=right;shell=1;path=${hex_encode(dir)}")
+    let side = if down { "down" } else { "right" }
+    send_wire(mut s, "op=split;side=${side};shell=1;path=${hex_encode(dir)}")
 }
 
 fn ask_delete(mut s: State) {

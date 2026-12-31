@@ -335,6 +335,37 @@ fn ext_of(name: str) -> str {
     ""
 }
 
+/// Picks the icon for a pinned folder from its path, or for a filter from its
+/// first extension. Unknown names keep the ordinary folder or file icon.
+pub fn icon_for_pin(pin: Pin) -> Icon {
+    if pin.is_folder() {
+        let name = folder_name(pin.folder, "")
+        return icon_for(Entry {
+            name,
+            path: pin.folder.clone(),
+            kind: .Folder,
+            is_dir: true,
+            hidden: false,
+            size: 0,
+            modified_ns: 0,
+        })
+    }
+    if pin.extensions.len() > 0 {
+        let ext = pin.extensions[0].clone()
+        let bare = if ext.starts_with(".") && ext.len() > 1 { ext[1..ext.len()].clone() } else { ext }
+        return icon_for(Entry {
+            name: "file.${bare}",
+            path: "file.${bare}",
+            kind: .File,
+            is_dir: false,
+            hidden: false,
+            size: 0,
+            modified_ns: 0,
+        })
+    }
+    file_icon()
+}
+
 /// Picks the icon for a file or folder from its name and kind.
 pub fn icon_for(entry: Entry) -> Icon {
     if entry.kind is .Link { return link_icon() }

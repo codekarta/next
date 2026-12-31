@@ -8,6 +8,9 @@ pub enum Msg {
     CopyNames,
     CopyPaths,
     TerminalHere,
+    TerminalMenuClose,
+    TerminalRight,
+    TerminalDown,
     DeleteFiles,
     KeepBoth,
     SplitRight,
@@ -26,6 +29,19 @@ pub enum Msg {
     FilterDocs,
     FilterPdf,
     FilterSheet,
+    PinMenu,
+    PinClose,
+    PinAddFolder,
+    PinNewFilter,
+    PinManage,
+    PinManageClose,
+    PinOpen { id: u64 },
+    PinEdit { id: u64 },
+    PinRemove { id: u64 },
+    PinMove { id: u64, up: bool },
+    PinFocus { extensions: bool },
+    PinSave,
+    PinCancel,
     ToggleHidden,
     GoUp,
     GoHome,
@@ -108,6 +124,22 @@ pub struct State {
     /// File waiting to be handed to its desktop app.
     pub launch: str = "",
     pub net: Net = Net {},
+    pub pins: Vec<Pin> = [],
+    /// Selected pinned extension filter, or 0 for a built-in filter.
+    pub pin_filter: u64 = 0,
+    pub pin_menu: bool = false,
+    pub term_menu: bool = false,
+    pub pin_manage: bool = false,
+    pub pin_editor: bool = false,
+    pub pin_edit_id: u64 = 0,
+    pub pin_edit_filter: bool = true,
+    pub pin_ext_focus: bool = false,
+    pub pin_problem: str = "",
+    pub pin_name: tui.TextInputState,
+    pub pin_exts: tui.TextInputState,
+    pub pin_path: str = "",
+    /// Key of the Files control currently held down, or empty.
+    pub pressed: str = "",
 }
 
 pub fn State.blank(move dir: str, move home: str) -> State {
@@ -133,6 +165,8 @@ pub fn State.blank(move dir: str, move home: str) -> State {
         confirm_path: "",
         confirm_name: "",
         view_rows: 12,
+        pin_name: tui.TextInputState.single_line(),
+        pin_exts: tui.TextInputState.single_line(),
     }
 }
 
@@ -196,6 +230,7 @@ pub fn apply_view(mut s: State) needs { std.sys.Fs } {
     if std.os.target_os() == 1u8 && !on_remote(s) { s.request.mac_home = s.home.clone() }
     s.request.hidden = s.show_hidden
     s.request.filter = s.filter
+    s.request.extensions = s.active_extensions()
     s.request.col = s.sort_col
     s.request.desc = s.sort_desc
     s.due = 0
@@ -496,37 +531,378 @@ fn draw_drag_label(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
     }
 }
 
+fn icon_cells(style: IconStyle) -> u64 {
+    match style {
+        .Nerd => 2,
+        .Emoji => 3,
+        .Off => 0,
+    }
+}
+
+fn chip_colors(th: tui.Theme, down: bool, idle: ui.tokens.PackedColor, hover: ui.tokens.PackedColor) -> (ui.tokens.PackedColor, ui.tokens.PackedColor) {
+    if down { (th.overlay, th.overlay) } else { (idle, hover) }
+}
+
 /// A click target that leaves keyboard focus in the search box.
-fn bar_button(mut v: tui.View<Msg>, label: str, gap: str, ink: ui.tokens.PackedColor, move msg: Msg) {
+fn bar_button(mut v: tui.View<Msg>, s: State, key: str, label: str, gap: str, ink: ui.tokens.PackedColor, move msg: Msg) {
     let th = v.theme()
+    let down = s.pressed == key
+    let (idle, hover) = chip_colors(th, down, th.selected, th.overlay)
     v.text(gap, .{})
-    v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: ink, background: th.selected)
+    v.row_keyed(key, height: .fixed(1), background: idle, hover_background: hover) { mut v =>
+        v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: ink, underline: down, bold: down)
+    }
     v.on_click(msg)
 }
 
 /// A filter that only answers clicks. A focusable `v.button` would keep keyboard
 /// focus after a click and take the next Enter away from the list.
-fn filter_button(mut v: tui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+fn filter_button(mut v: tui.View<Msg>, s: State, key: str, label: str, active: bool, move msg: Msg) {
     let th = v.theme()
-    v.row_keyed(key, height: .fixed(1), padding: .x(1), selected: active) { mut v =>
-        v.text(label, height: .fixed(1), foreground: th.text.foreground, bold: active)
+    let down = s.pressed == key
+    let (idle, hover) = chip_colors(th, down, ui.tokens.PackedColor.default(), th.raised)
+    v.row_keyed(key, height: .fixed(1), padding: .x(1), selected: active && !down, background: idle, hover_background: hover) { mut v =>
+        v.text(label, height: .fixed(1), foreground: th.text.foreground, bold: active || down, underline: down)
     }
     v.on_click(msg)
 }
 
-fn step_filter(s: State, back: bool) -> Filter {
+fn sort_heading(mut v: tui.View<Msg>, s: State, col: u64, title: str, width: tui.Sizing, align: ui.tokens.TextAlign) {
+    let th = v.theme()
+    let key = "sort${col}"
+    let down = s.pressed == key
+    let (idle, hover) = chip_colors(th, down, ui.tokens.PackedColor.default(), th.selected)
+    v.row_keyed(key, width: width, height: .fixed(1), background: idle, hover_background: hover) { mut v =>
+        v.text(title, width: .Fill, height: .fixed(1), foreground: th.accent.foreground, bold: true, underline: down, align: align)
+    }
+    v.on_click(.Sort { col })
+}
+
+fn menu_button(mut v: tui.View<Msg>, s: State, key: str, label: str, move msg: Msg, width: tui.Sizing) {
+    let th = v.theme()
+    let down = s.pressed == key
+    v.row_keyed("${key}-hit", width: width, height: .fixed(1), background: if down { th.selected } else { ui.tokens.PackedColor.default() }, hover_background: th.raised) { mut v =>
+        v.button(key, label, msg, width: width)
+    }
+}
+
+fn at_home(s: State) -> bool {
+    s.home.len() > 0 && (s.dir == s.home || s.dir == "${s.home}/" || "${s.dir}/" == s.home)
+}
+
+/// The home button uses the filled home glyph and a wider target so it reads as
+/// the row's icon without making the filter bar taller.
+fn home_button(mut v: tui.View<Msg>, s: State, style: IconStyle, ink: ui.tokens.PackedColor, active: bool, move msg: Msg) {
+    let th = v.theme()
+    let house = if style is .Nerd { std.text.from_scalar(0xF015) } else { "⌂" }
+    let down = s.pressed == "home"
+    let (idle, hover) = chip_colors(th, down, ui.tokens.PackedColor.default(), th.raised)
+    v.row_keyed("home", width: .fixed(3), height: .fixed(1), padding: .x(1), justify: .Center, selected: active && !down, background: idle, hover_background: hover) { mut v =>
+        v.text(house, width: .fixed(3), height: .fixed(1), foreground: ink, bold: true, underline: down, align: .Center)
+    }
+    v.on_click(msg)
+}
+
+fn pin_by_id(s: State, id: u64) -> Option<Pin> {
+    if id == 0 { return .None }
+    for pin in s.pins {
+        if pin.id == id { return .Some(pin.clone()) }
+    }
+    .None
+}
+
+fn pin_index(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.pins.len() {
+        if s.pins[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Extensions for the selected custom filter. Built-in filters and folder pins return none.
+pub fn State.active_extensions(s: State) -> Vec<str> {
+    if s.pin_filter == 0 { return [] }
+    match pin_by_id(s, s.pin_filter) {
+        .Some(pin) => if pin.is_folder() { [] } else { pin.extensions.clone() },
+        .None => [],
+    }
+}
+
+fn pin_display(s: State, pin: Pin) -> str {
+    if pin.is_folder() { "${pin.label}/" } else { pin.label.clone() }
+}
+
+fn pin_bar_label(s: State, pin: Pin) -> str {
+    let text = pin_display(s, pin)
+    ui.tokens.fit(text, 16, .Right)
+}
+
+fn pin_slot(s: State, pin: Pin) -> u64 {
+    icon_cells(s.icons) + std.text.str_width(pin_bar_label(s, pin)) + 2 + 2 + 1
+}
+
+fn same_folder(a: str, b: str) -> bool {
+    a == b || (a.len() > 0 && b.len() > 0 && (a == "${b}/" || "${a}/" == b))
+}
+
+fn current_folder_pin(s: State) -> Option<u64> {
+    for pin in s.pins {
+        if pin.is_folder() && same_folder(pin.folder, s.dir) { return .Some(pin.id) }
+    }
+    .None
+}
+
+fn pin_chip(mut v: tui.View<Msg>, s: State, pin: Pin) {
+    let th = v.theme()
+    let key = "pin${pin.id}"
+    let xkey = "pinx${pin.id}"
+    let down = s.pressed == key || s.pressed == xkey
+    let active = s.pin_filter == pin.id
+    let (idle, hover) = chip_colors(th, down, ui.tokens.PackedColor.default(), th.raised)
+    let pin_label = pin_bar_label(s, pin)
+    v.row_keyed(key, height: .fixed(1), padding: .x(1), selected: active && !down, background: idle, hover_background: hover) { mut v =>
+        draw_icon(mut v, icon_for_pin(pin), s.icons)
+        v.text(pin_label, height: .fixed(1), foreground: th.text.foreground, bold: active || down, underline: down)
+        v.row_keyed(xkey, width: .fixed(2), height: .fixed(1), hover_background: th.selected) { mut v =>
+            v.text("×", width: .fixed(2), height: .fixed(1), foreground: th.quiet.foreground, align: .Center)
+        }
+        v.on_click(.PinRemove { id: pin.id })
+    }
+    v.on_click(.PinOpen { id: pin.id })
+}
+
+fn active_filter_label(s: State) -> str {
+    if s.pin_filter != 0 {
+        if pin_by_id(s, s.pin_filter) is .Some(pin) && !pin.is_folder() { return pin.label.clone() }
+    }
+    filter_label(s.filter)
+}
+
+fn filter_slot(label: str) -> u64 {
+    std.text.str_width(label) + 2 + 1
+}
+
+/// Cells taken by the home button, built-in filters, divider, + and right-hand
+/// controls. Pins only use what remains so Hidden stays visible.
+fn filter_bar_reserve(s: State, width: u16, local: bool, searching: bool) -> u64 {
+    let used = 2u64
+    if s.home.len() > 0 { used += 5 + 1 }
+    if searching {
+        used += filter_slot("All")
+        used += filter_slot("Files")
+        used += filter_slot("Folders")
+        if local && s.request.content { used += filter_slot("Content") }
+        used += filter_slot(if width >= 76 { "F4 Case" } else { "Aa" })
+        if local { used += filter_slot(if width >= 76 { "F5 Include ignored" } else { "+Ignored" }) }
+    } else {
+        used += filter_slot("All")
+        used += filter_slot("Folders")
+        used += filter_slot("Files")
+        used += filter_slot("Images")
+        used += filter_slot("Docs")
+        used += filter_slot("PDF")
+        used += filter_slot("Sheet")
+    }
+    used += 1 + 1
+    used += filter_slot("+")
+    used += filter_slot(if s.show_hidden { "Hidden on" } else { "Hidden off" })
+    if !searching { used += 2 + std.text.str_width(active_filter_label(s)) }
+    used + 1
+}
+
+fn store_pins(mut s: State) needs { std.sys.Fs } {
+    if s.pin_path.len() == 0 { return }
+    if !save_pins(s.pin_path, s.pins.clone()) {
+        s.notice = "Could not save pinned shortcuts"
+        s.notice_bad = true
+    }
+}
+
+/// Loads saved pins when a Files pane starts.
+pub fn load_saved_pins(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.pin_path = pins_path()
+    s.pins = load_pins(s.pin_path)
+}
+
+fn choose_builtin(mut s: State, filter: Filter) {
+    s.filter = filter
+    s.pin_filter = 0
+}
+
+fn step_filter(s: State, back: bool) -> (Filter, u64) {
     let filter = s.filter
-    let order: Vec<Filter> = [.All, .Folders, .Files, .Images, .Docs, .Pdf, .Sheet]
-    if s.search.text().len() > 0 {
-        order = [.All, .Files, .Folders]
-        if !on_remote(s) && s.request.content { order.push(.Content) }
+    let searches = s.search.text().len() > 0
+    let order: Vec<(Filter, u64)> = []
+    if searches {
+        order.push((.All, 0))
+        order.push((.Files, 0))
+        order.push((.Folders, 0))
+        if !on_remote(s) && s.request.content { order.push((.Content, 0)) }
+    } else {
+        order.push((.All, 0))
+        order.push((.Folders, 0))
+        order.push((.Files, 0))
+        order.push((.Images, 0))
+        order.push((.Docs, 0))
+        order.push((.Pdf, 0))
+        order.push((.Sheet, 0))
+    }
+    if !on_remote(s) {
+        for pin in s.pins {
+            if !pin.is_folder() { order.push((.Files, pin.id)) }
+        }
     }
     for i in 0..order.len() {
-        if order[i] == filter {
+        let current = if s.pin_filter != 0 { order[i].1 == s.pin_filter } else { order[i].1 == 0 && order[i].0 == filter }
+        if current {
             return order[(i + if back { order.len() - 1 } else { 1 }) % order.len()]
         }
     }
-    .All
+    (.All, 0)
+}
+
+fn next_pin_id(s: State) -> u64 {
+    let next = 1u64
+    for pin in s.pins {
+        if pin.id >= next { next = pin.id + 1 }
+    }
+    next
+}
+
+fn close_pin_overlays(mut s: State) {
+    s.pin_menu = false
+    s.pin_manage = false
+    s.pin_editor = false
+    s.pin_problem = ""
+}
+
+fn open_pin(mut s: State, id: u64) needs { std.sys.Fs } {
+    close_pin_overlays(mut s)
+    let .Some(pin) = pin_by_id(s, id) else {
+        if s.pin_filter == id {
+            choose_builtin(mut s, .All)
+            apply_view(mut s)
+        }
+        return
+    }
+    if on_remote(s) {
+        say(mut s, "Pinned shortcuts are available in local Files", true)
+        return
+    }
+    if pin.is_folder() {
+        let folder = pin.folder.clone()
+        choose_builtin(mut s, .All)
+        enter_dir(mut s, move folder)
+        return
+    }
+    s.filter = .Files
+    s.pin_filter = id
+    apply_view(mut s)
+}
+
+fn begin_new_filter(mut s: State) {
+    close_pin_overlays(mut s)
+    s.pin_editor = true
+    s.pin_edit_id = 0
+    s.pin_edit_filter = true
+    s.pin_ext_focus = false
+    s.pin_name.clear()
+    s.pin_exts.clear()
+}
+
+fn begin_edit_pin(mut s: State, id: u64) {
+    let .Some(pin) = pin_by_id(s, id) else { return }
+    close_pin_overlays(mut s)
+    s.pin_editor = true
+    s.pin_manage = false
+    s.pin_edit_id = id
+    s.pin_edit_filter = !pin.is_folder()
+    s.pin_ext_focus = false
+    s.pin_name.set_text(pin.label)
+    s.pin_exts.set_text(extensions_text(pin.extensions))
+}
+
+fn pin_name_taken(s: State, label: str, editing: u64) -> bool {
+    let folded = std.text.lower(label)
+    for pin in s.pins {
+        if pin.id != editing && std.text.lower(pin.label) == folded { return true }
+    }
+    false
+}
+
+fn save_pin_editor(mut s: State) needs { std.sys.Fs } {
+    let label = s.pin_name.text().trim().clone()
+    if label.len() == 0 {
+        s.pin_problem = "Enter a name"
+        return
+    }
+    if pin_name_taken(s, label, s.pin_edit_id) {
+        s.pin_problem = "That name is already pinned"
+        return
+    }
+    let exts = if s.pin_edit_filter { parse_extensions(s.pin_exts.text()) } else { [] }
+    if s.pin_edit_filter && exts.len() == 0 {
+        s.pin_problem = "Add at least one extension, such as log or .yaml"
+        return
+    }
+    if s.pin_edit_id == 0 {
+        s.pins.push(Pin { id: next_pin_id(s), label, folder: "", extensions: exts })
+    } else {
+        let .Some(i) = pin_index(s, s.pin_edit_id) else {
+            s.pin_problem = "That pin no longer exists"
+            return
+        }
+        if s.pin_edit_filter {
+            s.pins[i].label = label
+            s.pins[i].extensions = exts
+        } else {
+            s.pins[i].label = label
+        }
+    }
+    s.pin_editor = false
+    s.pin_problem = ""
+    store_pins(mut s)
+    if s.pin_filter != 0 { apply_view(mut s) }
+}
+
+fn add_folder_pin(mut s: State) needs { std.sys.Fs } {
+    s.pin_menu = false
+    if on_remote(s) {
+        say(mut s, "Pinned shortcuts are available in local Files", true)
+        return
+    }
+    for pin in s.pins {
+        if pin.is_folder() && pin.folder == s.dir { say(mut s, "This folder is already pinned", false); return }
+    }
+    let label = folder_name(s.dir, s.home)
+    let shown = if label.len() == 0 { "/" } else { label }
+    s.pins.push(Pin { id: next_pin_id(s), label: shown.clone(), folder: s.dir.clone(), extensions: [] })
+    store_pins(mut s)
+    say(mut s, "Pinned folder ${shown}", false)
+}
+
+fn remove_pin(mut s: State, id: u64) needs { std.sys.Fs } {
+    let .Some(i) = pin_index(s, id) else { return }
+    try { let _ = s.pins.remove(i)? } catch { std.NotFound { .. } => return }
+    if s.pin_filter == id {
+        choose_builtin(mut s, .All)
+        apply_view(mut s)
+    }
+    store_pins(mut s)
+}
+
+fn move_pin(mut s: State, id: u64, up: bool) needs { std.sys.Fs } {
+    let .Some(i) = pin_index(s, id) else { return }
+    let j = if up {
+        if i == 0 { return }
+        i - 1
+    } else {
+        if i + 1 >= s.pins.len() { return }
+        i + 1
+    }
+    let a = s.pins[i].clone()
+    s.pins[i] = s.pins[j].clone()
+    s.pins[j] = a
+    store_pins(mut s)
 }
 
 pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
@@ -534,6 +910,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
     let rows = v.height()
     let width = v.width()
     s.view_rows = if rows > chrome { (rows - chrome).to_u64() } else { 1 }
+    if s.term_menu && (on_remote(s) || s.token.len() == 0 || width < 96) { s.term_menu = false }
     s.table.clamp(s.visible.len(), s.view_rows)
     size_peek(mut s, width.to_u64())
     let th = v.theme()
@@ -556,17 +933,17 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 let close = if nerd { std.text.from_scalar(0xF0156) } else { "✕" }
                 let words = width >= (if on_remote(s) { 80u16 } else { 72u16 })
                 let gap = if width >= 32 { "  " } else { " " }
-                if width >= 48 { bar_button(mut v, "?", gap, th.text.foreground, .ShowHelp) }
-                if !on_remote(s) && width >= 96 { bar_button(mut v, "Terminal here", gap, th.text.foreground, .TerminalHere) }
-                if on_remote(s) && width >= 40 { bar_button(mut v, "Local", gap, th.text.foreground, .SplitLocal) }
-                bar_button(mut v, if words { "${right} Split right" } else { right }, gap, th.text.foreground, .SplitRight)
-                bar_button(mut v, if words { "${down} Split down" } else { down }, gap, th.text.foreground, .SplitDown)
-                bar_button(mut v, close, gap, th.danger.foreground, .ClosePane)
+                if width >= 48 { bar_button(mut v, s, "help", "?", gap, th.text.foreground, .ShowHelp) }
+                if !on_remote(s) && width >= 96 { bar_button(mut v, s, "term-here", "Terminal here ▾", gap, th.text.foreground, .TerminalHere) }
+                if on_remote(s) && width >= 40 { bar_button(mut v, s, "local", "Local", gap, th.text.foreground, .SplitLocal) }
+                bar_button(mut v, s, "split-right", if words { "${right} Split right" } else { right }, gap, th.text.foreground, .SplitRight)
+                bar_button(mut v, s, "split-down", if words { "${down} Split down" } else { down }, gap, th.text.foreground, .SplitDown)
+                bar_button(mut v, s, "close-pane", close, gap, th.danger.foreground, .ClosePane)
             } else {
                 v.text_untrusted(shown_path(s), foreground: th.text.foreground)
                 v.spacer(.Fill, .fixed(1))
                 v.text("${s.visible.len()} items", foreground: th.quiet.foreground)
-                if width >= 48 { bar_button(mut v, "?", " ", th.text.foreground, .ShowHelp) }
+                if width >= 48 { bar_button(mut v, s, "help", "?", " ", th.text.foreground, .ShowHelp) }
             }
         }
         let searching = s.search.text().len() > 0
@@ -580,33 +957,43 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 let value = if s.request.content { "on" } else { "off" }
                 v.col_keyed("content-option", width: .fixed(if full { 16 } else { 10 }), height: .fixed(3)) { mut v =>
                     v.spacer(.Fill, .fixed(1))
-                    filter_button(mut v, "content", "${label} ${value}", s.request.content, .ToggleContent)
+                    filter_button(mut v, s, "content", "${label} ${value}", s.request.content, .ToggleContent)
                 }
             }
         }
         v.row_keyed("filters", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.sunken) { mut v =>
             if s.home.len() > 0 {
-                let house = if s.icons is .Nerd { std.text.from_scalar(0xF02DC) } else { "⌂" }
-                filter_button(mut v, "home", house, false, .GoHome)
+                home_button(mut v, s, s.icons, th.accent.foreground, at_home(s), .GoHome)
             }
-            filter_button(mut v, "all", "All", s.filter is .All, .FilterAll)
+            filter_button(mut v, s, "all", "All", s.pin_filter == 0 && s.filter is .All, .FilterAll)
             if searching {
-                filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
-                filter_button(mut v, "folders", "Folders", s.filter is .Folders, .FilterFolders)
-                if local && s.request.content { filter_button(mut v, "text", "Content", s.filter is .Content, .FilterContent) }
-                filter_button(mut v, "case", if width >= 76 { "F4 Case" } else { "Aa" }, s.request.sensitive, .ToggleCase)
-                if local { filter_button(mut v, "include", if width >= 76 { "F5 Include ignored" } else { "+Ignored" }, s.request.include, .ToggleExcluded) }
+                filter_button(mut v, s, "files", "Files", s.pin_filter == 0 && s.filter is .Files, .FilterFiles)
+                filter_button(mut v, s, "folders", "Folders", s.pin_filter == 0 && s.filter is .Folders, .FilterFolders)
+                if local && s.request.content { filter_button(mut v, s, "text", "Content", s.pin_filter == 0 && s.filter is .Content, .FilterContent) }
+                filter_button(mut v, s, "case", if width >= 76 { "F4 Case" } else { "Aa" }, s.request.sensitive, .ToggleCase)
+                if local { filter_button(mut v, s, "include", if width >= 76 { "F5 Include ignored" } else { "+Ignored" }, s.request.include, .ToggleExcluded) }
             } else {
-                filter_button(mut v, "folders", "Folders", s.filter is .Folders, .FilterFolders)
-                filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
-                filter_button(mut v, "images", "Images", s.filter is .Images, .FilterImages)
-                filter_button(mut v, "docs", "Docs", s.filter is .Docs, .FilterDocs)
-                filter_button(mut v, "pdf", "PDF", s.filter is .Pdf, .FilterPdf)
-                filter_button(mut v, "sheet", "Sheet", s.filter is .Sheet, .FilterSheet)
+                filter_button(mut v, s, "folders", "Folders", s.pin_filter == 0 && s.filter is .Folders, .FilterFolders)
+                filter_button(mut v, s, "files", "Files", s.pin_filter == 0 && s.filter is .Files, .FilterFiles)
+                filter_button(mut v, s, "images", "Images", s.pin_filter == 0 && s.filter is .Images, .FilterImages)
+                filter_button(mut v, s, "docs", "Docs", s.pin_filter == 0 && s.filter is .Docs, .FilterDocs)
+                filter_button(mut v, s, "pdf", "PDF", s.pin_filter == 0 && s.filter is .Pdf, .FilterPdf)
+                filter_button(mut v, s, "sheet", "Sheet", s.pin_filter == 0 && s.filter is .Sheet, .FilterSheet)
             }
+            v.text("│", foreground: th.quiet.foreground)
+            let reserve = filter_bar_reserve(s, width, local, searching)
+            let available = if width.to_u64() > reserve { width.to_u64() - reserve } else { 0 }
+            let pin_cells = 0u64
+            for pin in s.pins {
+                let cost = pin_slot(s, pin)
+                if pin_cells + cost > available { break }
+                pin_chip(mut v, s, pin)
+                pin_cells += cost
+            }
+            filter_button(mut v, s, "pins-add", "+", false, .PinMenu)
             v.spacer(.Fill, .fixed(1))
-            filter_button(mut v, "hidden", if s.show_hidden { "Hidden on" } else { "Hidden off" }, s.show_hidden, .ToggleHidden)
-            if !searching { v.text("  ${filter_label(s.filter)}", foreground: th.quiet.foreground) }
+            filter_button(mut v, s, "hidden", if s.show_hidden { "Hidden on" } else { "Hidden off" }, s.show_hidden, .ToggleHidden)
+            if !searching { v.text("  ${active_filter_label(s)}", foreground: th.quiet.foreground) }
         }
         let lw = list_width(s).to_u16()
         v.row_keyed("split", width: .Fill, height: .Fill) { mut v =>
@@ -621,8 +1008,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                     } else {
                         for c in 0..cols.len() {
                             if !column_shown(c, lw) { continue }
-                            v.text(sort_title(cols[c].title, c, s), width: cols[c].width, height: .fixed(1), foreground: th.accent.foreground, bold: true, align: cols[c].align)
-                            v.on_click(.Sort { col: c })
+                            sort_heading(mut v, s, c, sort_title(cols[c].title, c, s), cols[c].width, cols[c].align)
                         }
                     }
                 }
@@ -726,15 +1112,15 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
             if s.notice.len() > 0 {
                 v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
                     v.text_untrusted(s.notice, width: .Fill, height: .fixed(1), foreground: if s.notice_bad { th.danger.foreground } else { th.ok.foreground }, bold: true)
-                    if s.history.len() > 0 { bar_button(mut v, "Undo", " ", th.text.foreground, .UndoFiles) }
+                    if s.history.len() > 0 { bar_button(mut v, s, "undo", "Undo", " ", th.text.foreground, .UndoFiles) }
                 }
             } else if s.marks.len() > 0 || (selection_count(s) > 0 && s.error.len() == 0 && s.progress.len() == 0 && !searching) {
                 v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { mut v =>
                     v.text("${selection_count(s)} selected", foreground: th.accent.foreground, bold: true)
-                    bar_button(mut v, "Copy name", "", th.text.foreground, .CopyNames)
-                    bar_button(mut v, "Copy path", "", th.text.foreground, .CopyPaths)
-                    bar_button(mut v, "Delete", "", th.danger.foreground, .DeleteFiles)
-                    if s.history.len() > 0 { bar_button(mut v, "Undo", "", th.text.foreground, .UndoFiles) }
+                    bar_button(mut v, s, "copy-name", "Copy name", "", th.text.foreground, .CopyNames)
+                    bar_button(mut v, s, "copy-path", "Copy path", "", th.text.foreground, .CopyPaths)
+                    bar_button(mut v, s, "delete", "Delete", "", th.danger.foreground, .DeleteFiles)
+                    if s.history.len() > 0 { bar_button(mut v, s, "undo", "Undo", "", th.text.foreground, .UndoFiles) }
                 }
             } else {
                 let left = if s.error.len() > 0 { s.error.clone() }
@@ -795,7 +1181,165 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 .CancelOpen,
             )
         }
+        if s.term_menu { draw_term_menu(s, mut v) }
+        if s.pin_menu { draw_pin_menu(s, mut v) }
+        if s.pin_manage { draw_pin_manage(s, mut v) }
+        if s.pin_editor { draw_pin_editor(mut s, mut v) }
     }
+}
+
+fn term_menu_offset(style: IconStyle) -> i16 {
+    let nerd = style is .Nerd
+    let right = if nerd { std.text.from_scalar(0xF0BCC) } else { "◫" }
+    let down = if nerd { std.text.from_scalar(0xF0BCB) } else { "⊟" }
+    let close = if nerd { std.text.from_scalar(0xF0156) } else { "✕" }
+    // Matches row 0 right-edge padding, gap and button widths at width >= 96.
+    let after = 1u64
+        + (std.text.str_width(close) + 2) + 2
+        + (std.text.str_width("${down} Split down") + 2) + 2
+        + (std.text.str_width("${right} Split right") + 2) + 2
+    after.to_i16()
+}
+
+fn draw_term_menu(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let nerd = s.icons is .Nerd
+    let right = if nerd { std.text.from_scalar(0xF0BCC) } else { "◫" }
+    let down = if nerd { std.text.from_scalar(0xF0BCB) } else { "⊟" }
+    let o = tui.Overlay {
+        width: .fixed(22),
+        height: .Hug,
+        anchor: .TopRight,
+        offset_x: term_menu_offset(s.icons),
+        offset_y: 1,
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1),
+        backdrop: true,
+        backdrop_alpha: 0,
+        trap_focus: true,
+    }
+    v.overlay("term-menu", o) { mut v =>
+        menu_button(mut v, s, "term-right", "${right} Open on right", .TerminalRight, .Fill)
+        menu_button(mut v, s, "term-down", "${down} Open on bottom", .TerminalDown, .Fill)
+    }
+    v.on_backdrop_click(.TerminalMenuClose)
+}
+
+fn draw_pin_menu(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    tui.kit.modal(mut v, "pin-menu", "Pins", tui.Overlay { width: .fixed(48), height: .Hug }) { mut v =>
+        if current_folder_pin(s) is .Some(id) {
+            menu_button(mut v, s, "pin-folder", "Unpin this folder", .PinRemove { id }, .Fill)
+        } else {
+            menu_button(mut v, s, "pin-folder", "Pin current folder", .PinAddFolder, .Fill)
+        }
+        menu_button(mut v, s, "pin-filter", "New filter…", .PinNewFilter, .Fill)
+        menu_button(mut v, s, "pin-manage", "Manage pins…", .PinManage, .Fill)
+        v.text("Click × on a pin to remove it. Use + to pin this folder or a file extension filter.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        menu_button(mut v, s, "pin-close", "Close", .PinClose, .Fill)
+    }
+}
+
+fn draw_pin_manage(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    tui.kit.modal(mut v, "pin-manager", "Pinned shortcuts", tui.Overlay { width: .fixed(68), height: .Hug }) { mut v =>
+        if s.pins.len() == 0 {
+            v.text("No pins yet. Add the current folder or a filter from +.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        } else {
+            for pin in s.pins {
+                let label = pin_display(s, pin)
+                let detail = if pin.is_folder() {
+                    display_path(pin.folder, s.home)
+                } else {
+                    extensions_text(pin.extensions)
+                }
+                v.row_keyed("pinrow${pin.id}", width: .Fill, gap: 1) { mut v =>
+                    draw_icon(mut v, icon_for_pin(pin), s.icons)
+                    menu_button(mut v, s, "pinopen${pin.id}", ui.tokens.fit(label, 16, .Right), .PinOpen { id: pin.id }, .fixed(20))
+                    v.text(ui.tokens.fit(terminal.sanitize(detail), 22, .Right), width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                    menu_button(mut v, s, "pinup${pin.id}", "↑", .PinMove { id: pin.id, up: true }, .fixed(4))
+                    menu_button(mut v, s, "pindown${pin.id}", "↓", .PinMove { id: pin.id, up: false }, .fixed(4))
+                    menu_button(mut v, s, "pinedit${pin.id}", "Rename", .PinEdit { id: pin.id }, .fixed(9))
+                    menu_button(mut v, s, "pinrm${pin.id}", "Remove", .PinRemove { id: pin.id }, .fixed(9))
+                }
+            }
+        }
+        v.row_keyed("pin-manage-actions", width: .Fill, gap: 1) { mut v =>
+            if current_folder_pin(s) is .Some(id) {
+                menu_button(mut v, s, "pin-manage-folder", "Unpin this folder", .PinRemove { id }, .Fill)
+            } else {
+                menu_button(mut v, s, "pin-manage-folder", "Pin current folder", .PinAddFolder, .Fill)
+            }
+            menu_button(mut v, s, "pin-manage-filter", "New filter…", .PinNewFilter, .Fill)
+        }
+        menu_button(mut v, s, "pin-manage-close", "Close", .PinManageClose, .Fill)
+    }
+}
+
+fn draw_pin_editor(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let editing = s.pin_edit_id != 0
+    let title = if s.pin_edit_filter {
+        if editing { "Edit filter" } else { "New filter" }
+    } else { "Rename pin" }
+    tui.kit.modal(mut v, "pin-editor", title, tui.Overlay { width: .fixed(58), height: .Hug }) { mut v =>
+        v.text("Name", foreground: th.quiet.foreground)
+        v.row_keyed("pin-name-row", width: .Fill) { mut v =>
+            tui.text_input_themed(mut v, "pin-name", mut s.pin_name, "Filter name", height: .fixed(1), width: .Fill, border: .Rounded, padding: .x(1), background: if !s.pin_ext_focus { th.raised } else { th.base })
+        }
+        v.on_click(.PinFocus { extensions: false })
+        if s.pin_edit_filter {
+            v.text("Extensions", foreground: th.quiet.foreground)
+            v.row_keyed("pin-ext-row", width: .Fill) { mut v =>
+                tui.text_input_themed(mut v, "pin-exts", mut s.pin_exts, "log, yaml, json", height: .fixed(1), width: .Fill, border: .Rounded, padding: .x(1), background: if s.pin_ext_focus { th.raised } else { th.base })
+            }
+            v.on_click(.PinFocus { extensions: true })
+            v.text("Separate extensions with commas or spaces. A leading dot is optional.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+        if s.pin_problem.len() > 0 {
+            v.text(s.pin_problem, width: .Fill, wrap: true, foreground: th.danger.foreground, bold: true)
+        }
+        v.text("Tab switches fields · Enter saves · Esc cancels", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        v.row_keyed("pin-editor-actions", width: .Fill, gap: 1, justify: .End) { mut v =>
+            menu_button(mut v, s, "pin-cancel", "Cancel", .PinCancel, .Hug)
+            menu_button(mut v, s, "pin-save", "Save", .PinSave, .Hug)
+        }
+    }
+}
+
+fn pin_editor_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        close_pin_overlays(mut s)
+        return .Redraw
+    }
+    let back = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
+    if back || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        if s.pin_edit_filter { s.pin_ext_focus = !s.pin_ext_focus }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        save_pin_editor(mut s)
+        return .Redraw
+    }
+    let .Some(key) = key_event(ev) else { return .None }
+    if key.kind == terminal.KEY_RELEASE { return .None }
+    if s.pin_edit_filter && s.pin_ext_focus {
+        match s.pin_exts.handle_key(key) {
+            .Changed => s.pin_problem = "",
+            .Submit => save_pin_editor(mut s),
+            _ => (),
+        }
+    } else {
+        match s.pin_name.handle_key(key) {
+            .Changed => s.pin_problem = "",
+            .Submit => save_pin_editor(mut s),
+            _ => (),
+        }
+    }
+    .Redraw
 }
 
 fn key_event(ev: terminal.Event) -> Option<tui.KeyEvent> {
@@ -812,8 +1356,71 @@ pub fn on_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
     act
 }
 
+fn press_key(msg: Msg) -> str {
+    match msg {
+        .UndoFiles => "undo",
+        .DeleteYes => "delete-yes",
+        .DeleteNo => "delete-no",
+        .CopyNames => "copy-name",
+        .CopyPaths => "copy-path",
+        .TerminalHere => "term-here",
+        .TerminalMenuClose => "",
+        .TerminalRight => "term-right",
+        .TerminalDown => "term-down",
+        .DeleteFiles => "delete",
+        .KeepBoth => "keep-both",
+        .SplitRight => "split-right",
+        .SplitDown => "split-down",
+        .ClosePane => "close-pane",
+        .CancelClash => "cancel-clash",
+        .Sort { col } => "sort${col}",
+        .FilterAll => "all",
+        .FilterContent => "text",
+        .ToggleContent => "content",
+        .ToggleCase => "case",
+        .ToggleExcluded => "include",
+        .FilterFolders => "folders",
+        .FilterFiles => "files",
+        .FilterImages => "images",
+        .FilterDocs => "docs",
+        .FilterPdf => "pdf",
+        .FilterSheet => "sheet",
+        .PinMenu => "pins-add",
+        .PinClose => "pin-close",
+        .PinAddFolder => "pin-folder",
+        .PinNewFilter => "pin-filter",
+        .PinManage => "pin-manage",
+        .PinManageClose => "pin-manage-close",
+        .PinOpen { id } => "pin${id}",
+        .PinEdit { id } => "pinedit${id}",
+        .PinRemove { id } => "pinx${id}",
+        .PinMove { id, up } => if up { "pinup${id}" } else { "pindown${id}" },
+        .PinFocus { .. } => "",
+        .PinSave => "pin-save",
+        .PinCancel => "pin-cancel",
+        .ToggleHidden => "hidden",
+        .GoUp => "",
+        .GoHome => "home",
+        .GoHere => "",
+        .ConfirmOpen => "confirm-open",
+        .CancelOpen => "cancel-open",
+        .Quit => "",
+        .PeekPrev => "peek-prev",
+        .PeekNext => "peek-next",
+        .ClosePeek => "peek-close",
+        .OpenExternal => "peek-app",
+        .SplitLocal => "local",
+        .AskYes => "ask-yes",
+        .AskNo => "ask-no",
+        .ShowHelp => "help",
+        .Wake => "",
+    }
+}
+
 fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
     if msg is .Wake { return if s.pending is .Stay { .Redraw } else { .Quit } }
+    let held = press_key(msg)
+    if held.len() > 0 { s.pressed = held }
     if s.deleting.len() > 0 {
         if msg is .DeleteYes { confirm_delete(mut s) }
         else if msg is .DeleteNo { s.deleting = [] }
@@ -825,7 +1432,19 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         .DeleteYes | .DeleteNo => .None,
         .CopyNames => { copy_chosen(mut s, false); .Redraw },
         .CopyPaths => { copy_chosen(mut s, true); .Redraw },
-        .TerminalHere => { terminal_here(mut s); .Redraw },
+        .TerminalHere => {
+            if on_remote(s) || s.token.len() == 0 {
+                terminal_here(mut s, false)
+            } else {
+                let was_open = s.term_menu
+                close_pin_overlays(mut s)
+                s.term_menu = !was_open
+            }
+            .Redraw
+        },
+        .TerminalMenuClose => { s.term_menu = false; .Redraw },
+        .TerminalRight => { s.term_menu = false; terminal_here(mut s, false); .Redraw },
+        .TerminalDown => { s.term_menu = false; terminal_here(mut s, true); .Redraw },
         .DeleteFiles => { ask_delete(mut s); .Redraw },
         .UndoFiles => { undo_last(mut s); .Redraw },
         .Wake => .None,
@@ -865,12 +1484,12 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         },
         .ToggleContent => {
             s.request.content = !s.request.content
-            if s.filter is .Content || s.request.content { s.filter = .All }
+            if s.filter is .Content || s.request.content { choose_builtin(mut s, .All) }
             apply_view(mut s)
             .Redraw
         },
         .FilterContent => {
-            s.filter = .Content
+            choose_builtin(mut s, .Content)
             apply_view(mut s)
             .Redraw
         },
@@ -885,40 +1504,71 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
             .Redraw
         },
         .FilterAll => {
-            s.filter = .All
+            choose_builtin(mut s, .All)
             apply_view(mut s)
             .Redraw
         },
         .FilterFolders => {
-            s.filter = .Folders
+            choose_builtin(mut s, .Folders)
             apply_view(mut s)
             .Redraw
         },
         .FilterFiles => {
-            s.filter = .Files
+            choose_builtin(mut s, .Files)
             apply_view(mut s)
             .Redraw
         },
         .FilterImages => {
-            s.filter = .Images
+            choose_builtin(mut s, .Images)
             apply_view(mut s)
             .Redraw
         },
         .FilterDocs => {
-            s.filter = .Docs
+            choose_builtin(mut s, .Docs)
             apply_view(mut s)
             .Redraw
         },
         .FilterPdf => {
-            s.filter = .Pdf
+            choose_builtin(mut s, .Pdf)
             apply_view(mut s)
             .Redraw
         },
         .FilterSheet => {
-            s.filter = .Sheet
+            choose_builtin(mut s, .Sheet)
             apply_view(mut s)
             .Redraw
         },
+        .PinMenu => {
+            let was_open = s.pin_menu
+            close_pin_overlays(mut s)
+            s.term_menu = false
+            s.pin_menu = !was_open
+            .Redraw
+        },
+        .PinClose | .PinManageClose | .PinCancel => {
+            close_pin_overlays(mut s)
+            .Redraw
+        },
+        .PinAddFolder => { add_folder_pin(mut s); .Redraw },
+        .PinNewFilter => { begin_new_filter(mut s); .Redraw },
+        .PinManage => {
+            close_pin_overlays(mut s)
+            s.pin_manage = true
+            .Redraw
+        },
+        .PinOpen { id } => { open_pin(mut s, id); .Redraw },
+        .PinEdit { id } => { begin_edit_pin(mut s, id); .Redraw },
+        .PinRemove { id } => {
+            remove_pin(mut s, id)
+            if s.pin_menu { close_pin_overlays(mut s) }
+            .Redraw
+        },
+        .PinMove { id, up } => { move_pin(mut s, id, up); .Redraw },
+        .PinFocus { extensions } => {
+            if s.pin_edit_filter { s.pin_ext_focus = extensions }
+            .Redraw
+        },
+        .PinSave => { save_pin_editor(mut s); .Redraw },
         .ToggleHidden => {
             s.show_hidden = !s.show_hidden
             apply_view(mut s)
@@ -931,7 +1581,7 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         .GoHome => {
             if s.home.len() > 0 {
                 let home = s.home.clone()
-                s.filter = .All
+                choose_builtin(mut s, .All)
                 enter_dir(mut s, move home)
             }
             .Redraw
@@ -952,12 +1602,17 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
 }
 
 pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    let lifted = if ev is .Mouse { kind, .. } {
+        kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE
+    } else { false }
+    if lifted { s.pressed = "" }
     let previous = s.table.selected
     let act = handle_event(mut s, ev, rx)
     if previous != s.table.selected && !range_key(ev) && s.drag.held.len() == 0 {
         end_range(mut s)
     }
     if !(act is .Quit) { follow_peek(mut s) }
+    if lifted && act is .None { return .Redraw }
     act
 }
 
@@ -965,6 +1620,29 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
     if s.deleting.len() > 0 {
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { s.deleting = [] }
         return .Redraw
+    }
+    if s.pin_editor {
+        if ev is .Paste { span } {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end > rx.len() { return .None }
+            let text = std.text.from_utf8_lossy(rx[start..end])
+            let changed = if s.pin_edit_filter && s.pin_ext_focus {
+                s.pin_exts.paste(text)
+            } else {
+                s.pin_name.paste(text)
+            }
+            if changed { s.pin_problem = "" }
+            return .Redraw
+        }
+        return pin_editor_key(mut s, ev)
+    }
+    if s.pin_menu || s.pin_manage {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            close_pin_overlays(mut s)
+            return .Redraw
+        }
+        return .None
     }
     if ev is .Paste { span } {
         let start = span.off.to_u64()
@@ -977,6 +1655,13 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
             return .Redraw
         }
         return if s.pending is .Quit { .Quit } else { .Redraw }
+    }
+    if s.term_menu {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            s.term_menu = false
+            return .Redraw
+        }
+        return .None
     }
     if !(s.net.ask is .None) { return ask_key(mut s, ev) }
     if s.renaming.path.len() > 0 {
@@ -1035,6 +1720,12 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         }
         return .None
     }
+    if tui.matches_chord(tui.chord('b', terminal.MOD_CTRL), ev) {
+        let was_open = s.pin_menu
+        close_pin_overlays(mut s)
+        s.pin_menu = !was_open
+        return .Redraw
+    }
     if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
         if net_escape(mut s) { return .Redraw }
         if s.marks.len() > 0 { s.anchor = .None; s.marks = Set.new<str>(); return .Redraw }
@@ -1057,7 +1748,7 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 5, 0), ev) { toggle_mark(mut s); return .Redraw }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 6, 0), ev) { return on_msg(mut s, .CopyNames) }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 7, 0), ev) { return on_msg(mut s, .CopyPaths) }
-    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 8, 0), ev) { return on_msg(mut s, .TerminalHere) }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 8, 0), ev) { return on_msg(mut s, .TerminalRight) }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 10, 0), ev) || (s.search.text().len() == 0 &&
         (tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('z', terminal.MOD_SUPER), ev))) {
         if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
@@ -1109,7 +1800,9 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     }
     let back = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
     if back || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
-        s.filter = step_filter(s, back)
+        let (filter, pin) = step_filter(s, back)
+        s.filter = filter
+        s.pin_filter = pin
         apply_view(mut s)
         return .Redraw
     }

@@ -8,6 +8,7 @@ test "browser chrome shows search and filters" {
         assert app.contains("Search names")
         assert app.contains("╭")
         assert app.contains("╯")
+        assert app.contains(std.text.from_scalar(0xF015))
         assert app.contains("All")
         assert app.contains("Folders")
         assert app.contains("Files")
@@ -188,12 +189,57 @@ test "Home clears search and filters without changing the starting directory" {
         s.filter = .Files
         let _ = s.search.insert("report")
         let app = tui.TestApp.new<Msg>(100, 24)
+        assert !at_home(s)
         route(mut app, mut s, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 2, row: 4, mods: 0 })
         assert s.dir == home && s.start_dir == start
+        assert at_home(s)
         assert s.filter is .All && s.search.text().len() == 0
         app.draw { mut v => draw(mut s, mut v) }
         assert app.contains("g cd here")
         std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+fn row5_ansi(ansi: str) -> str {
+    let house = std.text.from_scalar(0xF015)
+    for part in ansi.split("\n") {
+        if part.contains(house) { return part.clone() }
+    }
+    ""
+}
+
+fn before_token(line: str, token: str) -> str {
+    let at = line.find(token) ?? return ""
+    line[0..at].clone()
+}
+
+test "Home button highlights only when in the home directory" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let home = "/Users/me"
+        let house = std.text.from_scalar(0xF015)
+        let s = State.blank("/Users/me/work", home.clone())
+        let app_away = tui.TestApp.new<Msg>(100, 24)
+        app_away.draw { mut v => draw(mut s, mut v) }
+        let away_line = row5_ansi(app_away.ansi_str())
+        let away_before = before_token(away_line, house)
+        s.dir = home.clone()
+        let app_here = tui.TestApp.new<Msg>(100, 24)
+        app_here.draw { mut v => draw(mut s, mut v) }
+        let here_line = row5_ansi(app_here.ansi_str())
+        let here_before = before_token(here_line, house)
+        let all_bg_at = away_line.find("\u{1b}[0;48;2;") ?? 0
+        let all_bg_start = all_bg_at + 4
+        let all_bg_tail = away_line[all_bg_start..away_line.len()]
+        let all_bg_end = all_bg_tail.find("m") ?? 0
+        let all_bg = away_line[all_bg_start..all_bg_start + all_bg_end + 1].clone()
+        assert all_bg.starts_with("48;2;")
+        assert away_before.len() > 0 && here_before.len() > 0
+        assert !away_before.contains(all_bg)
+        assert here_before.contains(all_bg)
+        s.dir = "${home}/"
+        assert at_home(s)
+        s.home = ""
+        assert !at_home(s)
     }
 }
 
@@ -223,5 +269,106 @@ test "enter opens the selected folder after using a filter" {
         }
         std.r#test.TempDir.close(move tmp)?
         assert ok
+    }
+}
+
+test "pinned filter narrows the list and the bar shows divider pins and plus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-pins-view")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.write_text(std.path.join(root, "app.log"), "log")?
+            std.sys.write_text(std.path.join(root, "notes.txt"), "notes")?
+            std.sys.write_text(std.path.join(root, "data.yaml"), "yaml")?
+            std.sys.Fs.create_dir_mode(std.path.join(root, "sub"), 0o700)?
+            let s = State.blank(root.clone(), "/Users/me")
+            s.pins = [
+                Pin { id: 1, label: "Logs", folder: "", extensions: [".log"] },
+                Pin { id: 2, label: "Root", folder: root.clone(), extensions: [] },
+            ]
+            refresh(mut s)
+            assert s.visible.len() == 4
+            let app = tui.TestApp.new<Msg>(160, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("│")
+            assert app.contains("Logs")
+            assert app.contains("Root/")
+            assert app.contains("×")
+            assert app.contains("+")
+            s.pin_menu = true
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Unpin this folder")
+            assert app.contains("New filter")
+            s.pin_menu = false
+            s.pin_manage = true
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Pinned shortcuts")
+            assert app.contains("Remove")
+            s.pin_manage = false
+            let _ = on_msg(mut s, .PinOpen { id: 1 })
+            assert s.filter is .Files && s.pin_filter == 1
+            assert s.visible.len() == 1
+            assert s.entries[s.visible[0]].name == "app.log"
+            let _ = on_msg(mut s, .PinRemove { id: 1 })
+            assert s.pin_filter == 0 && s.filter is .All
+            assert s.visible.len() == 4
+            let _ = on_msg(mut s, .PinOpen { id: 2 })
+            assert s.visible.len() == 4 && s.pin_filter == 0
+            let _ = on_msg(mut s, .PinRemove { id: 2 })
+            assert s.pins.len() == 0
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "pin editor and folder pin save to the pins file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-pins-save")?
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(root, "settings/pins.json")
+        let s = State.blank(root.clone(), "/Users/me")
+        s.pin_path = path.clone()
+        let _ = on_msg(mut s, .PinNewFilter)
+        assert s.pin_editor
+        s.pin_name.set_text("Logs")
+        s.pin_exts.set_text("log, .yaml")
+        let _ = on_msg(mut s, .PinSave)
+        assert !s.pin_editor
+        assert s.pins.len() == 1 && s.pins[0].label == "Logs"
+        let _ = on_msg(mut s, .PinAddFolder)
+        assert s.pins.len() == 2 && s.pins[1].folder == root
+        let loaded = load_pins(path)
+        assert loaded.len() == 2
+        assert loaded[0].extensions.len() == 2
+        assert loaded[1].folder == root
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "pinned folders use the same icons as the listing" {
+    let downloads = Pin { id: 1, label: "Downloads", folder: "/Users/me/Downloads", extensions: [] }
+    let logs = Pin { id: 2, label: "Logs", folder: "", extensions: [".log"] }
+    assert icon_for_pin(downloads).glyph == 0xF024D
+    assert icon_for_pin(logs).glyph == 0xF0279
+}
+
+test "filter chips change look on hover and press" {
+    provide { std.sys.Clock.Fixed } {
+        let s = State.blank("/tmp", "/Users/me")
+        let app = tui.TestApp.new<Msg>(100, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        let idle = app.ansi_str()
+        let _ = app.rt.route_event(terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 8, row: 4, mods: 0 })
+        app.draw { mut v => draw(mut s, mut v) }
+        let hovered = app.ansi_str()
+        assert hovered != idle
+        s.pressed = "all"
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.ansi_str() != hovered
+        s.pressed = ""
     }
 }

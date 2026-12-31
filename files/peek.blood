@@ -627,9 +627,12 @@ fn draw_rich(mut v: tui.View<Msg>, line: str, bg: ui.tokens.PackedColor, cols: u
     }
 }
 
-fn peek_button(mut v: tui.View<Msg>, label: str, move msg: Msg) {
+fn peek_button(mut v: tui.View<Msg>, s: State, key: str, label: str, move msg: Msg) {
     let th = v.theme()
-    v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: th.text.foreground, background: th.selected)
+    let down = s.pressed == key
+    v.row_keyed(key, height: .fixed(1), background: if down { th.overlay } else { th.selected }, hover_background: th.overlay) { mut v =>
+        v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: th.text.foreground, underline: down, bold: down)
+    }
     v.on_click(msg)
 }
 
@@ -647,14 +650,14 @@ fn draw_peek(s: State, mut v: tui.View<Msg>) {
         v.col_keyed("peek_main", width: .Fill, height: .Fill) { mut v =>
             v.row_keyed("peek_head", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { mut v =>
                 v.text_untrusted(folder_name(p.path, ""), width: .Fill, height: .fixed(1), foreground: th.accent.foreground, bold: true)
-                if p.pages > 1 { peek_button(mut v, "‹", .PeekPrev) }
+                if p.pages > 1 { peek_button(mut v, s, "peek-prev", "‹", .PeekPrev) }
                 if p.label.len() > 0 {
                     let room = std.num.min(22, pane.to_u64() - 20)
                     v.text_untrusted(ui.tokens.fit(terminal.sanitize(p.label), room, .Right), height: .fixed(1), foreground: th.quiet.foreground)
                 }
-                if p.pages > 1 { peek_button(mut v, "›", .PeekNext) }
-                if !p.is_dir && pane >= 50 { peek_button(mut v, "App", .OpenExternal) }
-                peek_button(mut v, "✕", .ClosePeek)
+                if p.pages > 1 { peek_button(mut v, s, "peek-next", "›", .PeekNext) }
+                if !p.is_dir && pane >= 50 { peek_button(mut v, s, "peek-app", "App", .OpenExternal) }
+                peek_button(mut v, s, "peek-close", "✕", .ClosePeek)
             }
             let ground = th.base
             v.col_keyed("peek_body", width: .Fill, height: .Fill, padding: .x(1), background: ground) { mut v =>

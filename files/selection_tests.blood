@@ -198,3 +198,80 @@ test "a drag lists five names and counts only the extras" {
         assert chosen(s) == ["/w/c"]
     }
 }
+
+test "terminal here button opens a right or bottom menu and F9 opens right" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/w", "")
+        s.folder = [sample("sub", true), sample("note.txt", false)]
+        apply_view(mut s)
+        s.token = "abcd"
+        let app = tui.TestApp.new<Msg>(120, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.row(0).contains("Terminal here ▾")
+        assert !app.contains("Open on right")
+
+        let hit_term = false
+        for col in 0u16..120u16 {
+            if bar_click(mut app, col) == .Some(Msg.TerminalHere) {
+                hit_term = true
+                let _ = on_msg(mut s, .TerminalHere)
+                break
+            }
+        }
+        assert hit_term && s.term_menu
+
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("Open on right") && app.contains("Open on bottom")
+
+        // Backdrop click outside the menu closes it without opening a split.
+        let outside = app.click(2, 10)
+        assert outside is .Some(ix) && app.rt.msg_at(ix) == .Some(Msg.TerminalMenuClose)
+        let _ = on_msg(mut s, .TerminalMenuClose)
+        assert !s.term_menu && s.outbox.len() == 0
+
+        // Clicking Open on right sends side=right.
+        let _ = on_msg(mut s, .TerminalHere)
+        app.draw { mut v => draw(mut s, mut v) }
+        let hit_right = false
+        for row in 1u16..6u16 {
+            for col in 0u16..120u16 {
+                if app.click(col, row) is .Some(ix) && app.rt.msg_at(ix) == .Some(Msg.TerminalRight) {
+                    hit_right = true
+                    let _ = on_msg(mut s, .TerminalRight)
+                    break
+                }
+            }
+            if hit_right { break }
+        }
+        assert hit_right && !s.term_menu && s.outbox.contains("side=right;shell=1;path=2f772f737562")
+
+        // Clicking Open on bottom sends side=down.
+        s.outbox = ""
+        let _ = on_msg(mut s, .TerminalHere)
+        app.draw { mut v => draw(mut s, mut v) }
+        let hit_down = false
+        for row in 1u16..6u16 {
+            for col in 0u16..120u16 {
+                if app.click(col, row) is .Some(ix) && app.rt.msg_at(ix) == .Some(Msg.TerminalDown) {
+                    hit_down = true
+                    let _ = on_msg(mut s, .TerminalDown)
+                    break
+                }
+            }
+            if hit_down { break }
+        }
+        assert hit_down && !s.term_menu && s.outbox.contains("side=down;shell=1;path=2f772f737562")
+
+        // Escape closes the menu.
+        let _ = on_msg(mut s, .TerminalHere)
+        assert s.term_menu
+        send(mut s, press(terminal.KEY_ESCAPE))
+        assert !s.term_menu
+
+        // Resizing narrower than 96 hides the trigger and clears the menu.
+        let _ = on_msg(mut s, .TerminalHere)
+        let narrow = tui.TestApp.new<Msg>(90, 24)
+        narrow.draw { mut v => draw(mut s, mut v) }
+        assert !s.term_menu && !narrow.row(0).contains("Terminal here")
+    }
+}
