@@ -55,60 +55,234 @@ fn terminal_here(mut s: State, down: bool) {
     send_wire(mut s, "op=split;side=${side};shell=1;path=${hex_encode(dir)}")
 }
 
-fn ask_delete(mut s: State) {
+fn top_level_paths(paths: Vec<str>) -> Vec<str> {
+    let kept = Set.new<str>()
+    for p in paths { let _ = kept.insert(p.clone()) }
+    let out = Vec.new<str>()
+    for p in paths {
+        let parent = parent_path(p)
+        if p == parent { continue }
+        while parent != parent_path(parent) && !kept.contains(parent) {
+            parent = parent_path(parent)
+        }
+        if !kept.contains(parent) { out.push(p.clone()) }
+    }
+    out
+}
+
+fn clear_delete(mut s: State) {
+    s.deleting = []
+    s.delete_force = false
+    s.delete_non_empty = []
+    s.delete_unreadable = 0
+    s.delete_dirs = 0
+}
+
+fn entry_is_real_dir(s: State, path: str) -> bool {
+    for e in s.entries {
+        if e.path == path { return e.kind is .Folder }
+    }
+    false
+}
+
+fn ask_delete(mut s: State) needs { std.sys.Fs } {
     if s.drag.src.len() > 0 || s.batch.paths.len() > 0 || !(s.net.working is .Idle) {
-        say(mut s, "Finish the transfer before deleting files", true)
+        say(mut s, "Finish the transfer before deleting items", true)
         return
     }
-    let paths = chosen(s)
+    let paths = top_level_paths(chosen(s))
     if paths.len() == 0 { return }
-    for e in s.entries {
-        if e.is_dir && (s.marks.contains(e.path) || e.path == paths[paths.len() - 1]) {
-            say(mut s, "Delete supports files only. Unselect folders first.", true)
+    if on_remote(s) {
+        let has_dir = false
+        for path in paths {
+            if entry_is_real_dir(s, path) { has_dir = true; break }
+        }
+        if !has_dir {
+            clear_delete(mut s)
+            s.deleting = paths
             return
+        }
+        s.net.want_delete_check = paths
+        return
+    }
+    let dirs = 0u64
+    let non_empty = Vec.new<str>()
+    let unreadable = 0u64
+    for path in paths {
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Dir {
+            dirs += 1
+            match local_dir_state(path) {
+                .Empty => (),
+                .NonEmpty => non_empty.push(path.clone()),
+                .Unreadable => unreadable += 1,
+            }
         }
     }
     s.deleting = paths
+    s.delete_dirs = dirs
+    s.delete_force = non_empty.len() > 0 || unreadable > 0
+    s.delete_non_empty = non_empty
+    s.delete_unreadable = unreadable
+}
+
+fn check_delete_remote(mut s: State, h: Hub) needs { std.sys.Process } {
+    let paths = std.mem.replace(mut s.net.want_delete_check, [])
+    if paths.len() == 0 { return }
+    let .Ok(c) = try take_link(h, s.net.at) else { say(mut s, "Cannot reach the server", true); return }
+    defer give_link(h, move c)
+    let dirs = 0u64
+    let non_empty = Vec.new<str>()
+    let unreadable = 0u64
+    for path in paths {
+        if (try c.lstat(path)) is .Ok(a) && a.kind() is .Dir {
+            dirs += 1
+            match remote_dir_state(mut c, path) {
+                .Empty => (),
+                .NonEmpty => non_empty.push(path.clone()),
+                .Unreadable => unreadable += 1,
+            }
+        }
+    }
+    s.deleting = paths
+    s.delete_dirs = dirs
+    s.delete_force = non_empty.len() > 0 || unreadable > 0
+    s.delete_non_empty = non_empty
+    s.delete_unreadable = unreadable
+}
+
+fn delete_title(s: State) -> str {
+    let total = s.deleting.len()
+    let dirs = s.delete_dirs
+    if s.delete_force {
+        if s.delete_non_empty.len() == 0 {
+            return if total == 1 { "Force delete folder?" } else { "Force delete folders?" }
+        }
+        if total == 1 { return "Force delete folder?" }
+        if s.delete_non_empty.len() == 1 { return "Force delete non-empty folder?" }
+        return "Force delete non-empty folders?"
+    }
+    if dirs == 0 { return "Delete files?" }
+    if dirs == total {
+        return if total == 1 { "Delete folder?" } else { "Delete folders?" }
+    }
+    "Delete items?"
 }
 
 fn delete_prompt(s: State) -> str {
     let paths = s.deleting
     let who = if on_remote(s) { " on ${s.net.at.dest}" } else { "" }
-    let label = if paths.len() == 1 { paths[0].clone() } else { "${paths.len()} files including ${folder_name(paths[0], "")}" }
-    terminal.sanitize("Delete ${label}${who}? Files will keep a hidden recovery folder here for undo.")
+    let total = paths.len()
+    let dirs = s.delete_dirs
+    if s.delete_force {
+        let non_empty = s.delete_non_empty.len()
+        let unreadable = s.delete_unreadable
+        if total == 1 {
+            let reason = if non_empty > 0 {
+                "${paths[0]}${who} is not empty. Force delete it and everything inside?"
+            } else {
+                "Cannot check whether ${paths[0]}${who} is empty. Force delete it and anything inside?"
+            }
+            return terminal.sanitize("${reason} Originals stay in a hidden recovery folder here for undo.")
+        }
+        let first = folder_name(paths[0], "")
+        let detail = if non_empty == 1 && unreadable == 0 {
+            "${folder_name(s.delete_non_empty[0], "")} is not empty. Force delete it and everything inside?"
+        } else if non_empty > 1 && unreadable == 0 {
+            "${non_empty} folders are not empty (${folder_name(s.delete_non_empty[0], "")}, …). Force delete them and everything inside?"
+        } else if non_empty == 0 && unreadable == 1 {
+            "Cannot check whether 1 folder is empty. Force delete it and anything inside?"
+        } else if non_empty == 0 {
+            "Cannot check whether ${unreadable} folders are empty. Force delete them and anything inside?"
+        } else {
+            "${non_empty} not empty and ${unreadable} unreadable. Force delete them and anything inside?"
+        }
+        return terminal.sanitize("Delete ${total} items including ${first}${who}? ${detail} Originals stay in a hidden recovery folder here for undo.")
+    }
+    if dirs == 0 {
+        let label = if total == 1 { paths[0].clone() } else { "${total} files including ${folder_name(paths[0], "")}" }
+        return terminal.sanitize("Delete ${label}${who}? Files will keep a hidden recovery folder here for undo.")
+    }
+    if dirs == total {
+        let label = if total == 1 {
+            "empty folder ${paths[0]}"
+        } else {
+            "${total} empty folders including ${folder_name(paths[0], "")}"
+        }
+        let pronoun = if total == 1 { "It" } else { "They" }
+        return terminal.sanitize("Delete ${label}${who}? ${pronoun} will keep a hidden recovery folder here for undo.")
+    }
+    let label = "${total} items including ${folder_name(paths[0], "")}"
+    terminal.sanitize("Delete ${label}${who}? Originals stay in a hidden recovery folder here for undo.")
 }
 
-fn deleted(mut s: State, total: u64, move items: Vec<Change>) needs { std.sys.Fs } {
+fn deleted(mut s: State, total: u64, move items: Vec<Change>, dirs: u64, blocked: u64) needs { std.sys.Fs } {
     let failed = total - items.len()
     if items.len() > 0 { s.history.push(UndoStep { action: "delete", items }) }
     reload(mut s)
     send_wire(mut s, "op=changed")
-    if failed > 0 { say(mut s, "Deleted ${total - failed} of ${total} files. ${failed} failed.", true) }
-    else { say(mut s, "Deleted files: ${total}", false) }
+    let noun = if dirs == 0 { "files" } else if dirs == total { "folders" } else { "items" }
+    let title = if dirs == 0 { "Deleted files" } else if dirs == total { "Deleted folders" } else { "Deleted items" }
+    if failed > 0 {
+        if blocked > 0 && failed == blocked {
+            say(mut s, "Deleted ${total - failed} of ${total} ${noun}. ${blocked} not empty.", true)
+        } else if blocked > 0 {
+            say(mut s, "Deleted ${total - failed} of ${total} ${noun}. ${blocked} not empty, ${failed - blocked} failed.", true)
+        } else {
+            say(mut s, "Deleted ${total - failed} of ${total} ${noun}. ${failed} failed.", true)
+        }
+    } else {
+        say(mut s, "${title}: ${total}", false)
+    }
 }
 
 fn confirm_delete(mut s: State) needs { std.sys.Fs } {
     let paths = std.mem.replace(mut s.deleting, [])
+    let force = s.delete_force
+    let dirs = s.delete_dirs
+    clear_delete(mut s)
     if paths.len() == 0 { return }
-    if on_remote(s) { s.net.to_delete = paths; return }
+    if on_remote(s) {
+        s.net.to_delete = paths
+        s.net.to_delete_force = force
+        s.net.to_delete_dirs = dirs
+        return
+    }
     let items = Vec.new<Change>()
     let folders = Map.new<str, str>()
+    let blocked = 0u64
     for path in paths {
-        if (try stash_local(path, s.now, mut folders)) is .Ok(change) { items.push(move change) }
+        if !force {
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Dir && !(local_dir_state(path) is .Empty) {
+                blocked += 1
+                continue
+            }
+        }
+        if (try stash_local(path, s.now, mut folders, force)) is .Ok(change) { items.push(move change) }
     }
-    deleted(mut s, paths.len(), move items)
+    deleted(mut s, paths.len(), move items, dirs, blocked)
 }
 
 fn delete_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
     let paths = std.mem.replace(mut s.net.to_delete, [])
+    let force = s.net.to_delete_force
+    let dirs = s.net.to_delete_dirs
+    s.net.to_delete_force = false
+    s.net.to_delete_dirs = 0
     let .Ok(c) = try take_link(h, s.net.at) else { say(mut s, "Cannot reach the server", true); return }
     defer give_link(h, move c)
     let items = Vec.new<Change>()
     let folders = Map.new<str, str>()
+    let blocked = 0u64
     for path in paths {
-        if (try stash_remote(mut c, path, s.now, mut folders)) is .Ok(change) { items.push(move change) }
+        if !force {
+            if (try c.lstat(path)) is .Ok(a) && a.kind() is .Dir && !(remote_dir_state(mut c, path) is .Empty) {
+                blocked += 1
+                continue
+            }
+        }
+        if (try stash_remote(mut c, path, s.now, mut folders, force)) is .Ok(change) { items.push(move change) }
     }
-    deleted(mut s, paths.len(), move items)
+    deleted(mut s, paths.len(), move items, dirs, blocked)
 }
 
 fn range_key(ev: terminal.Event) -> bool {

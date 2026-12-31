@@ -50,6 +50,8 @@ test "drag selected paths together, handle collisions and confirm file deletion"
             let s = State.blank(root.clone(), "")
             refresh(mut s)
             send(mut s, press(terminal.KEY_DELETE))
+            assert s.deleting == [box.clone()] && !s.delete_force
+            send(mut s, press(terminal.KEY_ESCAPE))
             assert s.deleting.len() == 0
             send(mut s, press(terminal.KEY_DOWN))
             send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
@@ -273,5 +275,229 @@ test "terminal here button opens a right or bottom menu and F9 opens right" {
         let narrow = tui.TestApp.new<Msg>(90, 24)
         narrow.draw { mut v => draw(mut s, mut v) }
         assert !s.term_menu && !narrow.row(0).contains("Terminal here")
+    }
+}
+
+test "delete allows empty folders, asks force delete for non-empty and supports undo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-delete-dir")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let empty = std.path.join(root, "empty")
+            let full = std.path.join(root, "full")
+            let hidden_only = std.path.join(root, "hidden_only")
+            let link = std.path.join(root, "link_to_full")
+            let nested = std.path.join(full, "child.txt")
+            let dot = std.path.join(hidden_only, ".secret")
+            std.sys.Fs.make_dir_all(empty)?
+            std.sys.Fs.make_dir_all(full)?
+            std.sys.Fs.make_dir_all(hidden_only)?
+            std.sys.write_text(nested, "hello")?
+            std.sys.write_text(dot, "shh")?
+            std.sys.Fs.symlink(full, link)?
+
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(110, 24)
+
+            // Empty folder uses normal Delete dialog and can be undone.
+            select_path(mut s, empty)
+            route(mut app, mut s, press(terminal.KEY_DELETE))
+            assert s.deleting == [empty.clone()] && !s.delete_force && s.delete_dirs == 1
+            assert delete_title(s) == "Delete folder?"
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Delete folder?") && !app.contains("Force delete")
+            route(mut app, mut s, press(terminal.KEY_TAB))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert !path_taken(empty) && s.history.len() == 1
+            assert s.notice == "Deleted folders: 1"
+            let _ = on_msg(mut s, .UndoFiles)
+            assert path_taken(empty) && s.history.len() == 0
+
+            // Race: file added between prompt and confirm blocks non-forced delete.
+            select_path(mut s, empty)
+            ask_delete(mut s)
+            assert !s.delete_force && s.deleting == [empty.clone()]
+            let late = std.path.join(empty, "late.txt")
+            std.sys.write_text(late, "wait")?
+            confirm_delete(mut s)
+            assert path_taken(empty) && path_taken(late)
+            assert s.notice_bad && s.notice.contains("not empty")
+            std.sys.Fs.remove(late)?
+
+            // Non-empty folder prompts for Force delete; Cancel keeps it; Confirm moves it with undo.
+            select_path(mut s, full)
+            route(mut app, mut s, press(terminal.KEY_DELETE))
+            assert s.deleting == [full.clone()] && s.delete_force && s.delete_non_empty == [full.clone()]
+            assert delete_title(s) == "Force delete folder?"
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Force delete") && app.contains("not empty")
+            // Default focused button is Cancel.
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.deleting.len() == 0 && !s.delete_force && path_taken(full) && path_taken(nested)
+            // Confirm force delete.
+            route(mut app, mut s, press(terminal.KEY_DELETE))
+            route(mut app, mut s, press(terminal.KEY_TAB))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert !path_taken(full) && !path_taken(nested) && s.history.len() == 1
+            let _ = on_msg(mut s, .UndoFiles)
+            assert path_taken(full) && std.sys.Fs.read_text(nested)? == "hello" && s.history.len() == 0
+
+            // Folder containing only a hidden file counts as non-empty.
+            select_path(mut s, hidden_only)
+            ask_delete(mut s)
+            assert s.delete_force && s.delete_non_empty == [hidden_only.clone()]
+            clear_delete(mut s)
+
+            // Symlink to a non-empty folder is deleted as a symlink without force delete.
+            select_path(mut s, link)
+            ask_delete(mut s)
+            assert s.deleting == [link.clone()] && !s.delete_force && s.delete_dirs == 0
+            confirm_delete(mut s)
+            assert !path_taken(link) && path_taken(full) && path_taken(nested)
+            let _ = on_msg(mut s, .UndoFiles)
+            assert path_taken(link) && path_taken(full)
+
+            // Expanded parent + child selected together deduplicates to the parent folder.
+            s.branches.insert(full.clone(), [entry_from_stat("child.txt", nested.clone(), .File, false)])
+            apply_view(mut s)
+            select_path(mut s, nested)
+            let _ = s.marks.insert(nested.clone())
+            select_path(mut s, full)
+            ask_delete(mut s)
+            assert s.deleting == [full.clone()] && s.delete_force
+            clear_delete(mut s)
+            true
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "remote folder delete allows empty folders, asks force delete for non-empty and supports undo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let server = local_sftp_server()
+        if server.len() > 0 {
+            let tmp = std.r#test.TempDir.with_prefix("files-delete-dir-sftp")?
+            let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp)) ?? ""
+            let ok = try {
+                let empty = std.path.join(root, "empty")
+                let full = std.path.join(root, "full")
+                let nested = std.path.join(full, "inside.txt")
+                std.sys.Fs.make_dir_all(empty)?
+                std.sys.Fs.make_dir_all(full)?
+                std.sys.write_text(nested, "data")?
+                let s = State.blank(root.clone(), "")
+                s.net.root = root.clone()
+                s.net.at = test_host("bbbbbbbb", "example", server)
+                let hub = Hub.new()
+                defer Hub.close(move hub)
+                refresh(mut s)
+                settle_net(mut s, hub)
+
+                // Empty remote folder.
+                select_path(mut s, empty)
+                ask_delete(mut s)
+                assert s.net.want_delete_check == [empty.clone()]
+                settle_net(mut s, hub)
+                assert s.deleting == [empty.clone()] && !s.delete_force && s.delete_dirs == 1
+                confirm_delete(mut s)
+                settle_net(mut s, hub)
+                assert !path_taken(empty) && s.history.len() == 1
+                undo_last(mut s)
+                settle_net(mut s, hub)
+                assert path_taken(empty) && s.history.len() == 0
+
+                // Non-empty remote folder asks for force delete and undoes cleanly.
+                select_path(mut s, full)
+                ask_delete(mut s)
+                settle_net(mut s, hub)
+                assert s.deleting == [full.clone()] && s.delete_force && s.delete_non_empty == [full.clone()]
+                assert delete_prompt(s).contains("example") && delete_prompt(s).contains("not empty")
+                confirm_delete(mut s)
+                settle_net(mut s, hub)
+                assert !path_taken(full) && !path_taken(nested) && s.history.len() == 1
+                undo_last(mut s)
+                settle_net(mut s, hub)
+                assert path_taken(full) && std.sys.Fs.read_text(nested)? == "data" && s.history.len() == 0
+                true
+            } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+            std.r#test.TempDir.close(move tmp)?
+            assert ok
+        }
+    }
+}
+
+test "search results show Copy name, Copy path and Delete buttons without F6 marks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-search-actions")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let match_path = std.path.join(root, "report.txt")
+            std.sys.write_text(match_path, "report data")?
+            std.sys.write_text(std.path.join(root, "other.txt"), "other")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let _ = s.search.insert("re")
+            apply_view(mut s)
+            assert s.marks.len() == 0 && s.visible.len() == 1
+            assert s.progress.len() > 0
+
+            let app = tui.TestApp.new<Msg>(100, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("1 selected")
+            assert app.contains("Copy name")
+            assert app.contains("Copy path")
+            assert app.contains("Delete")
+            assert app.contains(s.progress)
+
+            // Search limit reached and content hint still keep the action buttons visible.
+            s.progress = "Search limit reached"
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Copy name") && app.contains("Copy path") && app.contains("Delete")
+            assert app.contains("Search limit reached")
+
+            s.progress = ""
+            s.request.content = true
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Copy name") && app.contains("Copy path") && app.contains("Delete")
+            assert app.contains("Content search needs at least 3 characters")
+
+            // Clicking each button acts on the highlighted search result.
+            let clicked_name = false
+            let clicked_path = false
+            let clicked_delete = false
+            for col in 0u16..100u16 {
+                if app.click(col, 22) is .Some(ix) {
+                    if app.rt.msg_at(ix) == .Some(Msg.CopyNames) && !clicked_name {
+                        clicked_name = true
+                        let _ = on_msg(mut s, .CopyNames)
+                    } else if app.rt.msg_at(ix) == .Some(Msg.CopyPaths) && !clicked_path {
+                        clicked_path = true
+                        let _ = on_msg(mut s, .CopyPaths)
+                    } else if app.rt.msg_at(ix) == .Some(Msg.DeleteFiles) && !clicked_delete {
+                        clicked_delete = true
+                        let _ = on_msg(mut s, .DeleteFiles)
+                    }
+                }
+            }
+            assert clicked_name && clicked_path && clicked_delete
+            assert s.outbox.contains(terminal.clip_seq("report.txt"))
+            assert s.outbox.contains(terminal.clip_seq(match_path))
+            assert s.deleting == [match_path.clone()]
+            clear_delete(mut s)
+
+            // Errors still take precedence when nothing is marked.
+            s.notice = ""
+            s.error = "Cannot open this binary file"
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Cannot open this binary file")
+            assert !app.contains("Copy name")
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
     }
 }

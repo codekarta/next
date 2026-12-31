@@ -76,6 +76,10 @@ pub struct State {
     pub anchor: Option<u64> = .None,
     pub before_range: Vec<str> = [],
     pub deleting: Vec<str> = [],
+    pub delete_force: bool = false,
+    pub delete_non_empty: Vec<str> = [],
+    pub delete_unreadable: u64 = 0,
+    pub delete_dirs: u64 = 0,
     pub dir: str,
     pub start_dir: str,
     pub home: str,
@@ -1109,22 +1113,34 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
             }
             tui.kit.key_hints(mut v, "hints", [tui.kit.KeyHint { key: "esc", label: "cancel" }])
         } else {
+            let short_content = searching && local && s.request.content && (s.filter is .All || s.filter is .Content) && !s.request.read_contents()
             if s.notice.len() > 0 {
                 v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
                     v.text_untrusted(s.notice, width: .Fill, height: .fixed(1), foreground: if s.notice_bad { th.danger.foreground } else { th.ok.foreground }, bold: true)
                     if s.history.len() > 0 { bar_button(mut v, s, "undo", "Undo", " ", th.text.foreground, .UndoFiles) }
                 }
-            } else if s.marks.len() > 0 || (selection_count(s) > 0 && s.error.len() == 0 && s.progress.len() == 0 && !searching) {
+            } else if s.marks.len() > 0 || (selection_count(s) > 0 && s.error.len() == 0) {
+                let count_label = "${selection_count(s)} selected"
+                let tail = if s.progress.len() > 0 { s.progress.clone() }
+                    else if short_content { if width >= 92 { "Content search needs at least 3 characters" } else { "3+ chars for content" } }
+                    else { "" }
                 v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { mut v =>
-                    v.text("${selection_count(s)} selected", foreground: th.accent.foreground, bold: true)
+                    v.text(count_label, foreground: th.accent.foreground, bold: true)
                     bar_button(mut v, s, "copy-name", "Copy name", "", th.text.foreground, .CopyNames)
                     bar_button(mut v, s, "copy-path", "Copy path", "", th.text.foreground, .CopyPaths)
                     bar_button(mut v, s, "delete", "Delete", "", th.danger.foreground, .DeleteFiles)
                     if s.history.len() > 0 { bar_button(mut v, s, "undo", "Undo", "", th.text.foreground, .UndoFiles) }
+                    if tail.len() > 0 {
+                        let used = 2 + std.text.str_width(count_label) + 1 + 11 + 1 + 11 + 1 + 8 + (if s.history.len() > 0 { 7u64 } else { 0u64 })
+                        if width.to_u64() >= used + std.text.str_width(tail) + 3 {
+                            v.spacer(.Fill, .fixed(1))
+                            v.text(tail, foreground: th.quiet.foreground)
+                        }
+                    }
                 }
             } else {
                 let left = if s.error.len() > 0 { s.error.clone() }
-                    else if local && s.request.content && (s.filter is .All || s.filter is .Content) && !s.request.read_contents() { "Content search needs at least 3 characters" }
+                    else if short_content { "Content search needs at least 3 characters" }
                     else if s.progress.len() > 0 { s.progress.clone() }
                     else { terminal.sanitize(shown_path(s)) }
                 tui.kit.status_bar(mut v, "status", left, if on_remote(s) { "over SSH" } else { "in this terminal" })
@@ -1156,7 +1172,8 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         draw_drag_label(s, mut v, width, rows)
         draw_ask(s, mut v)
         if s.deleting.len() > 0 {
-            tui.kit.confirm_dialog(mut v, "delete", "Delete files?", delete_prompt(s), .DeleteYes, .DeleteNo, ok_label: "Delete")
+            let ok_label = if s.delete_force { "Force delete" } else { "Delete" }
+            tui.kit.confirm_dialog(mut v, "delete", delete_title(s), delete_prompt(s), .DeleteYes, .DeleteNo, ok_label: ok_label)
         }
         if s.clash.src.len() > 0 {
             let name = terminal.sanitize(folder_name(s.clash.src, ""))
@@ -1423,7 +1440,7 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
     if held.len() > 0 { s.pressed = held }
     if s.deleting.len() > 0 {
         if msg is .DeleteYes { confirm_delete(mut s) }
-        else if msg is .DeleteNo { s.deleting = [] }
+        else if msg is .DeleteNo { clear_delete(mut s) }
         return .Redraw
     }
     // Clicking another control abandons the edit.
@@ -1618,7 +1635,7 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
 
 fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
     if s.deleting.len() > 0 {
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { s.deleting = [] }
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { clear_delete(mut s) }
         return .Redraw
     }
     if s.pin_editor {

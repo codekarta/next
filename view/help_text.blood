@@ -184,7 +184,7 @@ Shift+Up / Shift+Down ;; Extend or shrink a highlighted range of files and folde
 F6 ;; Keep this row selected while moving, or release it. Drag a highlighted row to move the group.
 F7 / F8 ;; Copy names / full paths of the highlighted selection
 !n F9, Terminal here ;; Open a shell split on the right or bottom (menu) at the highlighted folder or file's parent (local)
-Delete ;; Confirm file deletion with an empty search. Originals stay in hidden .next-trash-… folders.
+Delete ;; Confirm deletion of files and empty folders (prompts Force delete if non-empty). Originals stay in hidden .next-trash-… folders.
 F11, Undo ;; Undo a move, deletion or rename in this pane. For a drop, use the destination pane.
 !nm Cmd+Z ;; Undo the last file operation with an empty search
 Ctrl+Z ;; Undo the last file operation with an empty search, or undo text edits while typing

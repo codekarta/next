@@ -1,0 +1,304 @@
+namespace view
+
+// Renders local HTML files to terminal graphics (Kitty placeholders or half-blocks)
+// using the vendored `blood-browser` binary.
+
+const HTML_BAND_ROWS: u64 = 16
+const HTML_MAX_BANDS: u64 = 128
+const HTML_MIN_PX_W: u64 = 160
+const HTML_MAX_PX_W: u64 = 2400
+const HTML_MAX_PX_H: u64 = 16000
+const HTML_PEEK_TIMEOUT_MS: u64 = 6000
+const HTML_PEEK_SETTLE_MS: u64 = 150
+const HTML_VIEW_TIMEOUT_MS: u64 = 12000
+const HTML_VIEW_SETTLE_MS: u64 = 300
+
+struct HtmlRender {
+    gfx: bool = false,
+    cols: u64 = 0,
+    rows: u64 = 0,
+    first_id: u64 = 0,
+    num_ids: u64 = 0,
+    outbox: str = "",
+    cells: Vec<u8> = [],
+    truncated: bool = false,
+}
+
+fn browser_in(dir: str) -> str needs { std.sys.Fs } {
+    if dir.len() == 0 { return "" }
+    let names: Vec<str> = ["blood-browser", "blood-browser.exe"]
+    for name in names {
+        let path = std.path.join(dir, name)
+        if file_there(path) { return path }
+    }
+    ""
+}
+
+/// The vendored blood-browser binary, or "" when none is installed.
+/// Only BLOOD_BROWSER, the project root, and the viewer's own folder are
+/// searched, so a file in the folder being browsed is never executed.
+pub fn blood_browser_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let chosen = std.sys.Env.var("BLOOD_BROWSER") ?? ""
+    if chosen.len() > 0 { return if file_there(chosen) { chosen } else { "" } }
+    let root = std.sys.Env.var("TERMINAL_ROOT") ?? ""
+    if root.len() > 0 {
+        let found = browser_in(std.path.join(root, "view/vendor/blood-browser"))
+        if found.len() > 0 { return found }
+    }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return "" }
+    let dir = try { std.path.parent(exe)? } catch { std.NotFound { .. } => return "" }
+    let beside = browser_in(dir)
+    if beside.len() > 0 { return beside }
+    browser_in(std.path.normalize(std.path.join(dir, "../../view/vendor/blood-browser")))
+}
+
+fn is_url_safe(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~' || b == '/' || b == ':'
+}
+
+/// Encodes a local filesystem path as a `file://` URL.
+pub fn file_url(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let out = if norm.starts_with("/") { "file://" } else { "file:///" }
+    let data = std.bytes.of_str(norm)
+    for b in data {
+        if is_url_safe(b) {
+            out.push(bytes_text([b]))
+        } else {
+            out.push("%${hex_byte(b)}")
+        }
+    }
+    out
+}
+
+fn html_band_id(r: HtmlRender, row: u64) -> u64 { r.first_id + row / HTML_BAND_ROWS }
+fn html_band_row(row: u64) -> u64 { row % HTML_BAND_ROWS }
+
+/// Deletes previously uploaded Kitty images for an HTML render.
+fn html_drop_ids(mut outbox: str, first_id: u64, num_ids: u64) {
+    for i in 0..num_ids {
+        outbox.push("\u{1b}_Ga=d,d=I,i=${first_id + i},q=2\u{1b}\\")
+    }
+}
+
+/// Renders `url` (`file://`, `http://`, or `https://`) with `blood-browser`
+/// into an RGBA image sized for `width_px`.
+fn render_url_image(
+    bin: str,
+    url: str,
+    width_px: u64,
+    height_px: u64,
+    dark: bool,
+    timeout_ms: u64,
+    settle_ms: u64,
+    work_dir: str,
+    tag: str,
+) -> image.Image needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    if bin.len() == 0 { fail message("blood-browser is not installed") }
+    let w = std.num.clamp(width_px, HTML_MIN_PX_W, HTML_MAX_PX_W)
+    let h = std.num.clamp(height_px, 160, 2400)
+    let _ = try std.sys.Fs.make_dir_all(work_dir)
+    let out = std.path.join(work_dir, "html_${tag}.png")
+    let _ = try std.sys.Fs.remove(out)
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "screenshot")
+    std.sys.arg(mut cmd, "--viewport")
+    std.sys.arg(mut cmd, "${w}x${h}")
+    std.sys.arg(mut cmd, "--full-page")
+    std.sys.arg(mut cmd, "--wait-until")
+    std.sys.arg(mut cmd, "load")
+    std.sys.arg(mut cmd, "--timeout-ms")
+    std.sys.arg(mut cmd, "${timeout_ms}")
+    std.sys.arg(mut cmd, "--settle-ms")
+    std.sys.arg(mut cmd, "${settle_ms}")
+    if dark { std.sys.arg(mut cmd, "--dark") }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out)
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, (timeout_ms + 3000) * 1_000_000)
+    let ok = try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+    if !ok || !file_there(out) {
+        let _ = try std.sys.Fs.remove(out)
+        fail message("Could not render this HTML page")
+    }
+    let data = try { std.sys.Fs.read(out)? } catch { err => {
+        let _ = try std.sys.Fs.remove(out)
+        fail Fail.Io { err }
+    } }
+    let _ = try std.sys.Fs.remove(out)
+    try { image.decode(data.view_of(), image.Caps.default())? } catch {
+        _ => fail message("Could not decode the rendered HTML image")
+    }
+}
+
+/// Renders local `path` with `blood-browser` into an RGBA image sized for `width_px`.
+fn render_html_image(
+    bin: str,
+    path: str,
+    width_px: u64,
+    height_px: u64,
+    dark: bool,
+    timeout_ms: u64,
+    settle_ms: u64,
+    work_dir: str,
+    tag: str,
+) -> image.Image needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    render_url_image(bin, file_url(path), width_px, height_px, dark, timeout_ms, settle_ms, work_dir, tag)?
+}
+
+fn crop_band_rgba(img: image.Image, y0: u64, band_h: u64, bg: u32) -> image.Image {
+    let w = img.w.to_u64()
+    let ih = img.h.to_u64()
+    let px = Vec.filled<u8>(w * band_h * 4, 255u8)
+    let br = ((bg >> 16) & 255).to_u8()
+    let bgc = ((bg >> 8) & 255).to_u8()
+    let bb = (bg & 255).to_u8()
+    let src = img.pixels.view_of()
+    for y in 0..band_h {
+        let sy = y0 + y
+        let dst_row = y * w * 4
+        if sy < ih {
+            let src_row = sy * w * 4
+            let n = w * 4
+            for i in 0..n {
+                px[dst_row + i] = src[src_row + i]
+            }
+        } else {
+            for x in 0..w {
+                let d = dst_row + x * 4
+                px[d] = br
+                px[d + 1] = bgc
+                px[d + 2] = bb
+                px[d + 3] = 255u8
+            }
+        }
+    }
+    image.Image { w: img.w, h: band_h.to_u32(), pixels: px }
+}
+
+fn push_kitty_band(mut out: str, png: [u8], id: u64, cols: u64, rows: u64) {
+    let enc = ""
+    std.enc.push_base64(mut enc, png, png.len(), .Standard)
+    let at = 0u64
+    while at < enc.len() {
+        let end = umin(at + 4096, enc.len())
+        let more = if end < enc.len() { 1u64 } else { 0u64 }
+        if at == 0 {
+            out.push("\u{1b}_Ga=T,U=1,f=100,q=2,i=${id},c=${cols},r=${rows},m=${more};")
+        } else {
+            out.push("\u{1b}_Gm=${more},q=2;")
+        }
+        out.push(enc[at..end])
+        out.push("\u{1b}\\")
+        at = end
+    }
+}
+
+/// Converts a rendered HTML screenshot into scrollable bands of terminal rows.
+fn html_build_render(
+    img: image.Image,
+    cols: u64,
+    cw: u64,
+    ch: u64,
+    gfx: bool,
+    id_base: u64,
+    bg: u32,
+    max_bands: u64,
+) -> HtmlRender fails { Fail } {
+    let c = umax(cols, 1)
+    let cell_w = umax(cw, 1)
+    let cell_h = umax(ch, 2)
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    if iw == 0 || ih == 0 { fail message("Rendered HTML image is empty") }
+    let cap_rows = umax(max_bands, 1) * HTML_BAND_ROWS
+    if gfx {
+        let target_w = c * cell_w
+        let scaled_h = umax(ih * target_w / iw, 1)
+        let max_px = umin(cap_rows * cell_h, HTML_MAX_PX_H)
+        let truncated = scaled_h > max_px
+        let keep_h = umin(scaled_h, max_px)
+        let total_rows = umax((keep_h + cell_h - 1) / cell_h, 1)
+        let resized = if target_w == iw && keep_h == ih {
+            img
+        } else if keep_h < scaled_h {
+            // Avoid distorting the page when truncating very tall documents.
+            let src_keep = umax(ih * keep_h / scaled_h, 1)
+            let cropped = crop_band_rgba(img, 0, src_keep, bg)
+            try { image.resample(cropped, target_w.to_u32(), keep_h.to_u32(), .Bilinear)? } catch {
+                _ => fail message("Could not scale the rendered HTML image")
+            }
+        } else {
+            try { image.resample(img, target_w.to_u32(), scaled_h.to_u32(), .Bilinear)? } catch {
+                _ => fail message("Could not scale the rendered HTML image")
+            }
+        }
+        let bands = (total_rows + HTML_BAND_ROWS - 1) / HTML_BAND_ROWS
+        let outbox = ""
+        for b in 0..bands {
+            let r0 = b * HTML_BAND_ROWS
+            let br = umin(HTML_BAND_ROWS, total_rows - r0)
+            let band = crop_band_rgba(resized, r0 * cell_h, br * cell_h, bg)
+            let png = try { image.png_encode(band)? } catch {
+                _ => fail message("Could not encode the rendered HTML image")
+            }
+            push_kitty_band(mut outbox, png.view_of(), id_base + b, c, br)
+        }
+        return HtmlRender {
+            gfx: true,
+            cols: c,
+            rows: total_rows,
+            first_id: id_base,
+            num_ids: bands,
+            outbox,
+            truncated,
+        }
+    }
+    // Half-block fallback: 1 cell = 1x2 pixels.
+    let target_h = umax(ih * c / iw, 2)
+    let max_h = cap_rows * 2
+    let truncated = target_h > max_h
+    let keep_h = umin(target_h, max_h)
+    let total_rows = umax((keep_h + 1) / 2, 1)
+    let even_h = total_rows * 2
+    let sized = if keep_h < target_h {
+        let src_keep = umax(ih * keep_h / target_h, 1)
+        let cropped = crop_band_rgba(img, 0, src_keep, bg)
+        try { image.resample(cropped, c.to_u32(), even_h.to_u32(), .Bilinear)? } catch {
+            _ => fail message("Could not scale the rendered HTML image")
+        }
+    } else {
+        try { image.resample(img, c.to_u32(), even_h.to_u32(), .Bilinear)? } catch {
+            _ => fail message("Could not scale the rendered HTML image")
+        }
+    }
+    let cells = std.bytes.Bytes.with_capacity(c * total_rows * 6)
+    for row in 0..total_rows {
+        for cell in half_block_row(sized, (row * 2).to_u32()) {
+            let (tr, tg, tb, br, bgc, bb) = cell
+            cells.push_bytes([tr, tg, tb, br, bgc, bb])
+        }
+    }
+    HtmlRender {
+        gfx: false,
+        cols: c,
+        rows: total_rows,
+        cells: std.bytes.Bytes.into_vec(move cells),
+        truncated,
+    }
+}
+
+fn html_temp_root() -> str needs { std.sys.Env } {
+    let t = std.sys.Env.var("TMPDIR") ?? ""
+    if t.len() > 0 { return t }
+    let t2 = std.sys.Env.var("TEMP") ?? ""
+    if t2.len() > 0 { return t2 }
+    let t3 = std.sys.Env.var("TMP") ?? ""
+    if t3.len() > 0 { return t3 }
+    "/tmp"
+}
+
+fn html_cell_rgb(cells: Vec<u8>, idx: u64) -> u32 {
+    (cells[idx].to_u32() << 16) | (cells[idx + 1].to_u32() << 8) | cells[idx + 2].to_u32()
+}

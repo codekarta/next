@@ -78,6 +78,7 @@ fi
 
 ./scripts/fetch-office2pdf
 [ -x view/vendor/office2pdf/office2pdf ] || { echo "office2pdf is missing" >&2; exit 1; }
+./scripts/fetch-blood-browser || echo "Could not fetch blood-browser; HTML files will open as text." >&2
 blood build -o .blood/names
 (cd files && blood build -o ../.blood/bin/files)
 (cd view && blood build view.main -o ../.blood/bin/view \

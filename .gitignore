@@ -19,6 +19,7 @@
 # Downloaded dependencies and models
 view/vendor/pdfium/
 view/vendor/office2pdf/
+view/vendor/blood-browser/
 *.gguf
 
 # Release packages

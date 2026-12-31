@@ -48,3 +48,38 @@ test "side previews cover text, sheets, pages, and binaries" {
         if converts { assert doc.starts_with("blocks ") && cached } else { assert doc.starts_with("text ") }
     }
 }
+
+test "side previews syntax-highlight code files with line numbers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, PdfDraw, MdFont } {
+        let tmp = std.r#test.TempDir.with_prefix("view-peek-code")?
+        let dir = std.r#test.TempDir.path(tmp)
+        let py = peek_of(dir, "app.py", std.bytes.of_str("# greeting\ndef hi():\n    return \"ok\"\n"), 0, 0)
+        let json = peek_of(dir, "data.json", std.bytes.of_str("{\"a\":1,\"b\":\"two\"}"), 0, 0)
+        let html_lang = peek_code_lang("page.html", "<p>hi</p>")
+        let html = peek_code(PeekAsk { dir: dir.clone(), cols: 40, rows: 20, page: 0, cell_w: 8, cell_h: 16, image_id: 0, path: "page.html" }, "<!-- c -->\n<div id=\"x\">hi</div>\n", html_lang)
+        let html_text = std.text.from_utf8_lossy(html.view_of())
+        let shebang = peek_of(dir, "run", std.bytes.of_str("#!/bin/zsh\necho hi\n"), 0, 0)
+        let make = peek_of(dir, "Makefile", std.bytes.of_str("all:\n\techo ok\n"), 0, 0)
+        let wrapped = peek_of(dir, "long.rs", std.bytes.of_str("fn f() { let x = \"abcdefghijklmnopqrstuvwxyz0123456789\"; }\n"), 0, 0)
+        let log = peek_of(dir, "out.log", std.bytes.of_str("def not code\n"), 0, 0)
+        let _ = try std.sys.write_text(std.path.join(dir, "ground"), "16777215")
+        let light = peek_of(dir, "color.py", std.bytes.of_str("def f():\n    return 1\n"), 0, 0)
+        std.r#test.TempDir.close(move tmp)?
+
+        let p_dark = editor_pal(tui.Theme.dark(.Truecolor))
+        let kw_dark = rgb_of(tone_color(.Keyword, p_dark))
+        let str_dark = rgb_of(tone_color(.StringLit, p_dark))
+        assert py.starts_with("rich 3 0 0 ") && !py.contains("\u{1b}")
+        assert py.contains(",0,1\u{1f}") && py.contains(",0,2\u{1f}") && py.contains(",0,3\u{1f}")
+        assert py.contains(",0, │ \u{1f}") && py.contains("${kw_dark},") && py.contains("${str_dark},")
+        assert json.starts_with("rich ") && json.contains(",0, │ \u{1f}") && json.contains("${str_dark},")
+        assert html_lang == "html" && html_text.starts_with("rich 2 0 0 ") && html_text.contains("div") && html_text.contains(",0, │ \u{1f}")
+        assert shebang.starts_with("rich 2 0 0 ") && shebang.contains(",0, │ \u{1f}")
+        assert make.starts_with("rich 2 0 0 ") && make.contains(",0, │ \u{1f}")
+        assert wrapped.starts_with("rich 2 0 0 ") && wrapped.contains(",0,1\u{1f}") && wrapped.contains("\n\u{1f}") && wrapped.contains(",0, \u{1f}")
+        assert log == "text 0 1 \ndef not code\n"
+        let p_light = editor_pal(tui.Theme.light(.Truecolor))
+        let kw_light = rgb_of(tone_color(.Keyword, p_light))
+        assert light.starts_with("rich 2 0 0 16777215\n") && light.contains("${kw_light},")
+    }
+}

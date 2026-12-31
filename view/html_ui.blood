@@ -1,0 +1,602 @@
+namespace view
+
+// The read-only HTML viewer: code editor on the left and a fast rendered
+// `blood-browser screenshot` preview on the right, or full-window preview.
+// Reuses `MdView`'s split geometry and chrome conventions.
+
+const HB_FULL: u64 = 1
+const HB_SPLIT: u64 = 2
+const HB_HIDE: u64 = 3
+const HB_RELOAD: u64 = 4
+const HB_OPEN: u64 = 5
+const HB_CLOSE: u64 = 6
+
+const HTML_ID_EVEN: u64 = 0x0d0000
+const HTML_ID_ODD: u64 = 0x0d8000
+
+struct HtmlView {
+    on: bool = false,
+    bin: str = "",
+    bin_checked: bool = false,
+    gfx: bool = false,
+    cw: u64 = 16,
+    ch: u64 = 32,
+    light: bool = false,
+    bg: u32 = 0x0f1216,
+    id_base: u64 = HTML_ID_EVEN,
+    rendered: HtmlRender = HtmlRender {},
+    prev_first_id: u64 = 0,
+    prev_num_ids: u64 = 0,
+    outbox: str = "",
+    loaded: bool = false,
+    want_reload: bool = false,
+    rendered_rev: u64 = 0,
+    was_dirty: bool = false,
+    made_cols: u64 = 0,
+    err: str = "",
+    seq: u64 = 0,
+}
+
+fn html_attach(mut s: State) {
+    if !is_html_suffix(suffix_of(s.path)) { return }
+    s.html.on = true
+    s.editor.ui.md = true
+    s.editor.ui.html = true
+    s.title = "HTML  ${file_name(s.path)}"
+}
+
+fn html_visible(s: State) -> bool { s.html.on && s.md.mode != V_EDIT && s.md.w > 0 }
+
+fn html_max(s: State) -> u64 { sat(s.html.rendered.rows, s.md.rows) }
+
+fn html_go(mut s: State, row: u64) { s.md.top = umin(row, html_max(s)) }
+
+fn html_scroll(mut s: State, down: bool, n: u64) {
+    html_go(mut s, if down { s.md.top + n } else { sat(s.md.top, n) })
+}
+
+fn html_drop_images(mut h: HtmlView) {
+    if h.prev_num_ids > 0 {
+        html_drop_ids(mut h.outbox, h.prev_first_id, h.prev_num_ids)
+        h.prev_num_ids = 0
+        h.prev_first_id = 0
+    }
+    if h.rendered.num_ids > 0 {
+        html_drop_ids(mut h.outbox, h.rendered.first_id, h.rendered.num_ids)
+        h.rendered.num_ids = 0
+        h.rendered.first_id = 0
+    }
+}
+
+fn html_retire_prev(mut h: HtmlView) {
+    if h.prev_num_ids > 0 {
+        html_drop_ids(mut h.outbox, h.prev_first_id, h.prev_num_ids)
+        h.prev_num_ids = 0
+        h.prev_first_id = 0
+    }
+}
+
+fn html_stash_current(mut h: HtmlView) {
+    html_retire_prev(mut h)
+    h.prev_first_id = h.rendered.first_id
+    h.prev_num_ids = h.rendered.num_ids
+    h.rendered.first_id = 0
+    h.rendered.num_ids = 0
+}
+
+fn html_clear(mut h: HtmlView) {
+    html_drop_images(mut h)
+    h.rendered = HtmlRender {}
+    h.loaded = false
+    h.made_cols = 0
+    h.err = ""
+}
+
+fn html_flush(mut h: HtmlView) needs { std.sys.Stdio } {
+    if h.outbox.len() == 0 { return }
+    write_tty(h.outbox)
+    h.outbox = ""
+}
+
+fn html_setup(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.html.on { return }
+    s.md.nerd = native_images()
+    s.md.can_browse = !remote_session()
+    s.html.gfx = s.md.nerd && (terminal.caps_from_env().color is .Truecolor)
+    s.html.bin = blood_browser_bin()
+    s.html.bin_checked = true
+}
+
+fn html_on_edge(s: State, x: u64, y: u64) -> bool {
+    if !html_visible(s) || s.md.mode != V_SPLIT { return false }
+    if !(s.editor.panel is .None | .Find) || s.editor.confirm_sub { return false }
+    let edge = s.md.x - 1
+    if x == edge { return true }
+    if y == 0 || y > s.md.rows { return false }
+    if x == edge + 1 { return true }
+    if x + 1 != edge { return false }
+    let lay = layout(s.editor)
+    if !lay.bar || (y == s.md.rows && wild_on(s.editor)) { return false }
+    let n = nlines(s.editor)
+    if n <= lay.body { return true }
+    let size = umax(lay.body * lay.body / n, 1)
+    let span = umax(n - lay.body, s.editor.scroll)
+    let a = umin(s.editor.scroll * (lay.body - size) / span, lay.body - size)
+    y - 1 < a || y - 1 >= a + size
+}
+
+fn html_open_external(mut s: State) needs { MdFont } {
+    if !s.md.can_browse {
+        s.md.note = "Links cannot open in a remote session"
+        return
+    }
+    let url = file_url(s.path)
+    if MdFont.open(std.bytes.of_str(url)) == 1 {
+        s.md.note = "Opened in browser"
+    } else {
+        s.md.note = "Could not open browser"
+    }
+}
+
+fn html_set_mode(mut s: State, mode: u64) {
+    let was = s.md.mode
+    if mode == V_FULL {
+        md_settle(mut s.editor)
+        s.md.focus = true
+    } else {
+        s.md.focus = false
+        if was == V_EDIT { s.html.want_reload = s.html.want_reload || !s.html.loaded }
+    }
+    s.md.mode = mode
+    md_drop_edge(mut s.md)
+    s.md.edge_clicked = false
+    s.editor.ui.md_hidden = mode == V_EDIT
+    s.md.note = ""
+}
+
+fn html_focus(mut s: State, on: bool) {
+    if on {
+        md_settle(mut s.editor)
+        s.md.focus = true
+    } else {
+        if s.md.mode == V_FULL { html_set_mode(mut s, V_SPLIT); return }
+        s.md.focus = false
+    }
+}
+
+fn html_quit(mut s: State) -> tui.Action needs { std.sys.Fs } {
+    if s.editor.dirty && s.md.mode == V_FULL { html_set_mode(mut s, V_SPLIT) }
+    s.md.focus = false
+    editor_act(mut s, .Quit)
+}
+
+fn html_button(mut s: State, b: u64) -> tui.Action needs { std.sys.Fs, MdFont } {
+    if b == HB_FULL { html_set_mode(mut s, V_FULL) }
+    else if b == HB_SPLIT { html_set_mode(mut s, V_SPLIT) }
+    else if b == HB_HIDE { html_set_mode(mut s, V_EDIT) }
+    else if b == HB_RELOAD {
+        s.html.want_reload = true
+        s.md.note = "Reloading…"
+    } else if b == HB_OPEN {
+        html_open_external(mut s)
+    } else if b == HB_CLOSE {
+        return html_quit(mut s)
+    }
+    .Redraw
+}
+
+fn html_key(mut s: State, k: u32) -> tui.Action needs { std.sys.Fs, MdFont } {
+    let esc = k == terminal.KEY_ESCAPE || k == ctrl(99)
+    if k == modk(115) {
+        let act = save_editor(mut s)
+        s.html.want_reload = true
+        return act
+    }
+    if k == modk(119) { return html_quit(mut s) }
+    s.md.note = ""
+    let page = umax(sat(s.md.rows, 2), 1)
+    let half = umax(s.md.rows / 2, 1)
+    let full = s.md.mode == V_FULL
+    if k == 106 || k == terminal.KEY_DOWN || k == ctrl(101) { html_scroll(mut s, true, 1) }
+    else if k == 107 || k == terminal.KEY_UP || k == ctrl(121) { html_scroll(mut s, false, 1) }
+    else if k == 32 || k == 102 || k == terminal.KEY_PAGE_DOWN { html_scroll(mut s, true, page) }
+    else if k == 98 || k == terminal.KEY_PAGE_UP || k == ctrl(98) { html_scroll(mut s, false, page) }
+    else if k == 100 || k == ctrl(100) { html_scroll(mut s, true, half) }
+    else if k == 117 || k == ctrl(117) { html_scroll(mut s, false, half) }
+    else if k == 103 || k == terminal.KEY_HOME { html_go(mut s, 0) }
+    else if k == 71 || k == terminal.KEY_END { html_go(mut s, html_max(s)) }
+    else if k == 114 { s.html.want_reload = true; s.md.note = "Reloading…" }
+    else if k == 111 { html_open_external(mut s) }
+    else if k == 101 || k == 112 || k == terminal.KEY_ENTER { html_focus(mut s, false) }
+    else if k == 116 || k == ctrl(107) { html_set_mode(mut s, if full { V_SPLIT } else { V_FULL }) }
+    else if k == ctrl(119) { html_focus(mut s, false) }
+    else if !full && (k == K_SHIFT + terminal.KEY_LEFT || k == K_SHIFT + terminal.KEY_RIGHT) {
+        md_nudge_split(mut s.md, k == K_SHIFT + terminal.KEY_RIGHT, 5)
+    } else if !full && k == 61 {
+        md_reset_split(mut s.md)
+        s.md.note = md_split_note(s.md)
+    } else if k == 113 || k == 81 {
+        if full { return html_quit(mut s) }
+        html_focus(mut s, false)
+    } else if esc {
+        if k == ctrl(99) || full { return html_quit(mut s) }
+        html_focus(mut s, false)
+    } else { return .None }
+    .Redraw
+}
+
+// ---------- chrome ----------
+
+fn html_header(s: State, p: Pal) -> Line {
+    let m = s.md
+    let r = Line {}
+    let wide = m.w >= 56
+    let bs = st(p.dim, p.bar)
+    add_act(mut r, if wide { " ${md_icon(m, 0xF0450, "↻")} Reload " } else { " ${md_icon(m, 0xF0450, "↻")} " }, bs, HB_RELOAD)
+    if m.can_browse && m.w >= 40 {
+        add_act(mut r, if wide { " ${md_icon(m, 0xF03CC, "↗")} Open " } else { " ${md_icon(m, 0xF03CC, "↗")} " }, bs, HB_OPEN)
+    }
+    if m.mode == V_FULL {
+        add_act(mut r, " ${md_icon(m, 0xF03EB, "✎")} Edit ", bs, HB_SPLIT)
+        add_act(mut r, " ${md_icon(m, 0xF0156, "×")} ", bs, HB_CLOSE)
+    } else {
+        add_act(mut r, if wide { " ${md_icon(m, 0xF0293, "⤢")} Full " } else { " ${md_icon(m, 0xF0293, "⤢")} " }, bs, HB_FULL)
+        add_act(mut r, " ${md_icon(m, 0xF0156, "×")} ", bs, HB_HIDE)
+    }
+    if r.w + 6 > m.w { r = Line {} }
+    let l = Line {}
+    let room = sat(m.w, r.w + 1)
+    if m.mode == V_FULL {
+        add(mut l, " ${file_glyph(s.editor)} ", st(p.orange, p.bar))
+        add(mut l, fit(file_name(s.path), sat(room, 5)), stb(p.fg, p.bar))
+        if s.editor.dirty { add(mut l, " ●", st(p.orange, p.bar)) }
+    } else {
+        add(mut l, " ${md_icon(m, 0xF0208, "◉")} ", st(if m.focus { p.blue } else { p.dim }, p.bar))
+        add(mut l, fit("Preview", sat(room, 4)), if m.focus { stb(p.blue, p.bar) } else { st(p.dim, p.bar) })
+    }
+    pad_to(mut l, sat(m.w, r.w), p.bar)
+    append(mut l, r)
+    l
+}
+
+fn html_footer(s: State, p: Pal) -> Line {
+    let m = s.md
+    let l = Line {}
+    let max_t = html_max(s)
+    let pct = if max_t == 0 || m.top >= max_t { " 100% " } else { " ${m.top * 100 / max_t}% " }
+    let r = Line {}
+    add(mut r, pct, st(p.dim, p.seg))
+    if m.focus { add(mut l, " VIEW ", stb(p.on, p.cyan)) }
+    let room = sat(m.w, l.w + r.w + 2)
+    if m.drag_split { add(mut l, " ${fit(md_split_note(m), room)}", st(p.blue, p.bar)) }
+    else if m.hover_edge {
+        let keys_ = if m.focus { "Shift-←/→" } else { "Space < or >" }
+        add(mut l, " ${fit("Drag to resize  double-click to reset  ${keys_}", room)}", st(p.blue, p.bar))
+    } else if s.html.err.len() > 0 { add(mut l, " ${fit(s.html.err, room)}", st(p.yellow, p.bar)) }
+    else if m.note.len() > 0 { add(mut l, " ${fit(m.note, room)}", st(p.fg, p.bar)) }
+    else if s.editor.dirty { add(mut l, " ${fit("Unsaved · Cmd-S or ↻ to update", room)}", st(p.orange, p.bar)) }
+    else if s.html.rendered.truncated { add(mut l, " ${fit("Showing top of tall page · o browser", room)}", st(p.yellow, p.bar)) }
+    else if m.focus {
+        let hints = if m.mode == V_FULL { "e edit  r reload  o browser  q close" } else { "e edit  t full  r reload  o browser" }
+        add(mut l, " ${fit(hints, room)}", st(p.dim, p.bar))
+    } else {
+        add(mut l, " ${fit("Read-only preview · Cmd-S reload · Ctrl-K full", room)}", st(p.dim, p.bar))
+    }
+    if l.w + r.w > m.w { return cut_line(l, m.w) }
+    pad_to(mut l, m.w - r.w, p.bar)
+    append(mut l, r)
+    l
+}
+
+// ---------- mouse ----------
+
+fn html_bar(mut s: State, y: u64) {
+    let i = umin(sat(y, 1), sat(s.md.rows, 1))
+    html_go(mut s, if s.md.rows > 1 { i * html_max(s) / (s.md.rows - 1) } else { 0 })
+}
+
+fn html_mouse(mut s: State, kind: u8, x: u64, y: u64) -> tui.Action needs { std.sys.Fs, MdFont } {
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        html_scroll(mut s, kind == terminal.MOUSE_SCROLL_DOWN, 3)
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        let was = s.md.drag_bar
+        s.md.drag_bar = false
+        return if was { .Redraw } else { .None }
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if s.md.drag_bar { html_bar(mut s, y); return .Redraw }
+        return .None
+    }
+    if kind != terminal.MOUSE_PRESS { return .None }
+    s.md.note = ""
+    let cx = sat(x, s.md.x)
+    if y == 0 {
+        let b = act_at(html_header(s, Pal {}), cx)
+        if b == 0 { html_focus(mut s, true); return .Redraw }
+        return html_button(mut s, b)
+    }
+    if y > s.md.rows { return .None }
+    if cx + 1 == s.md.w && html_max(s) > 0 {
+        s.md.drag_bar = true
+        html_bar(mut s, y)
+        return .Redraw
+    }
+    html_focus(mut s, true)
+    .Redraw
+}
+
+fn html_event(mut s: State, ev: terminal.Event, rx: [u8], now: u64, token: str) -> tui.Action needs { std.sys.Fs, MdFont } {
+    let shown = html_visible(s)
+    let modal = !(s.editor.panel is .None | .Find) || s.editor.confirm_sub
+    if ev is .Mouse { kind, button, col, row, .. } {
+        let x = col.to_u64()
+        let y = row.to_u64()
+        let lost = s.md.drag_split && kind == terminal.MOUSE_PRESS
+        if lost { md_drop_edge(mut s.md) }
+        if s.md.drag_split { return md_drag_edge(mut s, kind, x, y, now) }
+        let free = shown && !modal && !s.editor.ui.dragging && !s.editor.ui.bar_drag && !s.md.drag_bar
+        let over = free && kind != terminal.MOUSE_LEAVE && html_on_edge(s, x, y)
+        let hover_changed = lost || over != s.md.hover_edge
+        s.md.hover_edge = over
+        if kind == terminal.MOUSE_PRESS && !over { s.md.edge_clicked = false }
+        if over && kind == terminal.MOUSE_PRESS && button == 0 { md_grab_edge(mut s, x, now); return .Redraw }
+        if hover_changed && (kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE) { return .Redraw }
+        if s.md.drag_bar { return html_mouse(mut s, kind, x, y) }
+        if shown && !modal && !s.editor.ui.dragging && !s.editor.ui.bar_drag {
+            if s.md.mode == V_FULL || x >= s.md.x { return html_mouse(mut s, kind, x, y) }
+            if s.md.focus && kind == terminal.MOUSE_PRESS {
+                html_focus(mut s, false)
+                let act = editor_event(mut s, ev, rx, now, token)
+                return if act is .None { .Redraw } else { act }
+            }
+        }
+        return editor_event(mut s, ev, rx, now, token)
+    }
+    let k = 0u32
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        k = encode_key(code, mods)
+        if s.md.hover_edge && !s.md.drag_split {
+            s.md.hover_edge = false
+            let act = html_event(mut s, ev, rx, now, token)
+            return if act is .None { .Redraw } else { act }
+        }
+    } else if ev is .Paste { span } {
+        let a = span.off.to_u64()
+        let b = a + span.len.to_u64()
+        if b > rx.len() { return .None }
+        k = wire_key(token, std.text.from_utf8_lossy(rx[a..b]))
+    }
+    if k != 0 && s.md.focus && shown { return html_key(mut s, k) }
+    if k != 0 && (s.editor.panel is .None) && !s.editor.confirm_sub && !(s.editor.mode is .Command) {
+        if k == ctrl(107) { html_set_mode(mut s, V_FULL); return .Redraw }
+        if k == ctrl(119) && ((s.editor.mode is .Normal) || visual(s.editor)) && !s.editor.soft_sel {
+            if shown { html_focus(mut s, true) } else { html_set_mode(mut s, V_SPLIT) }
+            return .Redraw
+        }
+    }
+    let act = editor_event(mut s, ev, rx, now, token)
+    let req = s.editor.ui.md_req
+    s.editor.ui.md_req = 0
+    if req == 1 { html_set_mode(mut s, V_FULL) }
+    else if req == 2 { html_set_mode(mut s, if s.md.mode == V_EDIT { V_SPLIT } else { V_EDIT }) }
+    else if req == 3 {
+        if shown { html_focus(mut s, true) } else { html_set_mode(mut s, V_FULL) }
+    } else if req == 4 {
+        s.html.want_reload = true
+    } else if req >= 5 && req <= 7 {
+        if !shown || s.md.mode != V_SPLIT { say(mut s.editor, "Show the split preview to resize it") }
+        else if req == 7 { md_reset_split(mut s.md); s.md.note = md_split_note(s.md) }
+        else { md_nudge_split(mut s.md, req == 6, 10) }
+    }
+    act
+}
+
+// ---------- rendering & drawing ----------
+
+fn html_refresh(mut s: State, p: Pal, light: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !s.html.bin_checked {
+        s.html.bin = blood_browser_bin()
+        s.html.bin_checked = true
+    }
+    let saved_now = s.html.was_dirty && !s.editor.dirty
+    s.html.was_dirty = s.editor.dirty
+    let theme_changed = s.html.loaded && s.html.light != light
+    let width_changed = s.html.made_cols != s.md.cols && !s.md.drag_split
+    let need = !s.html.loaded || s.html.want_reload || saved_now || theme_changed || width_changed
+    if !need { return }
+    s.html.want_reload = false
+    s.html.light = light
+    s.html.bg = rgb_of(p.ground)
+    s.html.made_cols = s.md.cols
+    s.html.seq += 1
+    if s.html.bin.len() == 0 {
+        html_drop_images(mut s.html)
+        s.html.loaded = true
+        s.html.rendered = HtmlRender {}
+        s.html.err = "blood-browser is not installed (run scripts/fetch-blood-browser)"
+        return
+    }
+    let target = s.path.clone()
+    let temp = ""
+    if s.editor.dirty {
+        let dir = std.path.parent(s.path) ?? html_temp_root()
+        let probe = std.path.join(dir, ".next-html-preview-${s.html.seq}.html")
+        match try std.sys.write_text(probe, editor_file_text(s.editor)) {
+            .Ok(_) => { target = probe.clone(); temp = probe },
+            .Err(_) => (),
+        }
+    }
+    let work = std.path.join(html_temp_root(), "next-html-view")
+    let px_w = s.md.cols * s.html.cw
+    let px_h = s.md.rows * s.html.ch
+    let img = try render_html_image(
+        s.html.bin, target, px_w, px_h, !light,
+        HTML_VIEW_TIMEOUT_MS, HTML_VIEW_SETTLE_MS, work, "view-${s.html.seq}",
+    )
+    if temp.len() > 0 { let _ = try std.sys.Fs.remove(temp) }
+    match move img {
+        .Ok(picture) => {
+            html_stash_current(mut s.html)
+            s.html.id_base = if s.html.id_base == HTML_ID_EVEN { HTML_ID_ODD } else { HTML_ID_EVEN }
+            match try html_build_render(picture, s.md.cols, s.html.cw, s.html.ch, s.html.gfx, s.html.id_base, s.html.bg, HTML_MAX_BANDS) {
+                .Ok(rendered) => {
+                    // Upload new image bytes BEFORE placeholders switch to the new id.
+                    if rendered.outbox.len() > 0 {
+                        write_tty(rendered.outbox)
+                        rendered.outbox = ""
+                    }
+                    s.html.rendered = rendered
+                    s.html.err = ""
+                    s.html.rendered_rev = s.editor.rev
+                    s.html.loaded = true
+                },
+                .Err(e) => {
+                    s.html.rendered = HtmlRender {}
+                    s.html.err = fail_text(e)
+                    s.html.loaded = true
+                },
+            }
+        },
+        .Err(e) => {
+            html_drop_images(mut s.html)
+            s.html.rendered = HtmlRender {}
+            s.html.err = fail_text(e)
+            s.html.loaded = true
+        },
+    }
+    s.md.top = umin(s.md.top, html_max(s))
+}
+
+fn html_draw_pane(mut s: State, mut v: tui.View<Msg>, p: Pal) {
+    let hd = html_header(s, p)
+    let ft = html_footer(s, p)
+    let w = s.md.w
+    let rows = s.md.rows
+    let r = s.html.rendered
+    let total = r.rows
+    let ta = 0u64
+    let tb = 0u64
+    if total > rows {
+        let size = umax(rows * rows / total, 1)
+        ta = s.md.top * (rows - size) / (total - rows)
+        tb = ta + size
+    }
+    let lines = Vec.new<Line>()
+    let room_cols = sat(w, s.md.left + 1)
+    for i in 0..rows {
+        let row = s.md.top + i
+        let l = Line {}
+        if total == 0 && i == 1 {
+            add(mut l, spaces(s.md.left), st(p.fg, p.bg))
+            let msg = if s.html.err.len() > 0 { s.html.err.clone() } else { "Rendering HTML…" }
+            add(mut l, fit(msg, room_cols), st(p.dim, p.bg))
+        } else if row < total {
+            add(mut l, spaces(s.md.left), st(p.fg, p.bg))
+            let show_cols = umin(r.cols, room_cols)
+            if r.gfx {
+                let id = html_band_id(r, row)
+                l.segs.push(Seg { text: placeholder_row(html_band_row(row), show_cols), style: st(hx(id.to_u32()), p.bg) })
+                l.w += show_cols
+            } else {
+                for c in 0..show_cols {
+                    let at = (row * r.cols + c) * 6
+                    if at + 5 < r.cells.len() {
+                        add(mut l, "▀", st(cell_c(r.cells, at), cell_c(r.cells, at + 3)))
+                    }
+                }
+            }
+        }
+        if tb > 0 {
+            pad_to(mut l, sat(w, 1), p.bg)
+            if i >= ta && i < tb { add(mut l, "┃", st(p.faint, p.bg)) } else { add(mut l, "┊", st(p.guide, p.bg)) }
+        }
+        lines.push(l)
+    }
+    v.col_keyed("html_view", width: .fixed(w.to_u16()), min_width: w.to_u16(), height: .Fill, background: p.bg) { mut v =>
+        draw_line(mut v, hd, w, p.bar)
+        for l in lines { draw_line(mut v, l, w, p.bg) }
+        draw_line(mut v, ft, w, p.bar)
+    }
+}
+
+fn draw_html(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if s.html.gfx {
+        match try std.os.term_winsize(1) {
+            .Ok(ws) => {
+                let (c, r, xp, yp) = (ws.cols.to_u64(), ws.rows.to_u64(), ws.x_pixels.to_u64(), ws.y_pixels.to_u64())
+                if c > 0 && r > 0 && xp >= c * 4 && yp >= r * 8 {
+                    let cw = xp / c
+                    let ch = yp / r
+                    if cw != s.html.cw || ch != s.html.ch {
+                        html_drop_images(mut s.html)
+                        s.html.made_cols = 0
+                        s.html.cw = cw
+                        s.html.ch = ch
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let cols = umax(v.width().to_u64(), 1)
+    let rows = umax(v.height().to_u64(), 3)
+    if s.md.mode == V_EDIT || (s.md.mode == V_SPLIT && cols < SPLIT_MIN) {
+        s.md.w = 0
+        s.md.focus = false
+        md_drop_edge(mut s.md)
+        s.editor.ui.md_hidden = true
+        s.html.was_dirty = s.editor.dirty
+        draw_editor(mut s.editor, mut v)
+        html_flush(mut s.html)
+        return
+    }
+    s.editor.ui.md_hidden = false
+    let th = v.theme()
+    let p = editor_pal_on(th, s.editor.ui.ground)
+    let full = s.md.mode == V_FULL
+    let ew = if full { 0 } else { md_split_at(s.md, cols) }
+    s.md.x = if full { 0 } else { ew + 1 }
+    s.md.w = cols - s.md.x
+    s.md.h = rows
+    s.md.rows = rows - 2
+    s.md.left = if s.md.w >= 120 { 2 } else { 1 }
+    s.md.cols = umax(sat(s.md.w, s.md.left + 2), 8)
+    if !full { apply_layout(mut s.editor, ew, rows) }
+    html_refresh(mut s, p, th.mode is .Light)
+    s.editor.ui.blur = s.md.focus
+    let lit = s.md.drag_split || s.md.hover_edge
+    v.row_keyed("html_root", width: .Fill, height: .Fill, background: p.bg) { mut v =>
+        if !full {
+            v.col_keyed("html_left", width: .fixed(ew.to_u16()), min_width: ew.to_u16(), height: .Fill) { mut v =>
+                draw_editor_in(mut s.editor, mut v, ew, rows)
+            }
+            let ink = if lit { p.blue } else { edge_c(p) }
+            let glyph = if lit { "┃" } else { "│" }
+            let edge = Line {}
+            add(mut edge, glyph, st(ink, p.bg))
+            let cap = Line {}
+            add(mut cap, glyph, st(ink, p.bar))
+            let handle = Line {}
+            add(mut handle, "┃", st(if lit { p.blue } else { p.dim }, p.bg))
+            let mid = (rows - 2) / 2
+            v.col_keyed("html_edge", width: .fixed(1), min_width: 1, height: .Fill) { mut v =>
+                draw_line(mut v, cap, 1, p.bar)
+                for i in 0..rows - 2 {
+                    if rows >= 12 && i + 1 >= mid && i <= mid + 1 { draw_line(mut v, handle, 1, p.bg) } else { draw_line(mut v, edge, 1, p.bg) }
+                }
+                draw_line(mut v, cap, 1, p.bar)
+            }
+        }
+        html_draw_pane(mut s, mut v, p)
+    }
+    let want = s.md.nerd && (s.md.drag_split || s.md.hover_edge)
+    if want != s.md.edge_pointer {
+        s.md.edge_pointer = want
+        s.html.outbox.push(if want { "\u{1b}]22;ew-resize\u{1b}\\" } else { "\u{1b}]22;\u{1b}\\" })
+    }
+    html_flush(mut s.html)
+    html_retire_prev(mut s.html)
+}

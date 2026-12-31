@@ -1,0 +1,66 @@
+#!/bin/zsh
+set -eu
+root=${0:A:h:h}
+dest=$root/view/vendor/blood-browser
+stamp=$dest/VERSION
+tag=v0.1.14
+base="https://github.com/context-dot-dev/blood-browser/releases/download/${tag}"
+
+os=$(uname -s)
+arch=$(uname -m)
+asset=""
+sha=""
+gz=1
+bin=blood-browser
+case "$os:$arch" in
+  Darwin:arm64)
+    asset=blood-browser-macos-arm64.gz
+    sha=3b7034b0e16f6c9f7e8e8435f79a1896b282276b3d7fa11f0331a3e1addcfe70
+    ;;
+  Linux:x86_64)
+    asset=blood-browser-linux-x64.gz
+    sha=415e7da0b603b87ada0b6d73ee000b3125f3924b2be27360ba12cc6a5bdd13cd
+    ;;
+  Linux:aarch64|Linux:arm64)
+    asset=blood-browser-linux-arm64.gz
+    sha=f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d
+    ;;
+  MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64|MINGW*:aarch64|MSYS*:aarch64|CYGWIN*:aarch64)
+    # Windows on ARM runs the x64 build under emulation (requires AVX2).
+    asset=blood-browser-windows-x64.exe
+    sha=a74897d5076d1636c3333e40a01f2fd25e486b1813a38a1840d026a4bfe3762b
+    gz=0
+    bin=blood-browser.exe
+    ;;
+  *)
+    print -u2 "No blood-browser binary for $os $arch. HTML files will open as text."
+    exit 0
+    ;;
+esac
+
+if [[ -f $stamp && $(<$stamp) == "$tag $asset" && -f $dest/$bin ]]; then
+  exit 0
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "$tmp/$asset" "$base/$asset"
+if command -v shasum >/dev/null; then
+  got=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')
+elif command -v sha256sum >/dev/null; then
+  got=$(sha256sum "$tmp/$asset" | awk '{print $1}')
+else
+  print -u2 "Need shasum or sha256sum to verify blood-browser"
+  exit 1
+fi
+[[ $got == $sha ]] || { print -u2 "blood-browser checksum mismatch for $asset"; exit 1 }
+
+mkdir -p "$dest"
+if (( gz )); then
+  gzip -dc "$tmp/$asset" > "$dest/$bin.tmp"
+else
+  cp "$tmp/$asset" "$dest/$bin.tmp"
+fi
+mv -f "$dest/$bin.tmp" "$dest/$bin"
+chmod +x "$dest/$bin"
+print -r -- "$tag $asset" > "$stamp"

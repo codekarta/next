@@ -38,6 +38,7 @@ pub struct State {
     pub after: After,
     pub pdf_text: bool,
     pub md: MdView = MdView {},
+    pub html: HtmlView = HtmlView {},
 }
 
 pub fn State.page(move path: str, move title: str, move lines: Vec<str>) -> State {
@@ -137,6 +138,7 @@ fn missing_folder(path: str) -> str needs { std.sys.Fs } {
 fn editor_state(path: str, move text: str) -> State needs { std.sys.Fs } {
     let s = State.edit(path.clone(), move text)
     md_attach(mut s)
+    html_attach(mut s)
     if !(std.sys.Fs.exists(path) ?? true) {
         s.editor.new_file = true
         let gone = missing_folder(path)
@@ -681,12 +683,12 @@ fn live_event(mut s: State, ev: terminal.Event, rx: [u8], host: ClipHost, token:
         if end <= rx.len() && end - start < 80 { k = wire_key(token, std.text.from_utf8_lossy(rx[start..end])) }
     }
     if k != 0 && wants_clip(s.editor, k) { clip_load(mut s.editor, host) }
-    let act = md_event(mut s, ev, rx, now, token)
+    let act = if s.html.on { html_event(mut s, ev, rx, now, token) } else { md_event(mut s, ev, rx, now, token) }
     clip_flush(mut s.editor, host)
     act
 }
 
-pub fn run_editor_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, EdClip, MdFont } {
+pub fn run_editor_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Fs, std.sys.Env, std.sys.Process, EdClip, MdFont } {
     let config = tui.RunConfig { title: s.title.clone() }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     rt.set_ground_follow(true)
@@ -699,20 +701,23 @@ pub fn run_editor_ui(mut s: State) -> i32 needs { std.sys.Host, std.os.Libc, std
     s.editor.ui.nerd = native_images()
     s.editor.ui.folder = folder_of(s.path, std.sys.Env.var("PWD") ?? "", std.sys.Env.var("HOME") ?? "")
     md_setup(mut s)
+    html_setup(mut s)
     if token.len() > 0 { write_tty(editor_wire("ready", token)) }
     let _ = tui.run(
         mut rt, mut s, config, wake, inbox,
-        { mut st, mut v => live_draw(mut st, mut v) },
+        { mut st, mut v => if st.html.on { draw_html(mut st, mut v) } else { live_draw(mut st, mut v) } },
         { mut st, move msg => on_msg(mut st, move msg) },
         { mut st, ev, rx => live_event(mut st, ev, rx, host, token) },
     )
     media_clear(mut s.md.media)
+    html_clear(mut s.html)
     md_drop_edge(mut s.md)
     if s.md.edge_pointer {
         s.md.edge_pointer = false
         s.md.media.outbox.push("\u{1b}]22;\u{1b}\\")
     }
     md_flush(mut s.md)
+    html_flush(mut s.html)
     if token.len() > 0 { write_tty(editor_wire("bye", token)) }
     0
 }

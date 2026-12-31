@@ -149,11 +149,11 @@ These features go beyond a plain shell. Several also work in an external termina
 144. Press Right on a file to preview it. Up and Down update the preview as you browse. Press Right again to scroll with Up and Down, or Left to close the preview.
 145. The current row in Files is selected. Shift+Up and Shift+Down extend or shrink the highlight. F6 keeps a row selected as you move. Drag any highlighted name to move the group, or hold Alt or Ctrl to copy.
 146. Copy selected names with F7 or full paths with F8, one per line.
-147. With an empty search, press Delete to confirm deletion of selected files. On Mac, Delete works without Fn. Files keeps originals in hidden `.next-trash-…` folders alongside them. These folders remain on disk after closing Files. Press `.` to see them.
+147. With an empty search, press Delete to confirm deletion of selected files and empty folders. Non-empty folders prompt for Force delete before proceeding. On Mac, Delete works without Fn. Files keeps originals in hidden `.next-trash-…` folders alongside them for undo. These folders remain on disk after closing Files. Press `.` to see them.
 148. In a local Next window, click `Terminal here ▾` to open a shell on the right or bottom at the highlighted folder or the folder containing the highlighted file. `F9` opens it on the right directly.
 149. The Files footer highlights `g cd here` when you browse away from the starting folder. Press Esc to close without changing the shell directory.
 150. Click the Home icon before All in Files to open your local or remote home folder and reset the search and filter. It is highlighted while you are in your home folder.
-151. With the Files preview pane open, moving to an image starts loading it immediately. Other files retain the 150 ms navigation delay.
+151. With the Files preview pane open, moving to an image or HTML file starts loading it immediately. Other files retain the 150 ms navigation delay.
 152. While dragging in Files, see up to five file and folder names beside the pointer. A final line shows how many more items are moving. In older Next windows, Files draws the list inside its own pane.
 153. Undo moves, deletions and renames in local and SSH Files with Undo or F11. Each pane keeps its own history until closed. Undo a group in one step in the destination pane. If the original name is occupied, free the name and retry.
 154. Move any focused split pane (terminal, `files`, SSH files, editor, or viewer) left, right, up, or down with Cmd+Ctrl+Shift+Arrow (Ctrl+Alt+Shift+Arrow on Linux and Windows) or the command palette (`Move Pane Left/Right/Up/Down`). Moving swaps with a neighbor in that direction, or re-docks the pane on that edge when no neighbor exists. (native window)
@@ -161,3 +161,6 @@ These features go beyond a plain shell. Several also work in an external termina
 156. Show a matching icon on each pin in `files` when the folder name or filter extension has one, such as Downloads, docs, PDF, or `.log`.
 157. Highlight Files buttons on hover and while the mouse is held down, including filters, pins, the toolbar, preview controls, and pin menus.
 158. Remove a pin with the `×` beside it, or choose Unpin this folder from `+` while that folder is open.
+159. Preview `.html` and `.htm` files rendered with `blood-browser` in the `files` side preview pane, scrolling vertically through the rendered page. Falls back to plain source if `blood-browser` is missing or rendering fails.
+160. Open `.html` and `.htm` files in a split view with the syntax-highlighted editor on the left and a fast read-only `blood-browser` preview on the right. Save (`Cmd+S` / `:w`) or click **Reload** (`r`) to refresh, click **Open** (`o`) for your system browser, **Full** (`Ctrl+K`) for full-window preview, drag the divider to resize, and click `×` to hide the preview pane (or reopen it from the editor bar).
+161. Syntax-highlight code, markup, config, and JSON files with line numbers in the `files` side preview pane, matching the terminal's light or dark background and aligning wrapped lines after the gutter. Plain text and log files stay unnumbered.

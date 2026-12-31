@@ -147,6 +147,134 @@ fn peek_head(path: str, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fail }
     data
 }
 
+fn num_digits(n: u64) -> u64 {
+    let d = 1u64
+    let v = n
+    while v >= 10 {
+        v /= 10
+        d += 1
+    }
+    d
+}
+
+fn peek_pal(dir: str) -> (Pal, bool, u32) needs { std.sys.Fs } {
+    let said = parse_index(try { std.sys.Fs.read_text(std.path.join(dir, "ground"))? } catch { _ => "" }, 0x1000000)
+    let light = said <= 0xffffff && ground_light(said.to_u32())
+    let th = if light { tui.Theme.light(.Truecolor) } else { tui.Theme.dark(.Truecolor) }
+    if said <= 0xffffff { th.base = hx(said.to_u32()) }
+    let p = editor_pal(th)
+    (p, light, rgb_of(p.bg))
+}
+
+fn peek_shebang_lang(text: str) -> str {
+    if !text.starts_with("#!") { return "" }
+    let end = text.find("\n") ?? text.len()
+    let line = ascii_lower(head(text, umin(end, 160)))
+    if line.contains("python") { return "python" }
+    if line.contains("node") || line.contains("deno") || line.contains("bun") { return "js" }
+    if line.contains("ruby") { return "ruby" }
+    if line.contains("perl") { return "perl" }
+    if line.contains("php") { return "php" }
+    if line.contains("awk") { return "awk" }
+    if line.contains("bash") || line.contains("zsh") || line.contains("fish") || line.contains("dash") || line.contains("ksh") || line.contains("/sh") || line.contains(" sh") { return "shell" }
+    ""
+}
+
+fn peek_code_lang(path: str, text: str) -> str {
+    let name = lower_name(path)
+    match name {
+        "makefile" | "gnumakefile" | "bsdmakefile" | "justfile" | "dockerfile" | "containerfile" | "cmakelists.txt" => return "shell",
+        ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin" | ".zlogout" | ".bashrc" | ".bash_profile" | ".bash_logout" | ".profile" | ".shrc" | ".kshrc" | ".nextrc" => return "shell",
+        ".env" | ".editorconfig" | ".gitconfig" | ".npmrc" | ".pypirc" | ".gitignore" | ".gitattributes" | ".dockerignore" | "cargo.lock" | "poetry.lock" | "uv.lock" | "pdm.lock" | "pipfile" => return "toml",
+        "gemfile" | "rakefile" | "podfile" | "fastfile" | "vagrantfile" => return "ruby",
+        _ => if name.starts_with(".env.") { return "toml" },
+    }
+    let suffix = suffix_of(path)
+    if suffix == ".txt" || suffix == ".log" || suffix == ".csv" || suffix == ".tsv" || suffix == ".out" || suffix == ".nfo" || suffix == ".md" || suffix == ".markdown" {
+        return ""
+    }
+    if suffix.len() > 1 {
+        let ext = tail(suffix, 1)
+        match ext {
+            "html" | "htm" | "xml" | "svg" | "xhtml" | "plist" | "xaml" | "rss" | "css" | "scss" | "sass" | "less" | "mermaid" | "mmd" => return ext,
+            _ => {
+                let alias = code_alias(ext)
+                if alias.len() > 0 && alias != "generic" { return ext }
+            },
+        }
+    }
+    peek_shebang_lang(text)
+}
+
+/// Syntax-highlighted source preview with line numbers for code files.
+fn peek_code(ask: PeekAsk, text: str, lang: str) -> Vec<u8> needs { std.sys.Fs } {
+    let cut = text.len() > PEEK_TEXT
+    let body = (if cut { text[0..text.floor_char_boundary(PEEK_TEXT)].clone() } else { text.clone() }).replace("\r\n", "\n")
+    let lines = body.lines()
+    if lines.len() == 0 { return peek_note("This file is empty") }
+    let (p, _, base) = peek_pal(ask.dir)
+    let num_w = num_digits(lines.len())
+    let gutter_w = num_w + 3
+    let show_nums = ask.cols > gutter_w + 4
+    let code_w = if show_nums { ask.cols - gutter_w } else { ask.cols }
+    let num_style = st(tint(p, p.faint, p.dim, 40), p.bg)
+    let bar_style = st(edge_c(p), p.bg)
+    let blank_num = spaces(num_w)
+    let comment_ink = tint(p, p.faint, p.dim, 50)
+    let lx = code_lex(lang)
+    let spans = Vec.new<syntax.Span>()
+    let out = ""
+    let count = 0u64
+    let hit_cap = false
+    for k in 0..lines.len() {
+        let raw = one_line(expand_tabs(lines[k]))
+        spans = []
+        lex_code(mut lx, raw, mut spans)
+        let l = Line {}
+        let at = 0u64
+        for s in spans {
+            if s.start < at || s.end > raw.len() || s.start >= s.end { continue }
+            put_seg(mut l, sub(raw, at, s.start), st(p.fg, p.bg), 0)
+            let o = st(tone_color(s.tone, p), p.bg)
+            if s.tone is .Comment {
+                o.italic = true
+                o.foreground = comment_ink
+            }
+            put_seg(mut l, sub(raw, s.start, s.end), o, 0)
+            at = s.end
+        }
+        put_seg(mut l, tail(raw, at), st(p.fg, p.bg), 0)
+        let pieces = chop(l, code_w)
+        let n_str = "${k + 1}"
+        let pad = if num_w > n_str.len() { spaces(num_w - n_str.len()) } else { "" }
+        for j in 0..pieces.len() {
+            if count >= 5000 {
+                hit_cap = true
+                break
+            }
+            if show_nums {
+                if j == 0 {
+                    peek_seg(mut out, "${pad}${n_str}", num_style, base)
+                } else {
+                    peek_seg(mut out, blank_num, num_style, base)
+                }
+                peek_seg(mut out, " │ ", bar_style, base)
+            }
+            for s in pieces[j].segs { peek_seg(mut out, s.text, s.style, base) }
+            out.push("\n")
+            count += 1
+        }
+        if hit_cap { break }
+    }
+    if cut || hit_cap {
+        out.push("\n")
+        peek_seg(mut out, "[Open the file to see the rest]", st(p.dim, p.bg), base)
+        out.push("\n")
+        count += 2
+    }
+    peek_bytes("rich ${count} 0 0 ${base}", std.bytes.of_str(out))
+}
+
 fn peek_plain(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
     if size == 0 { return peek_note("This file is empty") }
     let n = std.num.min(size, PEEK_TEXT + 8)
@@ -159,7 +287,10 @@ fn peek_plain(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { F
         if end > 0 && data[end - 1] >= 0xc0u8 { end -= 1 }
     }
     if !looks_like_text(data.view_of()[0..end]) { return peek_note("No preview for this file") }
-    peek_text("text", bytes_text(data.view_of()), 0, 1, "")
+    let text = bytes_text(data.view_of())
+    let lang = peek_code_lang(ask.path, text)
+    if lang.len() > 0 { return peek_code(ask, text, lang) }
+    peek_text("text", text, 0, 1, "")
 }
 
 fn peek_seg(mut out: str, text: str, o: tui.Style, base: u32) {
@@ -181,12 +312,7 @@ fn peek_markdown(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys
     if size == 0 { return peek_note("This file is empty") }
     let data = peek_head(ask.path, umin(size, PEEK_TEXT))?
     let src = std.text.from_utf8_lossy(data.view_of()).replace("\r\n", "\n")
-    let said = parse_index(try { std.sys.Fs.read_text(std.path.join(ask.dir, "ground"))? } catch { _ => "" }, 0x1000000)
-    let light = said <= 0xffffff && ground_light(said.to_u32())
-    let th = if light { tui.Theme.light(.Truecolor) } else { tui.Theme.dark(.Truecolor) }
-    if said <= 0xffffff { th.base = hx(said.to_u32()) }
-    let p = editor_pal(th)
-    let base = rgb_of(p.bg)
+    let (p, light, base) = peek_pal(ask.dir)
     let m = MdMedia { dir: std.path.parent(ask.path) ?? "", bg: base, light, cw: ask.cell_w, ch: ask.cell_h, limit: 24 }
     // A remote file was downloaded alone, so its images are not on this machine.
     if m.dir == std.path.join(ask.dir, "remote") { m.images = false }
@@ -231,12 +357,67 @@ fn peek_markdown(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys
     peek_bytes("rich ${count} ${first} ${n} ${base}", std.bytes.of_str(out))
 }
 
+/// Rendered HTML preview using `blood-browser`, falling back to plain source
+/// when the binary is missing or rendering fails.
+fn peek_html(ask: PeekAsk, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    if size == 0 { return peek_note("This file is empty") }
+    let bin = blood_browser_bin()
+    if bin.len() == 0 { return peek_plain(ask, size)? }
+    let (p, light, base) = peek_pal(ask.dir)
+    let gfx = ask.image_id > 0
+    let id_base = if ask.image_id % 2 == 0 { 0x0b0000u64 } else { 0x0b8000u64 }
+    let img = match try render_html_image(
+        bin, ask.path, ask.cols * ask.cell_w, ask.rows * ask.cell_h,
+        !light, HTML_PEEK_TIMEOUT_MS, HTML_PEEK_SETTLE_MS, ask.dir, "peek",
+    ) {
+        .Ok(rendered) => rendered,
+        .Err(_) => return peek_plain(ask, size)?,
+    }
+    let rendered = match try html_build_render(img, ask.cols, ask.cell_w, ask.cell_h, gfx, id_base, base, HTML_MAX_BANDS) {
+        .Ok(r) => r,
+        .Err(_) => return peek_plain(ask, size)?,
+    }
+    let out = ""
+    let count = rendered.rows
+    if rendered.gfx {
+        for i in 0..rendered.rows {
+            out.push("\u{1f}${html_band_id(rendered, i)},${html_band_row(i)},16,${rendered.cols}\n")
+        }
+    } else {
+        for row in 0..rendered.rows {
+            let col = 0u64
+            while col < rendered.cols {
+                let at = (row * rendered.cols + col) * 6
+                let fg = html_cell_rgb(rendered.cells, at)
+                let bg = html_cell_rgb(rendered.cells, at + 3)
+                let run = "▀"
+                col += 1
+                while col < rendered.cols {
+                    let nat = (row * rendered.cols + col) * 6
+                    if html_cell_rgb(rendered.cells, nat) != fg || html_cell_rgb(rendered.cells, nat + 3) != bg { break }
+                    run.push("▀")
+                    col += 1
+                }
+                out.push("\u{1f}${fg},${bg},0,${run}\n")
+            }
+        }
+    }
+    if rendered.truncated {
+        out.push("\n")
+        peek_seg(mut out, "[Open the file to see the rest]", st(p.dim, p.bg), base)
+        out.push("\n")
+        count += 2
+    }
+    if rendered.gfx { out.push(rendered.outbox) }
+    peek_bytes("rich ${count} ${rendered.first_id} ${rendered.num_ids} ${base}", std.bytes.of_str(out))
+}
+
 fn peek_build(ask: PeekAsk) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, PdfDraw, MdFont } fails { Fail } {
     let stat = try { std.sys.Fs.stat(ask.path)? } catch { err => fail Fail.Io { err } }
     if !(stat.kind is .File) { return peek_note("No preview for this item") }
     let suffix = suffix_of(ask.path)
     let format = office_format(suffix)
-    let known = is_image_suffix(suffix) || is_markdown_suffix(suffix) || suffix == ".pdf" || format.len() > 0
+    let known = is_image_suffix(suffix) || is_markdown_suffix(suffix) || is_html_suffix(suffix) || suffix == ".pdf" || format.len() > 0
         || is_office_suffix(suffix) || is_csv_suffix(suffix) || is_json_suffix(suffix) || is_sqlite_suffix(suffix)
         || is_zip_suffix(suffix) || is_tar_suffix(suffix) || suffix == ".xls" || suffix == ".ppt"
     if !known { return peek_plain(ask, stat.len)? }
@@ -247,6 +428,9 @@ fn peek_build(ask: PeekAsk) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     if is_markdown_suffix(suffix) {
         return peek_markdown(ask, stat.len)?
+    }
+    if is_html_suffix(suffix) {
+        return peek_html(ask, stat.len)?
     }
     if is_sheet_suffix(suffix) || is_csv_suffix(suffix) { return peek_sheet(ask)? }
     if suffix == ".pdf" && pdf_draw_ready() {
@@ -278,7 +462,7 @@ fn peek_build(ask: PeekAsk) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.
         }
     }
     match extract_document(ask.path)? {
-        .Some((_, text)) => peek_text("text", text, 0, 1, ""),
+        .Some((_, text)) => if is_json_suffix(suffix) { peek_code(ask, text, "json") } else { peek_text("text", text, 0, 1, "") },
         .None => peek_plain(ask, stat.len)?,
     }
 }

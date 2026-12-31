@@ -164,6 +164,10 @@ fn is_image_suffix(suffix: str) -> bool {
         || suffix == ".ico" || suffix == ".ppm" || suffix == ".qoi"
 }
 
+fn is_html_suffix(suffix: str) -> bool {
+    suffix == ".html" || suffix == ".htm"
+}
+
 fn is_doc_suffix(suffix: str) -> bool {
     suffix == ".doc" || suffix == ".docx" || suffix == ".docm" || suffix == ".rtf"
         || suffix == ".ppt" || suffix == ".pptx" || suffix == ".pptm" || suffix == ".ppsx" || suffix == ".odt" || suffix == ".pages"

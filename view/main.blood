@@ -105,7 +105,7 @@ fn open_path(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCle
     }
     let suffix = suffix_of(path)
     // An empty text file has nothing to preview, so it goes straight to the editor.
-    if stat.len == 0 && (is_markdown_suffix(suffix) || is_json_suffix(suffix) || is_csv_suffix(suffix)) { return run_editor(path) }
+    if stat.len == 0 && (is_markdown_suffix(suffix) || is_html_suffix(suffix) || is_json_suffix(suffix) || is_csv_suffix(suffix)) { return run_editor(path) }
     if is_image_suffix(suffix) || suffix.len() == 0 {
         let picture = try { Option<image.Image>.Some(load_image(path)?) } catch { err => {
             if is_image_suffix(suffix) {
@@ -125,7 +125,7 @@ fn open_path(path: str) -> i32 needs { std.sys.Host, std.os.Libc, std.os.ExitCle
             .None => (),
         }
     }
-    if is_markdown_suffix(suffix) { return run_editor(path) }
+    if is_markdown_suffix(suffix) || is_html_suffix(suffix) { return run_editor(path) }
     if suffix == ".pdf" { return open_pdf(path) }
     if is_sheet_suffix(suffix) || is_csv_suffix(suffix) { return open_sheets(path) }
     if office_format(suffix).len() > 0 { return open_office(path) }

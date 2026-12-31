@@ -37,6 +37,7 @@ stage() {
   done
   rm -f "$d/.blood/bin/next-llama"
   cp -R "$root/view/vendor/office2pdf" "$d/view/vendor/"
+  if [ -d "$root/view/vendor/blood-browser" ]; then cp -R "$root/view/vendor/blood-browser" "$d/view/vendor/"; fi
   cp -R "$root/view/vendor/pdfium/lib" "$root/view/vendor/pdfium/LICENSE" "$d/view/vendor/pdfium/"
   if [ -d "$root/view/vendor/pdfium/licenses" ]; then cp -R "$root/view/vendor/pdfium/licenses" "$d/view/vendor/pdfium/"; fi
   cp "$root/.blood/LICENSE-llama" "$d/licenses/llama.cpp.txt"
@@ -86,7 +87,9 @@ EOF
   plutil -lint -s "$c/Info.plist"
   xattr -cr "$app"
   for f in "$c/Resources/next/.blood/names" "$c/Resources/next/.blood/bin/"* \
-      "$c/Resources/next/view/vendor/pdfium/lib/"* "$c/Resources/next/view/vendor/office2pdf/office2pdf"; do
+      "$c/Resources/next/view/vendor/pdfium/lib/"* "$c/Resources/next/view/vendor/office2pdf/office2pdf" \
+      "$c/Resources/next/view/vendor/blood-browser/blood-browser"; do
+    [ -e "$f" ] || continue
     codesign --force --sign - "$f" 2>/dev/null
   done
   codesign --force --sign - "$app"

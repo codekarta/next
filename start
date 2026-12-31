@@ -59,6 +59,8 @@ else
   "$root/scripts/fetch-pdfium"
   # Optional: without the converter, Office documents open as text.
   "$root/scripts/fetch-office2pdf" || print -u2 "Could not fetch office2pdf. Office documents will open as text."
+  # Optional: without blood-browser, HTML files open as text.
+  "$root/scripts/fetch-blood-browser" || print -u2 "Could not fetch blood-browser. HTML files will open as text."
   view_bin=$root/.blood/bin/view
   view_stale=0
   for src in $root/view/*.blood(N) $root/view/*.c(N); do
