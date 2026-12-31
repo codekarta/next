@@ -128,13 +128,17 @@ detect() {
           kind=app target=${root%/Contents/Resources/next} inner=Contents/Resources/next ;;
       esac ;;
     Linux)
-      [ "$(uname -m)" = x86_64 ] || return 0
+      case $(uname -m) in
+        x86_64) arch=x86_64 debarch=amd64 ;;
+        aarch64|arm64) arch=aarch64 debarch=arm64 ;;
+        *) return 0 ;;
+      esac
       if [ "$root" = "/opt/$NAME" ] && has dpkg && dpkg -S "$root/next" >/dev/null 2>&1; then
-        kind=deb file=${NAME}_${version}_amd64.deb
+        kind=deb file=${NAME}_${version}_${debarch}.deb
       elif [ "$root" = "/opt/$NAME" ] && has rpm && rpm -qf "$root/next" >/dev/null 2>&1; then
-        kind=rpm file=$NAME-$version-1.x86_64.rpm
+        kind=rpm file=$NAME-$version-1.${arch}.rpm
       else
-        kind=portable file=$NAME-$version-linux-x86_64.tar.gz
+        kind=portable file=$NAME-$version-linux-${arch}.tar.gz
       fi ;;
   esac
 }

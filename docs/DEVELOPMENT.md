@@ -124,7 +124,7 @@ The ruleset requires a pull request and a passing `release-type` check for every
 Each release includes:
 
 - `next-terminal-<version>-macos-arm64.dmg` for Apple Silicon Macs on macOS 15 or later.
-- `next-terminal_<version>_amd64.deb`, `next-terminal-<version>-1.x86_64.rpm`, and `next-terminal-<version>-linux-x86_64.tar.gz` for x86-64 Linux with glibc 2.38 or later, such as Ubuntu 24.04, Debian 13, Fedora, and RHEL 10.
+- `next-terminal_<version>_amd64.deb`, `next-terminal-<version>-1.x86_64.rpm`, and `next-terminal-<version>-linux-x86_64.tar.gz` for x86-64 Linux, and `next-terminal_<version>_arm64.deb`, `next-terminal-<version>-1.aarch64.rpm`, and `next-terminal-<version>-linux-aarch64.tar.gz` for ARM64 Linux (glibc 2.38 or later, such as Ubuntu 24.04, Debian 13, Fedora, and RHEL 10).
 - `next-terminal-<version>-windows-x64-setup.exe` and `next-terminal.<version>.nupkg` for Windows. The installer puts the Debian package into the default WSL 2 distribution and adds a Start menu shortcut.
 - `SHA256SUMS` with checksums for every file.
 

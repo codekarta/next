@@ -10,7 +10,9 @@ unset ZDOTDIR TERMINAL_ZDOTDIR TERMINAL_NATIVE TERMINAL_OPEN_FILES TERMINAL_VERS
 zmodload zsh/zpty zsh/zselect zsh/datetime
 
 os=$(uname -s)
-if [[ $os != Darwin && ( $os != Linux || $(uname -m) != x86_64 ) ]]; then
+arch=$(uname -m)
+if [[ $arch == arm64 ]]; then arch=aarch64; fi
+if [[ $os != Darwin && ( $os != Linux || ( $arch != x86_64 && $arch != aarch64 ) ) ]]; then
   print 'update_test: skipped on this system'
   exit 0
 fi
@@ -49,8 +51,8 @@ release() {
     file=next-terminal-$v-macos-arm64.dmg
     hdiutil create -quiet -volname Next -srcfolder $d -ov $tmp/rel/v$v/$file
   else
-    tree $d/next-terminal-$v-linux-x86_64 $v
-    file=next-terminal-$v-linux-x86_64.tar.gz
+    tree $d/next-terminal-$v-linux-$arch $v
+    file=next-terminal-$v-linux-$arch.tar.gz
     tar -C $d -czf $tmp/rel/v$v/$file ${file%.tar.gz}
   fi
   (cd $tmp/rel/v$v && sum $file) > $tmp/rel/SHA256SUMS

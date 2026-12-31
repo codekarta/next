@@ -40,7 +40,7 @@ You can also download an installer from [Releases](https://github.com/codekarta/
 brew install --cask codekarta/tap/next-terminal
 ```
 
-**Ubuntu 24.04+ and Debian 13+** (x86-64):
+**Ubuntu 24.04+ and Debian 13+** (x86-64 and ARM64):
 
 ```sh
 sudo install -d -m 755 /etc/apt/keyrings
@@ -49,7 +49,7 @@ echo "deb [signed-by=/etc/apt/keyrings/next-terminal.asc] https://codekarta.gith
 sudo apt update && sudo apt install next-terminal
 ```
 
-**Fedora and RHEL 10+** (x86-64):
+**Fedora and RHEL 10+** (x86-64 and ARM64):
 
 ```sh
 sudo curl -fsSL https://codekarta.github.io/next/rpm/next-terminal.repo -o /etc/yum.repos.d/next-terminal.repo
