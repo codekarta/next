@@ -46,7 +46,10 @@ pub struct Net {
     // Requests left by input handlers.
     pub want_list: bool = false,
     pub want_expand: str = "",
+    pub want_delete_check: Vec<str> = [],
     pub to_delete: Vec<str> = [],
+    pub to_delete_force: bool = false,
+    pub to_delete_dirs: u64 = 0,
     pub want_undo: bool = false,
     pub keep_scroll: bool = false,
     pub select: str = "",
@@ -631,6 +634,7 @@ fn settle_net(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
         .Err(_) => (),
     }
     if s.net.want_rename.len() > 0 { rename_remote(mut s, h) }
+    if s.net.want_delete_check.len() > 0 { check_delete_remote(mut s, h) }
     if s.net.to_delete.len() > 0 { delete_remote(mut s, h) }
     if s.net.want_undo { undo_remote(mut s, h) }
     if s.net.want_list { load_remote(mut s, h) }

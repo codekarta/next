@@ -1,0 +1,196 @@
+#!/bin/zsh
+# Checks upstream GitHub releases for vendored tools and updates the pinned
+# tags and SHA-256 checksums in scripts/fetch-*.
+# Usage: ./scripts/update-vendors [--check] [--quiet]
+set -eu
+
+check_only=0
+quiet=0
+for arg in "$@"; do
+  case $arg in
+    --check) check_only=1 ;;
+    --quiet) quiet=1 ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./scripts/update-vendors [--check] [--quiet]
+
+Checks latest GitHub releases for pdfium, office2pdf, and blood-browser and
+updates scripts/fetch-* with the new tag and SHA-256 checksums.
+
+  --check  Report available updates without modifying any files.
+  --quiet  Only print changes and errors.
+EOF
+      exit 0
+      ;;
+    *)
+      print -u2 "update-vendors: unknown option '$arg'"
+      exit 2
+      ;;
+  esac
+done
+
+root=${0:A:h:h}
+cd "$root"
+
+command -v jq >/dev/null 2>&1 || { print -u2 "update-vendors: jq is required"; exit 1; }
+
+fetch_release() {
+  local repo=$1
+  if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
+    gh api "repos/$repo/releases/latest"
+  else
+    curl -fsSL "https://api.github.com/repos/$repo/releases/latest"
+  fi
+}
+
+current_tag() {
+  local file=$1
+  awk -F= '/^tag=/{sub(/^tag=/, ""); print; exit}' "$file"
+}
+
+# Updates tag= and sha= lines for each asset in $file.
+# Expects lines of "<asset> <sha256>" on stdin.
+apply_update() {
+  local file=$1 new_tag=$2 mapfile=$3 tmp
+  tmp=$(mktemp)
+  awk -v new_tag="$new_tag" -v mapfile="$mapfile" '
+    BEGIN {
+      while ((getline line < mapfile) > 0) {
+        split(line, parts, " ")
+        sha_for[parts[1]] = parts[2]
+      }
+      close(mapfile)
+      asset = ""
+    }
+    /^tag=/ {
+      print "tag=" new_tag
+      next
+    }
+    /^[[:space:]]*asset=/ {
+      print
+      line = $0
+      sub(/^[[:space:]]*asset=/, "", line)
+      gsub(/[" ]/, "", line)
+      gsub(/\$\{tag\}/, new_tag, line)
+      gsub(/\$tag/, new_tag, line)
+      asset = line
+      next
+    }
+    /^[[:space:]]*target=/ {
+      print
+      line = $0
+      sub(/^[[:space:]]*target=/, "", line)
+      gsub(/[" ]/, "", line)
+      target = line
+      next
+    }
+    /^[[:space:]]*ext=/ {
+      print
+      line = $0
+      sub(/^[[:space:]]*ext=/, "", line)
+      gsub(/[" ]/, "", line)
+      ext = line
+      next
+    }
+    /^[[:space:]]*sha=/ {
+      key = asset
+      if (key == "" && target != "") {
+        for (a in sha_for) {
+          if (index(a, "-" target ".") > 0) {
+            key = a
+            break
+          }
+        }
+      }
+      if (key != "" && (key in sha_for)) {
+        lead = $0
+        sub(/sha=.*/, "", lead)
+        print lead "sha=" sha_for[key]
+        asset = ""
+        target = ""
+        ext = ""
+        next
+      }
+    }
+    { print }
+  ' "$file" > "$tmp"
+  chmod --reference="$file" "$tmp" 2>/dev/null || chmod +x "$tmp"
+  mv "$tmp" "$file"
+}
+
+updated_names=()
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+
+check_vendor() {
+  local name=$1 repo=$2 script=$3
+  shift 3
+  local cur latest json mapfile missing=0
+  cur=$(current_tag "$script")
+  if ! json=$(fetch_release "$repo"); then
+    print -u2 "update-vendors: could not query $repo (keeping $name at $cur)"
+    return 0
+  fi
+  latest=$(printf '%s' "$json" | jq -r '.tag_name // empty')
+  if [[ -z $latest ]]; then
+    print -u2 "update-vendors: missing tag_name for $repo (keeping $name at $cur)"
+    return 0
+  fi
+  if [[ $latest == "$cur" ]]; then
+    (( quiet )) || print "$name: up to date ($cur)"
+    return 0
+  fi
+
+  mapfile="$tmp_dir/$name.sums"
+  : > "$mapfile"
+  for pattern in "$@"; do
+    local asset="${pattern//\$\{tag\}/$latest}"
+    local digest
+    digest=$(printf '%s' "$json" | jq -r --arg a "$asset" '.assets[] | select(.name == $a) | .digest // empty')
+    digest=${digest#sha256:}
+    if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+      print -u2 "update-vendors: missing sha256 digest for $name asset '$asset' at $latest (keeping $cur)"
+      missing=1
+      break
+    fi
+    print -r -- "$asset $digest" >> "$mapfile"
+  done
+  if (( missing )); then
+    return 0
+  fi
+
+  if (( check_only )); then
+    print "$name: update available $cur -> $latest"
+    updated_names+=("$name $cur->$latest")
+    return 0
+  fi
+
+  apply_update "$script" "$latest" "$mapfile"
+  print "$name: updated $cur -> $latest"
+  updated_names+=("$name $cur->$latest")
+}
+
+check_vendor "pdfium" "bblanchon/pdfium-binaries" "scripts/fetch-pdfium" \
+  'pdfium-mac-arm64.tgz' \
+  'pdfium-mac-x64.tgz' \
+  'pdfium-linux-x64.tgz' \
+  'pdfium-linux-arm64.tgz' \
+  'pdfium-win-x64.tgz' \
+  'pdfium-win-arm64.tgz'
+
+check_vendor "office2pdf" "developer0hye/office2pdf" "scripts/fetch-office2pdf" \
+  'office2pdf-${tag}-aarch64-apple-darwin.tar.gz' \
+  'office2pdf-${tag}-x86_64-apple-darwin.tar.gz' \
+  'office2pdf-${tag}-x86_64-unknown-linux-musl.tar.gz' \
+  'office2pdf-${tag}-aarch64-unknown-linux-gnu.tar.gz' \
+  'office2pdf-${tag}-x86_64-pc-windows-msvc.zip'
+
+check_vendor "blood-browser" "context-dot-dev/blood-browser" "scripts/fetch-blood-browser" \
+  'blood-browser-macos-arm64.gz' \
+  'blood-browser-linux-x64.gz' \
+  'blood-browser-linux-arm64.gz' \
+  'blood-browser-windows-x64.exe'
+
+if (( ${#updated_names[@]} > 0 && ! check_only )); then
+  print "Updated vendor pins: ${(j:, :)updated_names}"
+fi

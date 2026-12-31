@@ -367,6 +367,7 @@ fn lang_for(path: str) -> str {
     let suffix = suffix_of(path)
     let name = file_name(path)
     if is_markdown_suffix(suffix) { return "markdown" }
+    if is_html_suffix(suffix) { return "html" }
     if name == ".zshrc" || name == ".bashrc" || name == ".profile" || name == ".zprofile" || name == ".bash_profile" || name == ".nextrc" { return "shell" }
     if suffix.len() > 1 {
         let ext = tail(suffix, 1)

@@ -1,0 +1,112 @@
+namespace view
+
+fn html_sample_image(w: u32, h: u32) -> image.Image {
+    let px = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            px[i] = (x % 256).to_u8()
+            px[i + 1] = (y % 256).to_u8()
+            px[i + 2] = 128u8
+            px[i + 3] = 255u8
+        }
+    }
+    image.Image { w, h, pixels: px }
+}
+
+test "html suffix detection and syntax mapping" {
+    assert is_html_suffix(".html")
+    assert is_html_suffix(".htm")
+    assert !is_html_suffix(".md")
+    assert suffix_of("/tmp/Index.HTML") == ".html"
+    assert suffix_of("/tmp/page.HTM") == ".htm"
+    assert lang_for("/tmp/index.html") == "html"
+    assert lang_for("/tmp/page.htm") == "html"
+}
+
+test "file_url encodes spaces and special characters" {
+    let u = file_url("/Users/me/my docs/page #1?.html")
+    assert u == "file:///Users/me/my%20docs/page%20%231%3f.html"
+    let w = file_url("C:\\work\\a b.html")
+    assert w == "file:///C:/work/a%20b.html"
+}
+
+test "html_build_render creates kitty bands and half-blocks" {
+    let img = html_sample_image(160, 600)
+    let kitty = html_build_render(img, 20, 8, 16, true, 0x0d0000, 0x111111, 10)?
+    assert kitty.gfx
+    assert kitty.cols == 20
+    assert kitty.rows == 38
+    assert kitty.num_ids == 3
+    assert kitty.first_id == 0x0d0000
+    assert kitty.outbox.contains("i=851968,")
+    assert html_band_id(kitty, 0) == 0x0d0000
+    assert html_band_row(17) == 1
+    assert html_band_id(kitty, 17) == 0x0d0001
+
+    let blocks = html_build_render(img, 20, 8, 16, false, 0, 0x111111, 10)?
+    assert !blocks.gfx
+    assert blocks.cols == 20
+    assert blocks.rows > 0
+    assert blocks.cells.len() == blocks.cols * blocks.rows * 6
+}
+
+test "html split view toggles hide, full, focus, and reload" {
+    provide { std.sys.SystemFs, MdFont } {
+        let s = State.edit("/tmp/demo.html", "<h1>Hi</h1>")
+        html_attach(mut s)
+        assert s.html.on
+        assert !s.md.on
+        assert s.editor.ui.md
+        assert s.editor.ui.html
+        assert s.md.mode == V_SPLIT
+        s.md.x = 41
+        s.md.w = 40
+        s.md.rows = 20
+        s.html.rendered = HtmlRender { cols: 38, rows: 60 }
+
+        let _ = html_button(mut s, HB_FULL)
+        assert s.md.mode == V_FULL
+        assert s.md.focus
+
+        let _ = html_key(mut s, 106)
+        assert s.md.top == 1
+        let _ = html_key(mut s, 114)
+        assert s.html.want_reload
+
+        let _ = html_button(mut s, HB_SPLIT)
+        assert s.md.mode == V_SPLIT
+        assert !s.md.focus
+
+        let _ = html_button(mut s, HB_HIDE)
+        assert s.md.mode == V_EDIT
+        assert s.editor.ui.md_hidden
+    }
+}
+
+test "html_drop_ids emits kitty delete sequences" {
+    let out = ""
+    html_drop_ids(mut out, 100, 2)
+    assert out == "\u{1b}_Ga=d,d=I,i=100,q=2\u{1b}\\\u{1b}_Ga=d,d=I,i=101,q=2\u{1b}\\"
+}
+
+test "blood_browser renders a local html file when installed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let bin = blood_browser_bin()
+        if bin.len() == 0 { return }
+        let tmp = std.r#test.TempDir.with_prefix("view-html-render")?
+        let root = std.r#test.TempDir.path(tmp)
+        let page = std.path.join(root, "hello.html")
+        let html = "<!doctype html><html><body style='background:#202030;color:#fff'><h1>Hi</h1><p id='t'>old</p><script>document.getElementById('t').textContent='new';</script></body></html>"
+        let ok = false
+        try {
+            std.sys.Fs.write(page, std.bytes.of_str(html))?
+            let img = render_html_image(bin, page, 320, 200, true, HTML_VIEW_TIMEOUT_MS, HTML_VIEW_SETTLE_MS, root, "t")?
+            ok = img.w >= 300 && img.h >= 180
+        } catch {
+            _ => (),
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

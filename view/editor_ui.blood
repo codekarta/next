@@ -12,8 +12,9 @@ pub struct EdUi {
     pub click_x: u64 = 0,
     pub click_y: u64 = 0,
     pub clicks: u64 = 0,
-    /// Markdown session state.
+    /// Markdown/HTML preview session state.
     pub md: bool = false,
+    pub html: bool = false,
     pub md_hidden: bool = false,
     pub md_req: u64 = 0,
     pub blur: bool = false,
@@ -344,7 +345,7 @@ fn lang_name(ed: Editor) -> str {
     if s == ".yml" || s == ".yaml" { return "YAML" }
     if s == ".cpp" || s == ".cc" || s == ".hpp" { return "C++" }
     if s == ".go" { return "Go" }
-    if s == ".html" { return "HTML" }
+    if s == ".html" || s == ".htm" { return "HTML" }
     if s == ".css" { return "CSS" }
     match syntax.lang_from_name(ed.lang) {
         .Plain | .Generic => "Text",
@@ -1180,7 +1181,7 @@ fn palette_cmds() -> Vec<tui.CommandSpec> {
 
 fn cmds_for(ed: Editor) -> Vec<tui.CommandSpec> {
     let cmds = palette_cmds()
-    if ed.ui.md {
+    if ed.ui.md && !ed.ui.html {
         cmds.push(pc(25, "Show full Markdown preview", "Ctrl-K", "Markdown"))
         cmds.push(pc(26, "Toggle split preview", "Space s", "Markdown"))
         cmds.push(pc(27, "Focus Markdown preview", "Ctrl-W", "Markdown"))
@@ -1188,6 +1189,14 @@ fn cmds_for(ed: Editor) -> Vec<tui.CommandSpec> {
         cmds.push(pc(30, "Move split divider left", "Space <", "Markdown"))
         cmds.push(pc(31, "Move split divider right", "Space >", "Markdown"))
         cmds.push(pc(32, "Reset split width", "Space =", "Markdown"))
+    } else if ed.ui.html {
+        cmds.push(pc(25, "Show full HTML preview", "Ctrl-K", "HTML"))
+        cmds.push(pc(26, "Toggle split preview", "Space s", "HTML"))
+        cmds.push(pc(27, "Focus HTML preview", "Ctrl-W", "HTML"))
+        cmds.push(pc(28, "Reload HTML preview", "r", "HTML"))
+        cmds.push(pc(30, "Move split divider left", "Space <", "HTML"))
+        cmds.push(pc(31, "Move split divider right", "Space >", "HTML"))
+        cmds.push(pc(32, "Reset split width", "Space =", "HTML"))
     }
     cmds.push(pc(29, "Help: all shortcuts", ":help", "Help"))
     cmds

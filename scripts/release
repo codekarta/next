@@ -12,12 +12,13 @@ delay=${RELEASE_POLL_DELAY:-10}
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/release [patch|minor|major] ["description"] [--yes]
+Usage: ./scripts/release [patch|minor|major] ["description"] [--yes] [--keep-vendors]
 
 Releases the commits on main. The macOS installer is built on this Mac.
 
   patch|minor|major  How to bump the version. Defaults to patch.
   "description"      Release notes. Defaults to the commit messages.
+  --keep-vendors     Do not check for newer vendor binaries (pdfium, office2pdf, blood-browser).
   --yes, -y          Do not ask for confirmation.
 EOF
 }
@@ -251,11 +252,12 @@ publish() {
 }
 
 main() {
-  kind= desc= yes=0
+  kind= desc= yes=0 keep_vendors=0
   for arg in "$@"; do
     case $arg in
       -h|--help) usage; exit 0 ;;
       -y|--yes) yes=1 ;;
+      --keep-vendors) keep_vendors=1 ;;
       -*) usage >&2; exit 2 ;;
       patch|minor|major) if [ -z "$kind" ] && [ -z "$desc" ]; then kind=$arg; else die "unexpected argument '$arg'"; fi ;;
       *) [ -z "$desc" ] || die "put the description in quotes"; desc=$arg ;;
@@ -311,13 +313,45 @@ main() {
       die "an earlier release is about to publish. Wait for it: https://github.com/$repo/actions/runs/$old"
     fi
     prepare_notes
+    vendor_updates=
+    if [ "$keep_vendors" = 0 ]; then
+      say "Checking for newer vendor tools"
+      vendor_out=$(./scripts/update-vendors --quiet 2>&1) || vendor_out=
+      [ -z "$vendor_out" ] || printf '%s\n' "$vendor_out"
+      vendor_updates=$(git diff --name-only scripts/fetch-pdfium scripts/fetch-office2pdf scripts/fetch-blood-browser)
+      if [ -n "$vendor_updates" ]; then
+        echo "Will also commit updated vendor tool pins:"
+        printf '%s\n' "$vendor_updates" | sed 's/^/  /'
+      fi
+    fi
     echo "Release Next $version ($kind) from $count commit$([ "$count" -eq 1 ] || echo s):"
     sed -n '1,10s/^/  /p' "$tmp/list"
     [ "$count" -le 10 ] || echo "  ... and $((count - 10)) more"
     echo "Title: $title"
     [ "$remote" = "$head" ] || echo "This also pushes your local commits to main."
     [ -z "$old" ] || echo "This replaces the unfinished release at https://github.com/$repo/actions/runs/$old"
-    confirm
+    if [ "$yes" = 0 ]; then
+      printf 'Continue? [y/N] '
+      answer=
+      read -r answer || :
+      case $answer in
+        y|Y|yes) ;;
+        *)
+          [ -z "$vendor_updates" ] || git checkout -- scripts/fetch-pdfium scripts/fetch-office2pdf scripts/fetch-blood-browser
+          echo "Cancelled."
+          exit 1
+          ;;
+      esac
+    fi
+    if [ -n "$vendor_updates" ]; then
+      say "Committing updated vendor tool pins"
+      git add -- scripts/fetch-pdfium scripts/fetch-office2pdf scripts/fetch-blood-browser
+      vendor_summary=$(printf '%s\n' "$vendor_out" | awk -F': updated ' '/: updated /{printf "%s%s (%s)", (n++?", ":""), $1, $2}')
+      [ -n "$vendor_summary" ] || vendor_summary="refresh vendor pins"
+      git commit -q -m "Update vendor tools: $vendor_summary"
+      head=$(git rev-parse HEAD)
+      prepare_notes
+    fi
     if [ -n "$old" ]; then
       ! github_ahead || die "the earlier release is about to publish. Wait for it: https://github.com/$repo/actions/runs/$old"
       stop_run "$old"

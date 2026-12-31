@@ -57,7 +57,7 @@ These are unused by this project in the native window. Check again before relyin
 | Window-wide on macOS | `Cmd` with B, I, J, O, U, Y |
 | Window-wide on Linux and Windows | `Ctrl+Shift` with D, H, I, J, M, R, U, Y |
 | Files browser | `Ctrl` with F, G, L, N, T, V, X, and `F10`, `F12` |
-| Editor Normal mode | `K`, `Q`, `U`, `[`, `]`, `\`, `!` (`Ctrl+K` and `Ctrl+W` are used only in Markdown files) |
+| Editor Normal mode | `K`, `Q`, `U`, `[`, `]`, `\`, `!` (`Ctrl+K` and `Ctrl+W` are used only in Markdown and HTML files) |
 | Editor `Space` menu | Any key not listed under [Space menu](#space-menu), such as `b`, `c`, `d`, `g` |
 
 ## Known clashes and gaps
@@ -250,7 +250,7 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `F6` | Keep the current item selected while moving, or release it | Files list and search results |
 | `F7` / `F8` | Copy names / full paths, one per line, for the highlighted selection | Files list and search results |
 | `F9` | Open a shell split on the right in the highlighted folder or the highlighted file's containing folder | Local Files in the native window |
-| `Delete` (on Mac, with or without `Fn`) | Confirm deletion of selected files. Cancel is selected first. | Files list with empty search |
+| `Delete` (on Mac, with or without `Fn`) | Confirm deletion of selected files and empty folders (prompts for Force delete if a folder is non-empty). Cancel is selected first. | Files list with empty search |
 | `Cmd+Z` on macOS in Next, `Ctrl+Z` | Undo the last move, deletion or rename in this pane. For a drop across splits, undo in the destination pane. | Files list with empty search |
 | `F11` | Undo the last file operation, including while searching | Files list and search results |
 | `PageUp` / `PageDown` | Move one page | Files list with preview closed |
@@ -329,7 +329,7 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 | Action | Result | Active in |
 |---|---|---|
 | Drag a highlighted row | Show up to five names and the remaining count beside the pointer. A selected folder includes its children once. | Files list and search results |
-| Click Copy name, Copy path or Delete | Act on the highlighted selection. Delete asks for confirmation. | Files selection bar |
+| Click Copy name, Copy path or Delete | Act on the highlighted selection. Delete asks for confirmation. | Files list and search results selection bar |
 | Click Undo | Undo the last move, deletion or rename in this pane | Files status bar |
 | Click `Terminal here ▾` | Open a menu to launch a shell on the right or bottom at the highlighted folder or file's parent (`Esc` or click outside to close) | Local Files toolbar in native windows at least 96 columns wide |
 | Click a folder name | Enter it | Files list |
@@ -457,6 +457,16 @@ Markdown files open with the editor on the left and the preview on the right. Th
 | Click a header button | Search, outline, sync, full view, edit, hide, or close | Preview, focused or not |
 | Drag the divider, or the column on either side of it | Resize the split. The editor's scrollbar thumb still scrolls | Markdown split |
 | Double-click the divider | Reset the split width | Markdown split |
+
+### HTML
+
+HTML files (`.html`, `.htm`) open like Markdown with the code editor on the left and a fast read-only `blood-browser` preview on the right. HTML preview reuses the same split, focus, scroll, resize, save, and close shortcuts as Markdown, with two additions:
+
+| Shortcut | Action | Active in |
+|---|---|---|
+| `r` or click **Reload** | Reload the rendered preview (uses unsaved edits via a temporary sibling file) | HTML preview |
+| `o` or click **Open** | Open the file in the system browser | HTML preview |
+| Click **Full** / **Edit** / `×` | Switch to full preview, return to split, hide the preview pane (in split), or close (in full) | HTML preview header, focused or not |
 | Wheel, or click or drag the scrollbar | Scroll the preview | Preview, focused or not |
 
 ### Drawn pages

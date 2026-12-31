@@ -260,7 +260,8 @@ fn follow_peek(mut s: State) {
         return
     }
     if entry.path != s.peek.path {
-        show_peek(mut s, entry, !is_image_suffix(suffix_of(entry.path)))
+        let suffix = suffix_of(entry.path)
+        show_peek(mut s, entry, !(is_image_suffix(suffix) || is_html_suffix(suffix)))
     }
 }
 

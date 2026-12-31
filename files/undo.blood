@@ -28,9 +28,36 @@ fn recovery_dir(path: str, now: u64, n: u64) -> str {
     std.path.join(parent_path(path), ".next-trash-${now}-${n}")
 }
 
-fn stash_local(path: str, now: u64, mut folders: Map<str, str>) -> Change needs { std.sys.Fs } fails { std.sys.IoError } {
+@derive(std.Eq, Copy)
+enum DirState {
+    Empty,
+    NonEmpty,
+    Unreadable,
+}
+
+fn local_dir_state(path: str) -> DirState needs { std.sys.Fs } {
+    let listing = try { std.sys.Fs.list_lossless(path)? } catch {
+        std.sys.IoError { .. } => return .Unreadable
+    }
+    if listing.entries.len() > 0 || listing.invalid.len() > 0 { .NonEmpty } else { .Empty }
+}
+
+fn remote_dir_state(mut c: Sftp, path: str) -> DirState {
+    let listing = try { c.list(path)? } catch {
+        std.sys.IoError { .. } => return .Unreadable
+    }
+    if listing.items.len() > 0 || listing.skipped > 0 { .NonEmpty } else { .Empty }
+}
+
+fn stash_local(path: str, now: u64, mut folders: Map<str, str>, force: bool) -> Change needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
-    if !(st.kind is .File || st.kind is .Symlink) { fail std.sys.io(.Invalid, path) }
+    match st.kind {
+        .File | .Symlink => (),
+        .Dir => {
+            if !force && !(local_dir_state(path) is .Empty) { fail std.sys.io(.Invalid, path) }
+        },
+        .Other => fail std.sys.io(.Invalid, path),
+    }
     let parent = parent_path(path)
     if !folders.contains(parent) {
         for n in 0..1000 {
@@ -48,9 +75,15 @@ fn stash_local(path: str, now: u64, mut folders: Map<str, str>) -> Change needs 
     Change { original: path.clone(), current: dest, local: .Some(st) }
 }
 
-fn stash_remote(mut c: Sftp, path: str, now: u64, mut folders: Map<str, str>) -> Change fails { std.sys.IoError } {
+fn stash_remote(mut c: Sftp, path: str, now: u64, mut folders: Map<str, str>, force: bool) -> Change fails { std.sys.IoError } {
     let a = c.lstat(path)?
-    if !(a.kind() is .File || a.kind() is .Symlink) { fail std.sys.io(.Invalid, path) }
+    match a.kind() {
+        .File | .Symlink => (),
+        .Dir => {
+            if !force && !(remote_dir_state(mut c, path) is .Empty) { fail std.sys.io(.Invalid, path) }
+        },
+        .Other => fail std.sys.io(.Invalid, path),
+    }
     let parent = parent_path(path)
     if !folders.contains(parent) {
         for n in 0..1000 {

@@ -71,7 +71,7 @@ mkdir -p "$base"
 [ -d "$src/.git" ] || git init -q "$src"
 git -C "$src" fetch -q "$root" "$sha" 2>/dev/null || git -C "$src" fetch -q "$(git remote get-url origin)" refs/heads/release
 git -C "$src" -c advice.detachedHead=false checkout -q --force --detach "$sha"
-git -C "$src" clean -qfdx -e /.blood/ -e /view/vendor/pdfium/ -e /view/vendor/office2pdf/
+git -C "$src" clean -qfdx -e /.blood/ -e /view/vendor/pdfium/ -e /view/vendor/office2pdf/ -e /view/vendor/blood-browser/
 
 key=$(sh "$src/packaging/prebuilt-key.sh" local-mac)
 if [ "$(cat "$src/.blood/prebuilt.key" 2>/dev/null)" != "$key" ]; then

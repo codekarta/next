@@ -89,9 +89,9 @@ fn shown_state() -> State {
     s
 }
 
-test "navigation skips the preview delay only for images" {
+test "navigation skips the preview delay for images and html" {
     let s = shown_state()
-    for name in ["photo.PNG", "other.jpg", "report.pdf"] {
+    for name in ["photo.PNG", "other.jpg", "index.HTML", "page.htm", "report.pdf"] {
         s.entries = [sample(name, false)]
         follow_peek(mut s)
         assert s.peek.wanted && s.peek.path.ends_with(name)
