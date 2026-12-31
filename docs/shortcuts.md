@@ -56,7 +56,7 @@ These are unused by this project in the native window. Check again before relyin
 |---|---|
 | Window-wide on macOS | `Cmd` with B, I, J, O, U, Y |
 | Window-wide on Linux and Windows | `Ctrl+Shift` with D, H, I, J, M, R, U, Y |
-| Files browser | `Ctrl` with B, F, G, L, N, T, V, X, and `F3`–`F12` |
+| Files browser | `Ctrl` with B, F, G, L, N, T, V, X, and `F6`–`F12` |
 | Editor Normal mode | `K`, `Q`, `U`, `[`, `]`, `\`, `!` (`Ctrl+K` and `Ctrl+W` are used only in Markdown files) |
 | Editor `Space` menu | Any key not listed under [Space menu](#space-menu), such as `b`, `c`, `d`, `g` |
 
@@ -241,6 +241,9 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | Shortcut | Action | Active in |
 |---|---|---|
 | Type | Search names in this folder and below | Files list |
+| `F3` | Toggle file content search. It starts off and requires at least three characters. | Local Files list |
+| `F4` | Toggle case sensitivity | Files list while searching |
+| `F5` | Include or skip ignored folders and binary content | Local Files list while searching |
 | `Up` / `Down` | Move selection | Files list |
 | `PageUp` / `PageDown` | Move one page | Files list with preview closed |
 | `Ctrl+U` | Move one page up | Files list with empty search |
@@ -312,6 +315,10 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 | Action | Result | Active in |
 |---|---|---|
 | Click a folder | Enter it | Files list |
+| Click Content on the right of the search bar | Toggle content search | Local Files list |
+| Click All, Files, Folders or Content | Choose a search mode. Content appears when enabled locally. | Files list while searching |
+| Click Case or Aa | Toggle case sensitivity | Files list while searching |
+| Click Include ignored or +Ignored | Include or skip ignored folders and binary content | Local Files list while searching |
 | Click a file | Preview it, or open it when the view is too narrow | Files list |
 | Double-click a file | Open it | Files list |
 | `Cmd`+click | Open in the default app | Files list, native window on macOS |

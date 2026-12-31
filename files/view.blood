@@ -9,6 +9,10 @@ pub enum Msg {
     CancelClash,
     Sort { col: u64 },
     FilterAll,
+    FilterContent,
+    ToggleContent,
+    ToggleCase,
+    ToggleExcluded,
     FilterFolders,
     FilterFiles,
     FilterImages,
@@ -50,6 +54,11 @@ pub struct State {
     pub tree_hidden: bool,
     pub entries: Vec<Entry>,
     pub visible: Vec<u64>,
+    pub request: Search = Search {},
+    pub due: u64 = 0,
+    pub progress: str = "",
+    pub here_count: u64 = 0,
+    pub text_count: u64 = 0,
     pub search: tui.TextInputState,
     pub table: tui.kit.TableState,
     pub filter: Filter,
@@ -110,6 +119,11 @@ pub fn State.blank(move dir: str, move home: str) -> State {
 }
 
 pub fn refresh(mut s: State) needs { std.sys.Fs } {
+    s.request.generation += 1
+    s.due = 0
+    s.progress = ""
+    s.here_count = 0
+    s.text_count = 0
     s.error = ""
     s.notice = ""
     s.tree = []
@@ -135,27 +149,93 @@ pub fn refresh(mut s: State) needs { std.sys.Fs } {
     apply_view(mut s)
 }
 
-fn ensure_tree(mut s: State) needs { std.sys.Fs } {
-    if s.tree_ready && s.tree_hidden == s.show_hidden { return }
-    s.tree = load_tree(s.dir, s.show_hidden)
-    s.tree_ready = true
-    s.tree_hidden = s.show_hidden
+fn order_hits(mut s: State) {
+    let col = s.sort_col
+    let desc = s.sort_desc
+    s.entries.sort_by { a, b => compare_entries(a, b, col, desc) }
+    s.entries.truncate(std.num.min(s.entries.len(), SEARCH_MATCH_CAP))
+    s.visible = []
+    s.here_count = 0
+    s.text_count = 0
+    for i in 0..s.entries.len() {
+        s.visible.push(i)
+        if s.entries[i].line > 0 { s.text_count += 1 }
+        else if !s.entries[i].name.contains("/") { s.here_count += 1 }
+    }
+    s.table.clamp(s.visible.len(), s.view_rows)
 }
 
 pub fn apply_view(mut s: State) needs { std.sys.Fs } {
     let query = s.search.text()
+    s.request.generation += 1
+    s.request.query = query.clone()
+    s.request.dir = s.dir.clone()
+    s.request.hidden = s.show_hidden
+    s.request.filter = s.filter
+    s.request.col = s.sort_col
+    s.request.desc = s.sort_desc
+    s.due = 0
+    s.progress = ""
     if query.len() == 0 {
+        if s.filter is .Content { s.filter = .All }
         s.entries = s.folder.clone()
         s.visible = visible_indices(s.entries, "", s.filter, s.show_hidden, s.sort_col, s.sort_desc)
-    } else if on_remote(s) {
-        net_search(mut s, query)
-        s.visible = visible_indices(s.entries, "", s.filter, true, s.sort_col, s.sort_desc)
-    } else {
-        ensure_tree(mut s)
-        s.entries = search_hits(s.tree, query)
-        s.visible = visible_indices(s.entries, "", s.filter, true, s.sort_col, s.sort_desc)
+        s.table.clamp(s.visible.len(), s.view_rows)
+        return
     }
-    s.table.clamp(s.visible.len(), s.view_rows)
+    s.table.selected = 0
+    s.table.offset = 0
+    if s.filter is .Content && !s.request.read_contents() {
+        s.entries = []
+        order_hits(mut s)
+        s.progress = "Type at least 3 characters to search file contents"
+        return
+    }
+    if on_remote(s) { net_search(mut s) } else {
+        s.due = s.now + 150_000_000
+        s.progress = "Searching subfolders…"
+    }
+    s.entries = search_hits(s.folder, s.tree, s.request)
+    order_hits(mut s)
+}
+
+fn pump_search(mut s: State, p: SearchPool) needs { std.sys.Clock } {
+    p.current.store(s.request.generation, .Relaxed)
+    if s.renaming.path.len() > 0 || s.drag.src.len() > 0 || s.drag.held.len() > 0 { return }
+    if s.due > 0 && std.sys.Clock.now() >= s.due {
+        if p.jobs.try_send(s.request.clone()) is .Ok(_) { s.due = 0 }
+    }
+    let changed = false
+    let selected: Option<Entry> = if s.table.selected > 0 { selected_entry(s) } else { .None }
+    for i in 0..16 {
+        let .Ok(batch) = p.results.try_recv() else { break }
+        if batch.generation != s.request.generation { continue }
+        match move batch.update {
+            .Folder { entries } => {
+                s.folder = entries
+                s.entries = search_hits(s.folder, [], s.request)
+                changed = true
+            },
+            .Hits { entries } => {
+                entries.drain_with { move e => s.entries.push(move e) }
+                changed = true
+            },
+            .Reading => s.progress = "Searching file contents…",
+            .Done { limited } => s.progress = if limited { "Search limit reached" } else { "" },
+        }
+    }
+    if changed {
+        order_hits(mut s)
+        if selected is .Some(old) {
+            for i in 0..s.entries.len() {
+                if s.entries[i].path == old.path && s.entries[i].line == old.line {
+                    s.table.select(i, s.entries.len(), s.view_rows)
+                    break
+                }
+            }
+        }
+        follow_peek(mut s)
+    }
 }
 
 fn selected_entry(s: State) -> Option<Entry> {
@@ -260,6 +340,7 @@ fn filter_label(filter: Filter) -> str {
         .Docs => "Docs",
         .Pdf => "PDF",
         .Sheet => "Sheet",
+        .Content => "Content",
     }
 }
 
@@ -374,8 +455,13 @@ fn filter_button(mut v: tui.View<Msg>, key: str, label: str, active: bool, move 
     v.on_click(msg)
 }
 
-fn step_filter(filter: Filter, back: bool) -> Filter {
+fn step_filter(s: State, back: bool) -> Filter {
+    let filter = s.filter
     let order: Vec<Filter> = [.All, .Folders, .Files, .Images, .Docs, .Pdf, .Sheet]
+    if s.search.text().len() > 0 {
+        order = [.All, .Files, .Folders]
+        if !on_remote(s) && s.request.content { order.push(.Content) }
+    }
     for i in 0..order.len() {
         if order[i] == filter {
             return order[(i + if back { order.len() - 1 } else { 1 }) % order.len()]
@@ -423,28 +509,57 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 if width >= 48 { bar_button(mut v, "?", " ", th.text.foreground, .ShowHelp) }
             }
         }
-        tui.text_input_themed(mut v, "search", mut s.search, "Search names", height: .Hug, width: .Fill, border: .Rounded, padding: .x(1), disabled: renaming)
+        let searching = s.search.text().len() > 0
+        let local = !on_remote(s)
+        v.row_keyed("searchbar", width: .Fill, height: .fixed(3)) { mut v =>
+            let hint = if s.request.content && local { "Search files, folders and text…" } else { "Search names" }
+            tui.text_input_themed(mut v, "search", mut s.search, hint, height: .Hug, width: .Fill, border: .Rounded, padding: .x(1), disabled: renaming)
+            if local && width >= 26 {
+                let full = width >= 48
+                let label = if full { "F3 Content" } else { "Text" }
+                let value = if s.request.content { "on" } else { "off" }
+                v.col_keyed("content-option", width: .fixed(if full { 16 } else { 10 }), height: .fixed(3)) { mut v =>
+                    v.spacer(.Fill, .fixed(1))
+                    filter_button(mut v, "content", "${label} ${value}", s.request.content, .ToggleContent)
+                }
+            }
+        }
         v.row_keyed("filters", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.sunken) { mut v =>
             filter_button(mut v, "all", "All", s.filter is .All, .FilterAll)
-            filter_button(mut v, "folders", "Folders", s.filter is .Folders, .FilterFolders)
-            filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
-            filter_button(mut v, "images", "Images", s.filter is .Images, .FilterImages)
-            filter_button(mut v, "docs", "Docs", s.filter is .Docs, .FilterDocs)
-            filter_button(mut v, "pdf", "PDF", s.filter is .Pdf, .FilterPdf)
-            filter_button(mut v, "sheet", "Sheet", s.filter is .Sheet, .FilterSheet)
+            if searching {
+                filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
+                filter_button(mut v, "folders", "Folders", s.filter is .Folders, .FilterFolders)
+                if local && s.request.content { filter_button(mut v, "text", "Content", s.filter is .Content, .FilterContent) }
+                filter_button(mut v, "case", if width >= 76 { "F4 Case" } else { "Aa" }, s.request.sensitive, .ToggleCase)
+                if local { filter_button(mut v, "include", if width >= 76 { "F5 Include ignored" } else { "+Ignored" }, s.request.include, .ToggleExcluded) }
+            } else {
+                filter_button(mut v, "folders", "Folders", s.filter is .Folders, .FilterFolders)
+                filter_button(mut v, "files", "Files", s.filter is .Files, .FilterFiles)
+                filter_button(mut v, "images", "Images", s.filter is .Images, .FilterImages)
+                filter_button(mut v, "docs", "Docs", s.filter is .Docs, .FilterDocs)
+                filter_button(mut v, "pdf", "PDF", s.filter is .Pdf, .FilterPdf)
+                filter_button(mut v, "sheet", "Sheet", s.filter is .Sheet, .FilterSheet)
+            }
             v.spacer(.Fill, .fixed(1))
             filter_button(mut v, "hidden", if s.show_hidden { "Hidden on" } else { "Hidden off" }, s.show_hidden, .ToggleHidden)
-            v.text("  ${filter_label(s.filter)}", foreground: th.quiet.foreground)
+            if !searching { v.text("  ${filter_label(s.filter)}", foreground: th.quiet.foreground) }
         }
         let lw = list_width(s).to_u16()
         v.row_keyed("split", width: .Fill, height: .Fill) { mut v =>
             v.col_keyed("left", width: .fixed(lw), height: .Fill) { mut v =>
                 let cols = columns()
                 v.row_keyed("hdr", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { mut v =>
-                    for c in 0..cols.len() {
-                        if !column_shown(c, lw) { continue }
-                        v.text(sort_title(cols[c].title, c, s), width: cols[c].width, height: .fixed(1), foreground: th.accent.foreground, bold: true, align: cols[c].align)
-                        v.on_click(.Sort { col: c })
+                    if searching {
+                        let deeper = s.visible.len() - s.here_count - s.text_count
+                        let summary = if lw >= 60 { "CURRENT DIRECTORY ${s.here_count}   SUBDIRECTORIES ${deeper}" } else { "Here ${s.here_count}  Below ${deeper}" }
+                        v.text(summary, foreground: th.accent.foreground, bold: true)
+                        if s.request.content && local { v.text(if lw >= 60 { "  FILE CONTENTS ${s.text_count}" } else { "Text ${s.text_count}" }, foreground: th.ok.foreground) }
+                    } else {
+                        for c in 0..cols.len() {
+                            if !column_shown(c, lw) { continue }
+                            v.text(sort_title(cols[c].title, c, s), width: cols[c].width, height: .fixed(1), foreground: th.accent.foreground, bold: true, align: cols[c].align)
+                            v.on_click(.Sort { col: c })
+                        }
                     }
                 }
                 let bounds = s.table.visible_bounds(s.visible.len(), s.view_rows)
@@ -455,7 +570,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                         }
                     } else if s.visible.len() == 0 {
                         v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
-                            v.text("No matching items", foreground: th.quiet.foreground)
+                            v.text(if s.progress.len() > 0 { s.progress.clone() } else { "No matching items" }, foreground: th.quiet.foreground)
                         }
                     } else {
                         if bounds.0 > 0 {
@@ -481,12 +596,24 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                                             let room: u16 = if lw > icon_w + 4 { lw - icon_w - 3 } else { 1 }
                                             s.renaming.input.sync_scroll(room, 1)
                                             tui.text_input_themed(mut v, "rename", mut s.renaming.input, "New name", width: .Fill, height: .fixed(1), background: shade(th, s.peek.ground, 0x24405F, th.link.foreground, 28))
+                                        } else if searching {
+                                            let leaf = leaf_name(entry)
+                                            let label = if entry.is_dir { "${leaf}/" } else { leaf.clone() }
+                                            let path = if entry.name.contains("/") && entry.name.ends_with(leaf) { entry.name[0..entry.name.len() - leaf.len()].clone() } else { "./" }
+                                            if entry.line > 0 {
+                                                v.text_untrusted("${entry.name} ", width: .fixed(lw / 3), height: .fixed(1), cut: .Left, bold: true)
+                                                v.text(" Line ${entry.line}  ", foreground: th.ok.foreground)
+                                                v.text_untrusted(entry.snippet, width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                                            } else {
+                                                v.text_untrusted(label, width: .fixed(lw / 2), height: .fixed(1), foreground: if entry.is_dir { th.accent.foreground } else { th.text.foreground }, bold: entry.rank == 1 || entry.rank == 5)
+                                                v.text_untrusted(path, width: .Fill, height: .fixed(1), cut: .Left, foreground: th.quiet.foreground)
+                                            }
                                         } else {
                                             v.text_untrusted(if entry.is_dir { "${entry.name}/" } else { entry.name.clone() }, width: .Fill, height: .fixed(1), foreground: if is_target { th.title.foreground } else if entry.is_dir { th.accent.foreground } else { th.text.foreground }, bold: is_target, dim: is_source)
                                         }
                                     }
                                     // The name being edited gets the whole row.
-                                    let side: u16 = if renaming && entry.path == s.renaming.path { 0 } else { lw }
+                                    let side: u16 = if searching || (renaming && entry.path == s.renaming.path) { 0 } else { lw }
                                     if column_shown(1, side) { tui.kit.table_cell(mut v, kind_label(entry.kind), cols[1], th.quiet.foreground, th.quiet.attributes) }
                                     if column_shown(2, side) { tui.kit.table_cell(mut v, format_size(entry.size, entry.is_dir), cols[2], th.quiet.foreground, th.quiet.attributes) }
                                     if column_shown(3, side) { tui.kit.table_cell(mut v, format_modified(entry.modified_ns), cols[3], th.quiet.foreground, th.quiet.attributes) }
@@ -530,7 +657,10 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                     v.text_untrusted(s.notice, foreground: if s.notice_bad { th.danger.foreground } else { th.ok.foreground }, bold: true)
                 }
             } else {
-                let left = if s.error.len() > 0 { s.error.clone() } else { terminal.sanitize(shown_path(s)) }
+                let left = if s.error.len() > 0 { s.error.clone() }
+                    else if local && s.request.content && (s.filter is .All || s.filter is .Content) && !s.request.read_contents() { "Content search needs at least 3 characters" }
+                    else if s.progress.len() > 0 { s.progress.clone() }
+                    else { terminal.sanitize(shown_path(s)) }
                 tui.kit.status_bar(mut v, "status", left, if on_remote(s) { "over SSH" } else { "in this terminal" })
             }
             if s.peek.resizing {
@@ -538,6 +668,12 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                     tui.kit.KeyHint { key: "drag", label: "resize preview" },
                     tui.kit.KeyHint { key: "double-click", label: "reset" },
                     tui.kit.KeyHint { key: "shift+←/→", label: "resize with keys" },
+                ])
+            } else if searching {
+                tui.kit.key_hints(mut v, "hints", [
+                    tui.kit.KeyHint { key: "esc", label: "close search" },
+                    tui.kit.KeyHint { key: "tab", label: "mode" },
+                    tui.kit.KeyHint { key: "↵", label: "open" },
                 ])
             } else {
                 let peek_key = if peek_fits(s) { peek_hint(s.cmd_rename, s.search.text().len() > 0) } else { "" }
@@ -623,6 +759,27 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
                 s.sort_col = col
                 s.sort_desc = col != 0
             }
+            apply_view(mut s)
+            .Redraw
+        },
+        .ToggleContent => {
+            s.request.content = !s.request.content
+            if s.filter is .Content || s.request.content { s.filter = .All }
+            apply_view(mut s)
+            .Redraw
+        },
+        .FilterContent => {
+            s.filter = .Content
+            apply_view(mut s)
+            .Redraw
+        },
+        .ToggleCase => {
+            s.request.sensitive = !s.request.sensitive
+            apply_view(mut s)
+            .Redraw
+        },
+        .ToggleExcluded => {
+            s.request.include = !s.request.include
             apply_view(mut s)
             .Redraw
         },
@@ -775,6 +932,11 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         return leave_view(mut s, false)
     }
     if tui.matches_chord(tui.chord(terminal.KEY_F1, 0), ev) { return show_help(mut s) }
+    if !on_remote(s) && tui.matches_chord(tui.chord(terminal.KEY_F1 + 2, 0), ev) { return on_msg(mut s, .ToggleContent) }
+    if s.search.text().len() > 0 {
+        if tui.matches_chord(tui.chord(terminal.KEY_F1 + 3, 0), ev) { return on_msg(mut s, .ToggleCase) }
+        if !on_remote(s) && tui.matches_chord(tui.chord(terminal.KEY_F1 + 4, 0), ev) { return on_msg(mut s, .ToggleExcluded) }
+    }
     if is_external_key(ev, s.ext_mod) {
         open_external(mut s)
         return .Redraw
@@ -802,7 +964,7 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     }
     let back = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
     if back || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
-        s.filter = step_filter(s.filter, back)
+        s.filter = step_filter(s, back)
         apply_view(mut s)
         return .Redraw
     }

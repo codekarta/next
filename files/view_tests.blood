@@ -74,6 +74,35 @@ test "binary files stay closed and executables ask first" {
     }
 }
 
+test "a full recursive search keeps current folder matches visible first" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/home", "")
+        s.net.at = Session { id: "cached" }
+        s.tree_ready = true
+        s.folder.push(Entry {
+            name: "projects", path: "/home/projects", kind: .Folder,
+            is_dir: true, hidden: false, size: 0, modified_ns: 0,
+        })
+        for i in 0..SEARCH_MATCH_CAP {
+            s.tree.push(Entry {
+                name: "archive/projects${i}", path: "/home/archive/projects${i}", kind: .Folder,
+                is_dir: true, hidden: false, size: 0, modified_ns: 0,
+            })
+        }
+        let _ = s.search.insert("project")
+        s.table.selected = 50
+        s.table.offset = 40
+        let _ = on_event(mut s, press("s".byte(0).to_u32()), [])
+        assert s.search.text() == "projects"
+        assert s.visible.len() == SEARCH_MATCH_CAP
+        assert s.table.offset == 0 && s.table.selected == 0
+        assert s.entries[s.visible[0]].name == "projects"
+        s.sort_desc = true
+        apply_view(mut s)
+        assert s.entries[s.visible[0]].name == "projects"
+    }
+}
+
 test "typing star jpeg searches jpeg names" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("files-type-jpeg")?

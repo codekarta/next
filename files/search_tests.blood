@@ -1,0 +1,114 @@
+namespace files
+
+test "search ranks names by relevance and depth with smart exclusions" {
+    let s = State.blank("/w", "")
+    let folder: Vec<Entry> = [sample("app-config", true), sample("config.json", false), sample("config", true),
+        sample("configuration.yaml", false), sample("con_fig", false)]
+    let tree: Vec<Entry> = [sample("src/config.js", false), sample("src/sub/config", true),
+        sample("src/config", false), sample("server/app-config", false), sample("node_modules/config", true)]
+    let q = Search { query: "CONFIG" }
+    let matcher = NameMatcher.new(q.query, false)
+    assert matcher.rank(sample("confg.json", false)) == .Some(8)
+    s.entries = search_hits(folder, tree, q)
+    order_hits(mut s)
+    assert s.entries.len() == 9
+    assert s.entries[0].name == "config"
+    assert s.entries[1].name == "config.json"
+    assert s.entries[2].name == "configuration.yaml"
+    assert s.entries[3].name == "app-config"
+    assert s.entries[4].name == "src/config"
+    assert s.entries[5].name == "src/sub/config"
+    assert s.entries[6].name == "src/config.js"
+    assert s.entries[7].name == "server/app-config"
+    assert s.entries[8].name == "con_fig"
+    q.include = true
+    assert search_hits(folder, tree, q).len() == 10
+    q.sensitive = true
+    assert search_hits(folder, tree, q).len() == 0
+}
+
+test "late exact matches displace partial matches after the result limit" {
+    let best = std.BinaryHeap.new<Candidate>()
+    let hits = Vec.new<Entry>()
+    let q = Search { query: "config" }
+    for i in 0..SEARCH_MATCH_CAP {
+        let partial = sample("src/config${i}", false)
+        partial.rank = 7
+        collect_hit(mut best, mut hits, move partial, q)
+    }
+    hits.clear()
+    let fuzzy = sample("src/confg", true)
+    fuzzy.rank = 8
+    collect_hit(mut best, mut hits, move fuzzy, q)
+    let exact = sample("src/config", true)
+    exact.rank = 5
+    collect_hit(mut best, mut hits, move exact, q)
+    assert best.len() == SEARCH_MATCH_CAP
+    assert hits.len() == 1 && hits[0].name == "src/config"
+}
+
+test "contents need explicit permission and three Unicode characters" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/w", "")
+        let _ = s.search.insert("abc")
+        apply_view(mut s)
+        assert !s.request.read_contents()
+        let _ = on_event(mut s, press(terminal.KEY_F1 + 2), [])
+        assert s.request.read_contents()
+        s.search.clear()
+        let _ = s.search.insert("文件")
+        apply_view(mut s)
+        assert !s.request.read_contents()
+        let _ = s.search.insert("夹")
+        apply_view(mut s)
+        assert s.request.read_contents()
+        let _ = on_msg(mut s, .FilterContent)
+        assert s.request.read_contents()
+        let _ = on_msg(mut s, .ToggleContent)
+        assert !s.request.read_contents() && s.filter is .All
+    }
+}
+
+test "background search streams names and whole words before partial text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("files-content")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+            std.sys.write_text(std.path.join(root, "src/config.json"), "{}")?
+            std.sys.write_text(std.path.join(root, "src/server.js"), "configuration\nconst CONFIG = 1;\n")?
+            std.sys.write_text(std.path.join(root, "app.js"), "configuration.enabled")?
+            std.sys.Fs.write(std.path.join(root, "blob"), [0u8, 99u8, 111u8, 110u8, 102u8, 105u8, 103u8])?
+            let p = SearchPool.new()
+            defer SearchPool.close(move p)
+            let s = State.blank(root.clone(), "")
+            let _ = s.search.insert("config")
+            s.request.content = true
+            apply_view(mut s)
+            scope {
+                let worker = fork { provide { std.os.Libc } { search_worker(p) } }
+                let deadline = std.sys.Clock.now() + 5_000_000_000
+                while s.progress.len() > 0 && std.sys.Clock.now() < deadline {
+                    pump_search(mut s, p)
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                p.emit(s.request, .Hits { entries: [sample("stale", false)] })
+                p.stop()
+                std.tasks.Task.join_ok(move worker)
+            }
+            assert s.progress == ""
+            assert s.entries.len() == 3
+            assert s.entries[0].name == "src/config.json"
+            assert s.entries[1].name == "src/server.js" && s.entries[1].line == 2
+            assert s.entries[1].snippet == "const CONFIG = 1;"
+            assert s.entries[2].name == "app.js" && s.entries[2].rank == 10
+            s.search.clear()
+            apply_view(mut s)
+            pump_search(mut s, p)
+            for e in s.entries { assert e.name != "stale" }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

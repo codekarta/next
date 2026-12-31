@@ -117,6 +117,15 @@ test "query kind picks fuzzy glob or regex" {
     assert query_kind("feat.*md") is .Regex
 }
 
+fn test_tree(root: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let p = SearchPool.new()
+    defer SearchPool.close(move p)
+    let tree = Vec.new<Entry>()
+    scan_names(p, Search { dir: root.clone(), query: "unused" }, mut tree, false)
+    p.stop()
+    tree
+}
+
 test "search finds names in subfolders with glob and regex" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("files-tree")?
@@ -127,11 +136,12 @@ test "search finds names in subfolders with glob and regex" {
             std.sys.write_text(std.path.join(root, "features.md"), "f")?
             std.sys.write_text(std.path.join(root, "README.md"), "r")?
             std.sys.write_text(std.path.join(root, "READMEXmd"), "x")?
-            let tree = load_tree(root, false)
-            let fuzzy = search_hits(tree, "modl")
-            let glob = search_hits(tree, "*.blood")
-            let regex = search_hits(tree, "feat.*md")
-            let dotted = search_hits(tree, "README.md")
+            let tree = test_tree(root)
+            let folder = load_dir(root)?
+            let fuzzy = search_hits(folder, tree, Search { query: "modl" })
+            let glob = search_hits(folder, tree, Search { query: "*.blood" })
+            let regex = search_hits(folder, tree, Search { query: "feat.*md" })
+            let dotted = search_hits(folder, tree, Search { query: "README.md" })
             assert fuzzy.len() == 1
             assert fuzzy[0].name == "src/model.blood"
             assert glob.len() == 1
@@ -190,10 +200,10 @@ test "star jpeg glob finds jpeg names in subfolders" {
             std.sys.write_text(std.path.join(root, "shot.jpeg"), "j")?
             std.sys.write_text(std.path.join(std.path.join(root, "photos"), "nested.jpeg"), "n")?
             std.sys.write_text(std.path.join(root, "notes.txt"), "t")?
-            let hits = search_hits(load_tree(root, false), "*.jpeg")
+            let hits = search_hits(load_dir(root)?, test_tree(root), Search { query: "*.jpeg" })
             assert hits.len() == 2
-            assert hits[0].name == "photos/nested.jpeg" || hits[0].name == "shot.jpeg"
-            assert hits[1].name == "photos/nested.jpeg" || hits[1].name == "shot.jpeg"
+            assert hits[0].name == "shot.jpeg"
+            assert hits[1].name == "photos/nested.jpeg"
             true
         } catch {
             std.sys.IoError { .. } => false,

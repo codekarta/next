@@ -171,6 +171,9 @@ Ctrl+Z ;; Suspend the running program
 @@files|Files|file browser browse
 # Browsing
 Type ;; Search names in this folder and below; *.md and regular expressions work
+F3 ;; Toggle local content search (off by default, at least 3 characters)
+F4 ;; Match case while searching
+F5 ;; Include ignored folders and binary content in local searches
 Up / Down ;; Move the selection
 Enter, Right ;; Open the selected item
 Left ;; Go up a folder

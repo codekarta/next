@@ -1,0 +1,196 @@
+namespace files
+
+pub struct Search {
+    pub query: str = "",
+    pub sensitive: bool = false,
+    pub include: bool = false,
+    pub content: bool = false,
+    pub hidden: bool = false,
+    pub filter: Filter = .All,
+    pub dir: str = "",
+    pub generation: u64 = 0,
+    pub col: u64 = 0,
+    pub desc: bool = false,
+}
+
+fn Search.read_contents(q: Search) -> bool {
+    if !q.content || !(q.filter is .All || q.filter is .Content) { return false }
+    let term = q.query.trim()
+    let pos = 0u64
+    for i in 0..3 {
+        if pos == term.len() { return false }
+        pos = char_end(term, pos)
+    }
+    true
+}
+
+pub struct NameMatcher {
+    query: str,
+    needle: str,
+    sensitive: bool,
+    fuzzy: fuzzy.Matcher,
+    glob: Option<walk.Glob> = .None,
+    regex: Option<regex.Matcher> = .None,
+}
+
+fn NameMatcher.new(query: str, sensitive: bool) -> NameMatcher {
+    let m = NameMatcher {
+        query: query.clone(),
+        needle: if sensitive { query.clone() } else { std.text.lower(query) },
+        sensitive,
+        fuzzy: fuzzy.Matcher.new(if sensitive { .Sensitive } else { .Insensitive }),
+    }
+    match query_kind(query) {
+        .Glob => m.glob = .Some(if sensitive { walk.Glob.parse(query) } else { walk.Glob.parse_case_insensitive(query) }),
+        .Regex => {
+            let pattern = if sensitive { query.clone() } else { "(?i)${query}" }
+            if (try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })) is .Ok(re) {
+                m.regex = .Some(re)
+            }
+        },
+        .Fuzzy => (),
+    }
+    m
+}
+
+// Ranks 1–4 are local, 5–7 nested, 8 fuzzy, 9–10 text.
+fn NameMatcher.rank(mut m: NameMatcher, e: Entry) -> Option<u64> {
+    let nested = e.name.contains("/")
+    let base = if nested { 5u64 } else { 1u64 }
+    if m.glob is .Some(g) {
+        if g.matches(e.name, if e.is_dir { .Dir } else { .File }) { return .Some(base) }
+        return .None
+    }
+    let target = match_target(e, m.query)
+    if m.regex is .Some(re) {
+        if re.matches(target) { return .Some(base) }
+        return .None
+    }
+    let name = if m.sensitive { target.clone() } else { std.text.lower(target) }
+    if name == m.needle { return .Some(base) }
+    if name.starts_with(m.needle) {
+        if stem_end(name, false) == m.needle.len() { return .Some(base + 1) }
+        return .Some(base + 2)
+    }
+    if name.contains(m.needle) { return .Some(if nested { 7 } else { 4 }) }
+    if m.fuzzy.score_only(m.query, target) is .Some(_) { return .Some(8) }
+    // Also allow a missing letter in the filename (config → confg.json).
+    if m.needle.len() >= 5 && !m.query.contains("/") {
+        let stem = name[0..stem_end(name, false)]
+        if stem.len() + 1 == m.needle.len() {
+            let i = 0u64
+            while i < stem.len() && stem.byte(i) == m.needle.byte(i) { i += 1 }
+            if stem.is_char_boundary(i) && m.needle.is_char_boundary(i + 1) && stem[i..stem.len()] == m.needle[i + 1..m.needle.len()] {
+                return .Some(8)
+            }
+        }
+    }
+    .None
+}
+
+const EXCLUSIONS: [str; 8] = [".git", "node_modules", "build", "dist", "target", "__pycache__", ".venv", ".next"]
+
+fn excluded(name: str) -> bool {
+    for skip in EXCLUSIONS { if name == skip { return true } }
+    false
+}
+
+fn allowed(e: Entry, q: Search) -> bool {
+    if e.hidden && !q.hidden && !(q.include && excluded(e.name)) { return false }
+    if q.include { return true }
+    for part in e.name.split("/") {
+        if excluded(part) { return false }
+    }
+    true
+}
+
+fn name_hit(e: Entry, q: Search, mut m: NameMatcher) -> Option<Entry> {
+    if q.filter is .Content || !matches_filter(e, q.filter) { return .None }
+    let .Some(rank) = m.rank(e) else { return .None }
+    let hit = e.clone()
+    hit.rank = rank
+    hit.depth = 0
+    for part in e.name.split("/") { hit.depth += 1 }
+    .Some(move hit)
+}
+
+fn search_hits(folder: Vec<Entry>, tree: Vec<Entry>, q: Search) -> Vec<Entry> {
+    let m = NameMatcher.new(q.query, q.sensitive)
+    let out = Vec.new<Entry>()
+    for entry in folder {
+        if !allowed(entry, q) { continue }
+        if name_hit(entry, q, mut m) is .Some(hit) { out.push(move hit) }
+    }
+    for entry in tree {
+        if !entry.name.contains("/") || !allowed(entry, q) { continue }
+        if name_hit(entry, q, mut m) is .Some(hit) { out.push(move hit) }
+    }
+    out
+}
+
+fn word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+fn text_rank(line: str, needle: str) -> u64 {
+    let start = 0u64
+    let rank = 0u64
+    while start < line.len() {
+        let pos = try { line.find_from(needle, start)? } catch { _ => break }
+        let end = pos + needle.len()
+        if (pos == 0 || !word_byte(line.byte(pos - 1))) && (end == line.len() || !word_byte(line.byte(end))) { return 9 }
+        rank = 10
+        start = end
+    }
+    rank
+}
+
+fn content_hit(e: Entry, q: Search, needle: str, generation: std.sync.Atomic<u64>) -> Option<Entry> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(e.path, .ReadNonBlockNoFollow)? } catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch { _ => return .None }
+    if !(stat.kind is .File) { return .None }
+    let buf = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let hit = e.clone()
+    let line = 0u64
+    for part in e.name.split("/") { hit.depth += 1 }
+    while generation.load(.Relaxed) == q.generation {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { _ => return .None }
+        if !q.include && std.bytes.find_byte(buf, 0, n, 0) < n { return .None }
+        let start = 0u64
+        while start < n || n == 0 {
+            let end = std.bytes.find_byte(buf, start, n, 10)
+            pending.push_bytes(buf.view_of()[start..end])
+            if end == n && n > 0 && pending.len() < 262144 + needle.len() { break }
+            line += 1
+            let raw = std.text.from_utf8_lossy(pending)
+            pending.clear()
+            let folded = if q.sensitive { raw.clone() } else { std.text.lower(raw) }
+            let rank = text_rank(folded, needle)
+            if rank > 0 && (hit.line == 0 || rank < hit.rank) {
+                hit.rank = rank
+                hit.line = line
+                let pos = std.num.min(raw.len(), folded.find(needle) ?? 0)
+                let left = if pos > 48 { pos - 48 } else { 0u64 }
+                while !raw.is_char_boundary(left) { left -= 1 }
+                let cut = std.num.min(raw.len(), left + 240)
+                while !raw.is_char_boundary(cut) { cut -= 1 }
+                hit.snippet = raw[left..cut].trim().clone()
+                if rank == 9 { return .Some(move hit) }
+            }
+            if n == 0 { break }
+            if end == n {
+                // Keep enough overlap to catch a term crossing a chunk of a long line.
+                line -= 1
+                let from = raw.len().saturating_sub(needle.len() + 4)
+                while !raw.is_char_boundary(from) { from -= 1 }
+                pending.push_str(raw[from..raw.len()])
+            }
+            start = end + 1
+        }
+        if n == 0 { break }
+    }
+    if hit.line > 0 { .Some(move hit) } else { .None }
+}
