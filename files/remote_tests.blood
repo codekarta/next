@@ -215,7 +215,7 @@ fn exercise_sftp(root: str, server: str) needs { std.sys.Fs, std.sys.Process, st
     assert remote_rename(mut c, note, "memo.txt") is .Done { .. }
     assert remote_walk(mut c, up, false, m)?.len() > 5
     let found = remote_load_tree(one, up, false, m)?
-    assert remote_search_hits(found, "memo").len() >= 1
+    assert visible_indices(found, "memo", .All, false, 0, false).len() >= 1
     let out = remote_run(one, "printf '%s\\n' ${sh_quote("a'b\\c!d é")}", 1000, m)?
     assert std.text.from_utf8_lossy(out) == "a'b\\c!d é\n"
 

@@ -56,19 +56,6 @@ pub fn remote_probe(mut c: Sftp, path: str) -> Probe fails { std.sys.IoError } {
     Probe { ask: judge_open(path, (a.mode & 0o7777).to_u16(), head.view_of()[0..n]), size: a.size }
 }
 
-/// Search results for a tree that already carries metadata.
-pub fn remote_search_hits(tree: Vec<Entry>, query: str) -> Vec<Entry> {
-    let matcher = fuzzy.Matcher.new(.Smart)
-    let out = Vec.new<Entry>()
-    if query.len() == 0 { return out }
-    for entry in tree {
-        if !matches_query(entry, query, mut matcher) { continue }
-        out.push(entry.clone())
-        if out.len() >= SEARCH_MATCH_CAP { break }
-    }
-    out
-}
-
 /// Lists a tree on the server in one command. Output: "G", ignored paths, an empty
 /// record, then NUL-separated records of `mode size mtime ./path`.
 pub fn find_script(dir: str, show_hidden: bool) -> str {

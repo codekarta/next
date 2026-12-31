@@ -118,12 +118,12 @@ fn frame(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock, std.sys.Fs, 
     draw(mut s, mut v)
 }
 
-fn browse(mut s: State, hub: Hub) -> i32 needs { Job, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+fn browse(mut s: State, hub: Hub, pool: SearchPool) -> i32 needs { Job, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
     loop {
         s.pending = .Stay
         settle_net(mut s, hub)
-        // Ticks let background previews appear without input.
-        let tick: u64 = if s.peek.loader.len() > 0 { 60 } else if s.net.root.len() > 0 { 100 } else { 0 }
+        // Poll search batches and previews even while the keyboard is idle.
+        let tick: u64 = 50
         let config = tui.RunConfig { title: folder_name(s.dir, s.home), tick_ms: tick }
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         rt.set_ground_follow(true)
@@ -144,16 +144,20 @@ fn browse(mut s: State, hub: Hub) -> i32 needs { Job, std.sys.Host, std.os.Libc,
                         let _ = waker.wake()
                     }
                 }
+                pump_search(mut st, pool)
                 frame(mut st, mut v)
             } },
             { mut st, move msg => {
+                st.now = std.sys.Clock.now()
                 let act = on_msg(mut st, move msg)
+                pool.current.store(st.request.generation, .Relaxed)
                 flush_wire(mut st, after_input(mut st, hub, act))
             } },
             { mut st, ev, rx => {
                 st.now = std.sys.Clock.now()
                 if hear_ground(mut st, ev) { tui.Action.Redraw } else {
                     let act = on_event(mut st, ev, rx)
+                    pool.current.store(st.request.generation, .Relaxed)
                     flush_wire(mut st, after_input(mut st, hub, act))
                 }
             } },
@@ -233,18 +237,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
         refresh(mut s)
+        let pool = SearchPool.new()
+        defer SearchPool.close(move pool)
         let hub = Hub.new()
         defer Hub.close(move hub)
         let code = 0i32
         // Terminal services are provided inside the scope so workers cannot reach them.
         scope {
+            let searches = fork { provide { std.os.Libc } { search_worker(pool) } }
             let carries = fork { worker(hub.jobs, hub.done, hub.meter) }
             let finds = fork { worker(hub.finds, hub.found, hub.find_meter) }
             provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, Job, std.os.Libc, std.os.ExitCleanup } {
-                code = browse(mut s, hub)
+                code = browse(mut s, hub, pool)
                 stop_peek(mut s)
             }
+            pool.stop()
             hub.stop()
+            std.tasks.Task.join_ok(move searches)
             std.tasks.Task.join_ok(move carries)
             std.tasks.Task.join_ok(move finds)
         }

@@ -45,7 +45,7 @@ test "ctrl+r and f2 rename in place without overwriting" {
             let focused = false
             app.draw { mut v =>
                 draw(mut s, mut v)
-                focused = v.is_focused(tui.Id.root().child("root").child("search"))
+                focused = v.is_focused(tui.Id.root().child("root").child("searchbar").child("search"))
             }
             assert !focused
             assert app.contains("Renaming a.txt")
@@ -75,6 +75,7 @@ test "ctrl+r and f2 rename in place without overwriting" {
             std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
             std.sys.write_text(std.path.join(root, "sub/deep.md"), "")?
             refresh(mut s)
+            s.tree = test_tree(root)
             let _ = s.search.insert("deep")
             apply_view(mut s)
             route(mut app, mut s, ctrl_r)

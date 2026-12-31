@@ -1,0 +1,199 @@
+namespace files
+
+pub enum SearchUpdate {
+    Folder { entries: Vec<Entry> },
+    Hits { entries: Vec<Entry> },
+    Reading,
+    Done { limited: bool },
+}
+
+pub struct Batch {
+    generation: u64,
+    update: SearchUpdate,
+}
+
+pub struct SearchPool {
+    jobs: std.sync.Channel<Search>,
+    results: std.sync.Channel<Batch>,
+    current: std.sync.Atomic<u64>,
+}
+
+fn SearchPool.new() -> SearchPool {
+    SearchPool {
+        jobs: std.sync.Channel.new<Search>(1),
+        results: std.sync.Channel.new<Batch>(32),
+        current: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+fn SearchPool.stop(p: SearchPool) {
+    p.current.store(0, .Relaxed)
+    std.sync.Channel.close(p.jobs)
+    std.sync.Channel.close(p.results)
+}
+
+fn SearchPool.close(move p: SearchPool) {
+    std.sync.Channel.release(move p.jobs)
+    std.sync.Channel.release(move p.results)
+}
+
+fn SearchPool.emit(p: SearchPool, q: Search, move update: SearchUpdate) {
+    if p.current.load(.Relaxed) == q.generation {
+        let _ = p.results.send(Batch { generation: q.generation, update })
+    }
+}
+
+fn SearchPool.flush(p: SearchPool, q: Search, mut hits: Vec<Entry>) {
+    if hits.len() == 0 { return }
+    p.emit(q, .Hits { entries: std.mem.replace(mut hits, []) })
+}
+
+// Keep the worst retained result at the top. Later exact hits can always
+// displace weaker ones without sending every match back to the UI.
+@derive(std.Eq)
+struct Candidate {
+    entry: Entry,
+    col: u64,
+    desc: bool,
+}
+
+impl std.Ord for Candidate {
+    fn cmp(a: Candidate, b: Candidate) -> std.Ordering {
+        compare_entries(a.entry, b.entry, a.col, a.desc)
+    }
+    fn unordered(_v: Candidate) -> bool { false }
+}
+
+fn collect_hit(mut best: std.BinaryHeap<Candidate>, mut hits: Vec<Entry>, move e: Entry, q: Search) {
+    if best.len() >= SEARCH_MATCH_CAP {
+        if best.peek_view() is .Some(worst) {
+            if !(compare_entries(e, worst.entry, q.col, q.desc) is .Less) { return }
+        }
+        let _ = best.pop()
+    }
+    best.push(Candidate { entry: e.clone(), col: q.col, desc: q.desc })
+    hits.push(move e)
+}
+
+// Each directory is listed once. Only real directories enter the FIFO.
+fn scan_names(p: SearchPool, q: Search, mut cache: Vec<Entry>, reuse: bool) needs { std.sys.Fs } {
+    if p.current.load(.Relaxed) != q.generation { return }
+    let m = NameMatcher.new(q.query, q.sensitive)
+    let hits = Vec.new<Entry>()
+    let best = std.BinaryHeap.new<Candidate>()
+    if reuse {
+        for e in cache {
+            if p.current.load(.Relaxed) != q.generation { return }
+            if !e.name.contains("/") { continue }
+            if name_hit(e, q, mut m) is .Some(hit) { collect_hit(mut best, mut hits, move hit, q) }
+            if best.len() == 1 || hits.len() >= 64 { p.flush(q, mut hits) }
+        }
+        p.flush(q, mut hits)
+        return
+    }
+    let folder = try { load_dir(q.dir)? } catch { _ => return }
+    let queue = Vec.new<str>()
+    for e in folder {
+        if !allowed(e, q) { continue }
+        if e.kind is .Folder { queue.push(e.name.clone()) }
+        cache.push(e.clone())
+    }
+    p.emit(q, .Folder { entries: move folder })
+    let i = 0u64
+    while i < queue.len() && cache.len() < SEARCH_WALK_CAP {
+        if p.current.load(.Relaxed) != q.generation { return }
+        let parent = queue[i].clone()
+        i += 1
+        let path = std.path.join(q.dir, parent)
+        let listing = try { std.sys.Fs.list(path)? } catch { _ => continue }
+        for item in listing {
+            if p.current.load(.Relaxed) != q.generation { return }
+            if !q.hidden && (item.hidden || is_hidden_name(item.name)) && !(q.include && excluded(item.name)) { continue }
+            if !q.include && excluded(item.name) { continue }
+            let rel = "${parent}/${item.name}"
+            let dir = item.kind is .Dir
+            if dir { queue.push(rel.clone()) }
+            let e = if item.kind is .Symlink {
+                entry_from_stat(move rel, std.path.join(path, item.name), item.kind, item.hidden)
+            } else {
+                Entry {
+                    name: move rel, path: std.path.join(path, item.name),
+                    kind: kind_of(item.kind, dir), is_dir: dir, hidden: item.hidden,
+                    size: 0, modified_ns: 0,
+                }
+            }
+            if name_hit(e, q, mut m) is .Some(hit) { collect_hit(mut best, mut hits, move hit, q) }
+            cache.push(move e)
+            if best.len() == 1 || hits.len() >= 64 { p.flush(q, mut hits) }
+            if cache.len() >= SEARCH_WALK_CAP { break }
+        }
+        if i == 1 || i % 32 == 0 { p.flush(q, mut hits) }
+    }
+    p.flush(q, mut hits)
+}
+
+fn read_lane(p: SearchPool, q: Search, cache: Vec<Entry>, lane: u64) needs { std.sys.Fs } {
+    let needle = if q.sensitive { q.query.clone() } else { std.text.lower(q.query) }
+    let i = lane
+    let hits = Vec.new<Entry>()
+    let best = std.BinaryHeap.new<Candidate>()
+    while i < cache.len() {
+        if p.current.load(.Relaxed) != q.generation { return }
+        let e = cache[i]
+        i += 2
+        if !(e.kind is .File) { continue }
+        if content_hit(e, q, needle, p.current) is .Some(hit) {
+            collect_hit(mut best, mut hits, move hit, q)
+            if best.len() == 1 { p.flush(q, mut hits) }
+        }
+        if hits.len() >= 8 || i % 64 == lane { p.flush(q, mut hits) }
+    }
+    p.flush(q, mut hits)
+}
+
+fn run_search(p: SearchPool, q: Search, mut cache: Vec<Entry>, reuse: bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !reuse { cache.clear() }
+    scan_names(p, q, mut cache, reuse)
+    if p.current.load(.Relaxed) != q.generation { return }
+    if q.read_contents() {
+        p.emit(q, .Reading)
+        scope {
+            let left = fork { read_lane(p, q, cache, 0) }
+            read_lane(p, q, cache, 1)
+            std.tasks.Task.join_ok(move left)
+        }
+    }
+    p.emit(q, .Done { limited: cache.len() >= SEARCH_WALK_CAP })
+}
+
+fn search_worker(p: SearchPool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    let q = try { p.jobs.recv()? } catch { _ => return }
+    loop {
+        let cfg = watch.Config.new()
+        cfg.coalesce_ms = 0
+        if !q.include { for name in EXCLUSIONS { cfg.ignore.push(name.clone()) } }
+        let cache = Vec.new<Entry>()
+        let w = try { watch.Watch.open(move cfg)? } catch {
+            _ => {
+                run_search(p, q, mut cache, false)
+                q = try { p.jobs.recv()? } catch { _ => return }
+                continue
+            },
+        }
+        defer watch.Watch.close(move w)
+        let attached = w.attach(q.dir) is .Some(_)
+        let reuse = false
+        loop {
+            run_search(p, q, mut cache, reuse)
+            let complete = p.current.load(.Relaxed) == q.generation
+            let next = try { p.jobs.recv()? } catch { _ => return }
+            let changed = next.dir != q.dir || next.include != q.include || next.hidden != q.hidden
+            q = next
+            if changed { break }
+            let events = Vec.new<watch.Event>()
+            let overflow = Vec.new<watch.Overflow>()
+            let count = try { w.next_batch(mut events, 0)? } catch { _ => 1u64 }
+            reuse = complete && attached && cache.len() > 0 && count == 0 && w.take_overflow(mut overflow) == 0 && w.watch_errors() == 0
+        }
+    }
+}

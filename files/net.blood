@@ -119,17 +119,10 @@ fn net_refresh(mut s: State) {
     s.net.search = .Idle
 }
 
-fn net_search(mut s: State, query: str) {
-    if s.tree_ready && s.tree_hidden == s.show_hidden {
-        s.entries = remote_search_hits(s.tree, query)
-        return
-    }
-    // Show matches from this folder while the rest loads.
-    let here = Vec.new<Entry>()
-    for e in s.folder {
-        if s.show_hidden || !e.hidden { here.push(e.clone()) }
-    }
-    s.entries = remote_search_hits(here, query)
+fn net_search(mut s: State) {
+    if s.tree_ready && s.tree_hidden == s.show_hidden { return }
+    s.tree = []
+    s.tree_ready = false
     if s.net.search_off { return }
     let w = Work.Search { at: s.net.at.clone(), dir: s.dir.clone(), hidden: s.show_hidden }
     if s.net.searching {
