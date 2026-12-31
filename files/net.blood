@@ -45,6 +45,9 @@ pub struct Net {
 
     // Requests left by input handlers.
     pub want_list: bool = false,
+    pub want_expand: str = "",
+    pub to_delete: Vec<str> = [],
+    pub want_undo: bool = false,
     pub keep_scroll: bool = false,
     pub select: str = "",
     pub after: str = "",
@@ -255,6 +258,7 @@ fn net_wire(mut s: State, parts: Vec<str>) needs { std.sys.Fs } {
             if parts.len() != 4 { return }
             s.net.can_cd = parts[3] == "1"
             let dir = hex_decode(parts[2])
+            if dir.starts_with("/") { s.start_dir = std.path.normalize(dir) }
             if dir.starts_with("/") && dir != s.dir {
                 end_drag(mut s)
                 end_rename(mut s)
@@ -393,10 +397,11 @@ fn probe_over(h: Hub, at: Session, path: str) -> Probe needs { std.sys.Process }
     remote_probe(mut again, path)?
 }
 
-fn rename_over(h: Hub, at: Session, src: str, name: str) -> Outcome needs { std.sys.Process } fails { std.sys.IoError } {
+fn rename_over(h: Hub, at: Session, src: str, name: str) -> (Outcome, Attrs) needs { std.sys.Process } fails { std.sys.IoError } {
     let c = take_link(h, at)?
     defer give_link(h, move c)
-    remote_rename(mut c, src, name)
+    let attrs = c.lstat(src)?
+    (remote_rename(mut c, src, name), attrs)
 }
 
 fn load_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
@@ -407,8 +412,7 @@ fn load_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
     match try list_over(h, at, dir) {
         .Ok(entries) => {
             s.error = ""
-            s.folder = entries.clone()
-            s.entries = entries
+            s.folder = entries
             apply_view(mut s)
             if s.net.keep_scroll {
                 s.table = keep
@@ -472,11 +476,12 @@ fn rename_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
     let src = s.renaming.path.clone()
     if src.len() == 0 { return }
     let at = s.net.at.clone()
-    let result = try { rename_over(h, at, src, name)? } catch {
-        std.sys.IoError { kind, .. } => failed("Cannot rename: ${io_reason(kind)}"),
+    let (result, attrs) = try { rename_over(h, at, src, name)? } catch {
+        std.sys.IoError { kind, .. } => (failed("Cannot rename: ${io_reason(kind)}"), Attrs {}),
     }
     match result {
         .Done { dest } => {
+            s.history.push(UndoStep { action: "rename", items: [Change { original: src.clone(), current: dest.clone(), remote: .Some(attrs) }] })
             end_rename(mut s)
             reload(mut s)
             s.net.select = dest
@@ -521,9 +526,23 @@ pub fn take_report(mut s: State, move r: Report) needs { std.sys.Fs } {
         },
         .Carried { from, src, dir, op, result } => {
             s.net.working = .Idle
+            if op is .Move && result is .Done { dest, moved_attrs } {
+                remember_move(mut s, Change { original: src.clone(), current: dest.clone(), remote: moved_attrs })
+            }
+            if s.batch.paths.len() > 0 {
+                match result {
+                    .Clash => s.clash = Clash { src, dir, op, from },
+                    .Done { .. } => {
+                        s.batch.done += 1
+                        continue_batch(mut s, false)
+                    },
+                    .Failed { reason } => finish_batch(mut s, reason),
+                }
+                return
+            }
             match result {
                 .Clash => s.clash = Clash { src, dir, op, from },
-                .Done { dest } => {
+                .Done { dest, .. } => {
                     reload(mut s)
                     let text = "${transfer_done(op)} ${folder_name(dest, "")} to ${folder_name(dir, s.home)}"
                     note_after(mut s, dest, move text, false)
@@ -612,7 +631,17 @@ fn settle_net(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
         .Err(_) => (),
     }
     if s.net.want_rename.len() > 0 { rename_remote(mut s, h) }
+    if s.net.to_delete.len() > 0 { delete_remote(mut s, h) }
+    if s.net.want_undo { undo_remote(mut s, h) }
     if s.net.want_list { load_remote(mut s, h) }
+    if s.net.want_expand.len() > 0 {
+        let path = s.net.want_expand.clone()
+        s.net.want_expand = ""
+        match try list_over(h, s.net.at, path) {
+            .Ok(children) => expand_folder(mut s, move path, move children),
+            .Err(_) => say(mut s, "Cannot read this remote folder", true),
+        }
+    }
     if s.net.want_probe.len() > 0 { probe_remote(mut s, h) }
     if s.net.searching {
         if s.net.stop_search { h.find_meter.cancel() }
@@ -718,6 +747,7 @@ fn start_remote(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     } catch { std.sys.IoError { .. } => "" }
     let dir = env_or_empty("TERMINAL_FILES_DIR")
     s.dir = if dir.starts_with("/") { std.path.normalize(dir) } else if s.home.len() > 0 { s.home.clone() } else { "/" }
+    s.start_dir = s.dir.clone()
 }
 
 fn after_input(mut s: State, h: Hub, act: tui.Action) -> tui.Action needs { std.sys.Fs, std.sys.Process } {

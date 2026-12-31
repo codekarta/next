@@ -86,6 +86,17 @@ priv fn fd_name(path: str) -> str {
     if name.len() == 0u64 { "item" } else { name }
 }
 
+priv fn fd_names(payload: str) -> str {
+    let paths = payload.split("\x00")
+    let names = ""
+    for i in 0..std.num.min(paths.len(), 5u64) {
+        if i > 0u64 { names.push("\n") }
+        names.push(fd_name(paths[i]))
+    }
+    if paths.len() > 5u64 { names.push("\n+${paths.len() - 5u64} more") }
+    names
+}
+
 priv fn fd_accepts_path(p: BtPaneEntry) -> bool {
     let modes = p.state.term.modes()
     (modes.mouse_tracking is vt.MouseTracking.X10) && modes.bracketed_paste
@@ -178,19 +189,22 @@ priv fn fd_on_signal(mut app: BtApp, wi: u64, pi: u64, pane: PaneId, ext: vt.Osc
             app.wins[wi].model.panes[pi].files_token = ""
             if app.wins[wi].file_drag.source == .Some(pane) { fd_reset(mut app, wi, mux) }
         },
-        "drag" => {
+        "drag" | "drag-group" => {
             let path = fd_field(ctx, "path")
             // Only the split holding the left button may start a drag.
             if fd_is_hex(path) && fd_ready(app.wins[wi].model.panes[pi])
                 && app.wins[wi].pane_capture_id == .Some(pane) && app.wins[wi].pane_buttons_down == 1u8 {
                 let held = ui.terminal.mods_from_host_for(app.wins[wi].tracker.tracked_mods, app.platform)
-                let name = fd_name(fd_decode(path))
+                let name = fd_names(fd_decode(path))
                 app.wins[wi].file_drag = FileDrag {
                     source: .Some(pane), path, name,
                     icon: fd_icon(fd_field(ctx, "icon")),
                     color: fd_number(fd_field(ctx, "color")),
                     copy: held.alt || held.ctrl,
                     from: app.wins[wi].model.panes[pi].ssh.clone(),
+                }
+                if fd_field(ctx, "op") == "drag-group" {
+                    fd_send(mut app, wi, pane, "group-label", mux)
                 }
             }
         },
@@ -209,7 +223,11 @@ priv fn fd_on_signal(mut app: BtApp, wi: u64, pi: u64, pane: PaneId, ext: vt.Osc
                 let cwd = fd_decode(path)
                 if cwd.starts_with("/") {
                     app.wins[wi].file_split = FileSplit { pane: .Some(pane), down: fd_field(ctx, "side") == "down", cwd }
-                    ssh_plan_split(mut app.wins[wi], pi, path, fd_field(ctx, "local") == "1")
+                    if fd_field(ctx, "shell") == "1" {
+                        app.wins[wi].file_split.shell = true
+                    } else {
+                        ssh_plan_split(mut app.wins[wi], pi, path, fd_field(ctx, "local") == "1")
+                    }
                 }
             }
         },
@@ -306,6 +324,10 @@ priv fn fd_on_event(mut app: BtApp, win_id: u64, wi: u64, ev: ui.engine.HostEven
         }
         if fd_rename_key(app, wi, ev) is .Some(target) {
             fd_send(mut app, wi, target, "rename", mux)
+            return true
+        }
+        if (ev.a == 122i32 || ev.a == 90i32) && fd_cmd_key(app, wi, ev) is .Some(target) {
+            if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { fd_send(mut app, wi, target, "undo", mux) }
             return true
         }
         if fd_ext_key(app, wi, ev) is .Some(target) {
@@ -430,7 +452,12 @@ priv fn fd_on_event(mut app: BtApp, win_id: u64, wi: u64, ev: ui.engine.HostEven
     } else {
         // A shell prompt in the other split receives the quoted path.
         if !ssh_accepts_path(app.wins[wi], ti, d.from) { return true }
-        let quoted = fd_shell_quote(ssh_drop_text(d.from, app.wins[wi].model.panes[ti].ssh, fd_decode(d.path)))
+        let quoted = ""
+        for path in fd_decode(d.path).split("\x00") {
+            let word = fd_shell_quote(ssh_drop_text(d.from, app.wins[wi].model.panes[ti].ssh, path))
+            if word.len() == 0u64 { return true }
+            quoted.push(word)
+        }
         if quoted.len() == 0u64 { return true }
         let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         app.wins[wi].model.panes[ti].state.handle_input(ui.terminal.PaneInput.Paste(quoted), now_ns, mut actions)
@@ -480,12 +507,16 @@ priv fn fd_draw_label(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     let l = m.file_drag_label
     if l.name.len() == 0u64 || !(m.overlay is BtOverlay.None) { return }
     let face = specimen_face(m)
-    let cols = ui.tokens.str_width_with(l.name, .Unicode) + ui.tokens.str_width_with(l.action, .Unicode)
+    let lines = l.name.split("\n")
+    let widest = 0u64
+    for line in lines { widest = std.num.max(widest, ui.tokens.str_width_with(line, .Unicode)) }
+    let cols = widest + ui.tokens.str_width_with(l.action, .Unicode)
+    let height = FD_LABEL_H + (lines.len() - 1u64).to_f32() * 18.0
     let guess: f32 = cols.to_f32() * FD_LABEL_TEXT * 0.62 + 64.0
     let x = ch_clamp_f32(l.x, 0.0, std.f32.max(m.win_w, 0.0))
     let y = ch_clamp_f32(l.y, 0.0, std.f32.max(m.win_h, 0.0))
-    let below = y + 18.0 + FD_LABEL_H + 4.0 <= m.win_h
-    let top = if below { y + 18.0 } else { std.f32.max(y - FD_LABEL_H - 8.0, 0.0) }
+    let below = y + 18.0 + height + 4.0 <= m.win_h
+    let top = if below { y + 18.0 } else { std.f32.max(y - height - 8.0, 0.0) }
     let flip = x + 14.0 + guess > m.win_w && x > m.win_w * 0.5
     let frame = if flip {
         ui.Box { w: .Fixed { pt: std.f32.max(x - 8.0, 1.0) }, h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }
@@ -497,7 +528,7 @@ priv fn fd_draw_label(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     v.row("bt_file_drag", frame) { mut v =>
         v.decorative()
         v.row("chip", ui.Box {
-            w: .Hug, h: .Fixed { pt: FD_LABEL_H }, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+            w: .Hug, h: .Fixed { pt: height }, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
             style: v.style(ui.Style {
                 overlay: true, blocks_input: false, corners: .Squircle, radius: 8.0,
                 bg: .Some(ch_tone(pal, 0x2C2F38, 0xFFFFFF)),
@@ -508,7 +539,11 @@ priv fn fd_draw_label(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
             if l.icon.len() > 0u64 {
                 v.text("icon", l.icon, v.style(ui.Style { color: .Some(icon_ink), font: ui.Font.sized(15.0, face) }))
             }
-            v.text("name", l.name, ch_text_style(mut v, ch_ink(pal), FD_LABEL_TEXT, face))
+            v.col("names", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                for i in 0..lines.len() {
+                    v.text("name${i}", lines[i], ch_text_style(mut v, if i == 5u64 { tone } else { ch_ink(pal) }, FD_LABEL_TEXT, face))
+                }
+            }
             if l.action.len() > 0u64 {
                 v.text("action", l.action, ch_text_style(mut v, tone, 11.5, ui.FACE_MEDIUM))
             }
@@ -519,6 +554,7 @@ priv fn fd_draw_label(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
 /// A split, or with `close` the closing of `pane`, requested from the `files` toolbar.
 /// Spawning needs services that output handling lacks, so `bt_drain_win_msgs` carries it out.
 priv struct FileSplit {
+    shell: bool = false,
     pane: Option<PaneId> = .None,
     down: bool = false,
     close: bool = false,
@@ -560,6 +596,7 @@ priv fn fd_split_cwd(win: BtWin, usual: str) -> str {
 }
 
 priv fn fd_split_cmd(win: BtWin) -> str {
+    if win.file_split.shell { return "" }
     if win.file_split.cmd.len() > 0u64 { return win.file_split.cmd.clone() }
     if win.file_split.pane is .Some(_) { FD_SPLIT_CMD } else { "" }
 }
@@ -1318,6 +1355,7 @@ test "file drag messages are encoded and quoted safely" {
     assert fd_frame("ab", fd_payload("drop", 7u64, true, "2f")) == "\x1b[200~ab;drop;7;copy;2f\x1b[201~"
     assert fd_name("/tmp/notes.txt") == "notes.txt"
     assert fd_name("/") == "item"
+    assert fd_names("/a\x00/b\x00/c\x00/d\x00/e\x00/f\x00/g\x00/h") == "a\nb\nc\nd\ne\n+3 more"
     assert fd_number("d5dae1") == 0xD5DAE1u32
     assert fd_number("") == 0u32
     assert fd_icon("0f0219") == std.text.from_scalar(0xF0219u32)
@@ -1360,11 +1398,13 @@ test "file drag crosses from one split to another" {
         assert bt_handle_host_event(mut app, 1u64, fdt_ev(ui.engine.EV_DOWN, 100, 200), "", mux, 0u64)
         fdt_signal(mut app, 0u64, start, mux)
         assert app.wins[0u64].file_drag.source == .Some(p0)
+        fdt_signal(mut app, 0u64, "\x1b]3008;start=next-files;op=drag-group;path=2f61002f62\x1b\\", mux)
+        assert app.wins[0u64].file_drag.name == "a\nb"
         assert bt_handle_host_event(mut app, 1u64, fdt_ev(ui.engine.EV_MOVE, 650, 200), "", mux, 0u64)
         assert app.wins[0u64].file_drag.over == .Some(p1)
         fd_sync_label(mut app.wins[0u64])
         let label = app.wins[0u64].model.file_drag_label.clone()
-        assert label.name == "a" && label.action == "Move" && label.x == 650.0 && label.y == 200.0
+        assert label.name == "a\nb" && label.action == "Move" && label.x == 650.0 && label.y == 200.0
         let scene = ui.Scene.open<BtMsg>(64u64, app.wins[0u64].model.win_w, app.wins[0u64].model.win_h)
         defer scene.close()
         let shell = ui.Window.headless(.Dark)
@@ -1424,6 +1464,10 @@ test "file drag toolbar split request opens a new split" {
         fdt_signal(mut app, 1u64, ready, mux)
         fdt_signal(mut app, 1u64, ask, mux)
         assert app.wins[0u64].file_split.pane is .None
+
+        fdt_signal(mut app, 0u64, "\x1b]3008;start=next-files;op=split;side=right;shell=1;path=2f746d70\x1b\\", mux)
+        assert fd_split_cwd(app.wins[0u64], "/x") == "/tmp"
+        assert fd_split_cmd(app.wins[0u64]) == ""
 
         fdt_signal(mut app, 0u64, ask, mux)
         assert app.wins[0u64].file_split.pane == .Some(p0)
@@ -1547,6 +1591,7 @@ test "file drag cmd-click in files is handed over for external opening" {
         assert fd_rename_key(app, 0u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, 114i32, 0i32)) is .None
         assert fd_rename_key(app, 0u64, dmtm_host_event(ui.engine.EV_KEY, 1u32, 116i32, 0i32)) is .None
         assert bt_handle_host_event(mut app, 1u64, cmd_r, "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 1u32, 122i32, 0i32), "", mux, 0u64)
         let cmd_enter = dmtm_host_event(ui.engine.EV_KEY, 1u32, ui.engine.HOST_KEY_ENTER, 0i32)
         assert fd_ext_key(app, 0u64, cmd_enter) == .Some(p1)
         assert fd_ext_key(app, 0u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0i32)) is .None

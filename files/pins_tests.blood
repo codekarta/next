@@ -1,0 +1,39 @@
+namespace files
+
+test "extension filters normalize suffixes and ignore wildcards" {
+    let exts = parse_extensions("LOG, .yaml  json *.x .json")
+    assert exts.len() == 3
+    assert exts[0] == ".log"
+    assert exts[1] == ".yaml"
+    assert exts[2] == ".json"
+    assert extensions_text(exts) == ".log, .yaml, .json"
+}
+
+test "pins survive a save and load, and corrupt files load empty" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-pins")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let path = std.path.join(root, "nested/pins.json")
+            let pins: Vec<Pin> = [
+                Pin { id: 2, label: "Logs", folder: "", extensions: [".log", ".yaml"] },
+                Pin { id: 5, label: "Projects", folder: "/tmp/projects", extensions: [] },
+            ]
+            assert save_pins(path, pins)
+            let loaded = load_pins(path)
+            assert loaded.len() == 2
+            assert loaded[0].id == 2 && loaded[0].label == "Logs"
+            assert loaded[0].extensions.len() == 2
+            assert loaded[1].folder == "/tmp/projects"
+            std.sys.write_text(path, "not json")?
+            assert load_pins(path).len() == 0
+            std.sys.write_text(path, "[]")?
+            assert load_pins(path).len() == 0
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

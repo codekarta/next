@@ -1,0 +1,136 @@
+namespace files
+
+fn toggle_mark(mut s: State) {
+    s.anchor = .None
+    let .Some(e) = selected_entry(s) else { return }
+    s.click_path = ""
+    if !s.marks.remove(e.path) { let _ = s.marks.insert(e.path.clone()) }
+}
+
+fn chosen(s: State) -> Vec<str> {
+    let paths = s.marks.items_view().to_vec()
+    if selected_entry(s) is .Some(e) && !s.marks.contains(e.path) { paths.push(e.path.clone()) }
+    paths
+}
+
+fn selection_count(s: State) -> u64 {
+    if s.table.selected < s.visible.len() && !s.marks.contains(s.entries[s.visible[s.table.selected]].path) {
+        return s.marks.len() + 1
+    }
+    s.marks.len()
+}
+
+fn end_range(mut s: State) {
+    if s.anchor is .None { return }
+    s.anchor = .None
+    s.marks = Set.new<str>()
+    for path in s.before_range { let _ = s.marks.insert(path.clone()) }
+    s.before_range = []
+}
+
+fn copy_chosen(mut s: State, full: bool) {
+    let paths = chosen(s)
+    if paths.len() == 0 { return }
+    let text = ""
+    for path in paths {
+        if text.len() > 0 { text.push("\n") }
+        if full { text.push(path) } else { text.push(folder_name(path, "")) }
+    }
+    let seq = terminal.clip_seq(text)
+    if seq.len() == 0 { say(mut s, "Selection too large for the clipboard", true); return }
+    s.outbox.push(seq)
+    say(mut s, if full { "Copied paths: ${paths.len()}" } else { "Copied names: ${paths.len()}" }, false)
+}
+
+fn terminal_here(mut s: State, down: bool) {
+    if on_remote(s) || s.token.len() == 0 {
+        say(mut s, "Terminal splits are available in local Next windows", true)
+        return
+    }
+    let dir = if selected_entry(s) is .Some(e) {
+        if e.is_dir { e.path.clone() } else { parent_path(e.path) }
+    } else { s.dir.clone() }
+    if dir.len() > MAX_WIRE_PATH { say(mut s, "Path too long for a split", true); return }
+    let side = if down { "down" } else { "right" }
+    send_wire(mut s, "op=split;side=${side};shell=1;path=${hex_encode(dir)}")
+}
+
+fn ask_delete(mut s: State) {
+    if s.drag.src.len() > 0 || s.batch.paths.len() > 0 || !(s.net.working is .Idle) {
+        say(mut s, "Finish the transfer before deleting files", true)
+        return
+    }
+    let paths = chosen(s)
+    if paths.len() == 0 { return }
+    for e in s.entries {
+        if e.is_dir && (s.marks.contains(e.path) || e.path == paths[paths.len() - 1]) {
+            say(mut s, "Delete supports files only. Unselect folders first.", true)
+            return
+        }
+    }
+    s.deleting = paths
+}
+
+fn delete_prompt(s: State) -> str {
+    let paths = s.deleting
+    let who = if on_remote(s) { " on ${s.net.at.dest}" } else { "" }
+    let label = if paths.len() == 1 { paths[0].clone() } else { "${paths.len()} files including ${folder_name(paths[0], "")}" }
+    terminal.sanitize("Delete ${label}${who}? Files will keep a hidden recovery folder here for undo.")
+}
+
+fn deleted(mut s: State, total: u64, move items: Vec<Change>) needs { std.sys.Fs } {
+    let failed = total - items.len()
+    if items.len() > 0 { s.history.push(UndoStep { action: "delete", items }) }
+    reload(mut s)
+    send_wire(mut s, "op=changed")
+    if failed > 0 { say(mut s, "Deleted ${total - failed} of ${total} files. ${failed} failed.", true) }
+    else { say(mut s, "Deleted files: ${total}", false) }
+}
+
+fn confirm_delete(mut s: State) needs { std.sys.Fs } {
+    let paths = std.mem.replace(mut s.deleting, [])
+    if paths.len() == 0 { return }
+    if on_remote(s) { s.net.to_delete = paths; return }
+    let items = Vec.new<Change>()
+    let folders = Map.new<str, str>()
+    for path in paths {
+        if (try stash_local(path, s.now, mut folders)) is .Ok(change) { items.push(move change) }
+    }
+    deleted(mut s, paths.len(), move items)
+}
+
+fn delete_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    let paths = std.mem.replace(mut s.net.to_delete, [])
+    let .Ok(c) = try take_link(h, s.net.at) else { say(mut s, "Cannot reach the server", true); return }
+    defer give_link(h, move c)
+    let items = Vec.new<Change>()
+    let folders = Map.new<str, str>()
+    for path in paths {
+        if (try stash_remote(mut c, path, s.now, mut folders)) is .Ok(change) { items.push(move change) }
+    }
+    deleted(mut s, paths.len(), move items)
+}
+
+fn range_key(ev: terminal.Event) -> bool {
+    tui.matches_chord(tui.chord(terminal.KEY_UP, terminal.MOD_SHIFT), ev) ||
+        tui.matches_chord(tui.chord(terminal.KEY_DOWN, terminal.MOD_SHIFT), ev)
+}
+
+fn extend_range(mut s: State, down: bool) {
+    if s.visible.len() == 0 { return }
+    let row = s.table.selected
+    if s.anchor is .None {
+        s.anchor = .Some(row)
+        s.before_range = s.marks.items_view().to_vec()
+    }
+    let next = if down { std.num.min(row + 1, s.visible.len() - 1) } else if row > 0 { row - 1 } else { 0 }
+    let anchor = s.anchor ?? row
+    s.marks = Set.new<str>()
+    for path in s.before_range { let _ = s.marks.insert(path.clone()) }
+    for i in std.num.min(anchor, next)..std.num.max(anchor, next) + 1 {
+        let _ = s.marks.insert(s.entries[s.visible[i]].path.clone())
+    }
+    s.table.select(next, s.visible.len(), s.view_rows)
+    s.peek.focused = false
+    s.click_path = ""
+}

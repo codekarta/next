@@ -23,6 +23,7 @@ pub enum PeekKind {
 }
 
 pub struct Peek {
+    pub focused: bool = false,
     /// The `view` binary and a scratch folder. Empty disables the side preview.
     pub loader: str = "",
     pub scratch: str = "",
@@ -217,6 +218,7 @@ fn request_peek(mut s: State, delay: bool) {
 }
 
 fn show_peek(mut s: State, entry: Entry, delay: bool) {
+    s.peek.focused = false
     drop_image(mut s)
     s.peek.path = entry.path.clone()
     s.peek.is_dir = entry.is_dir
@@ -239,6 +241,7 @@ fn show_peek(mut s: State, entry: Entry, delay: bool) {
 }
 
 fn close_peek(mut s: State) {
+    s.peek.focused = false
     drop_image(mut s)
     s.peek.kind = .Closed
     s.peek.path = ""
@@ -256,7 +259,9 @@ fn follow_peek(mut s: State) {
         close_peek(mut s)
         return
     }
-    if entry.path != s.peek.path { show_peek(mut s, entry, true) }
+    if entry.path != s.peek.path {
+        show_peek(mut s, entry, !is_image_suffix(suffix_of(entry.path)))
+    }
 }
 
 fn turn_peek(mut s: State, forward: bool) -> bool {
@@ -622,9 +627,12 @@ fn draw_rich(mut v: tui.View<Msg>, line: str, bg: ui.tokens.PackedColor, cols: u
     }
 }
 
-fn peek_button(mut v: tui.View<Msg>, label: str, move msg: Msg) {
+fn peek_button(mut v: tui.View<Msg>, s: State, key: str, label: str, move msg: Msg) {
     let th = v.theme()
-    v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: th.text.foreground, background: th.selected)
+    let down = s.pressed == key
+    v.row_keyed(key, height: .fixed(1), background: if down { th.overlay } else { th.selected }, hover_background: th.overlay) { mut v =>
+        v.text(" ${label} ", width: .fixed((std.text.str_width(label) + 2).to_u16()), height: .fixed(1), foreground: th.text.foreground, underline: down, bold: down)
+    }
     v.on_click(msg)
 }
 
@@ -634,7 +642,7 @@ fn draw_peek(s: State, mut v: tui.View<Msg>) {
     let pane = (s.width - list_width(s)).to_u16()
     v.row_keyed("peek", width: .fixed(pane), min_width: pane, height: .Fill) { mut v =>
         v.col_keyed("peek_edge", width: .fixed(1), min_width: 1, height: .Fill) { mut v =>
-            let lit = p.resizing || p.hover_edge
+            let lit = p.focused || p.resizing || p.hover_edge
             let line = if lit { "┃" } else { "│" }
             let ink = if lit { th.accent.foreground } else { th.quiet.foreground }
             for _ in 0..s.view_rows + 1 { v.text(line, width: .fixed(1), height: .fixed(1), foreground: ink) }
@@ -642,14 +650,14 @@ fn draw_peek(s: State, mut v: tui.View<Msg>) {
         v.col_keyed("peek_main", width: .Fill, height: .Fill) { mut v =>
             v.row_keyed("peek_head", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { mut v =>
                 v.text_untrusted(folder_name(p.path, ""), width: .Fill, height: .fixed(1), foreground: th.accent.foreground, bold: true)
-                if p.pages > 1 { peek_button(mut v, "‹", .PeekPrev) }
+                if p.pages > 1 { peek_button(mut v, s, "peek-prev", "‹", .PeekPrev) }
                 if p.label.len() > 0 {
                     let room = std.num.min(22, pane.to_u64() - 20)
                     v.text_untrusted(ui.tokens.fit(terminal.sanitize(p.label), room, .Right), height: .fixed(1), foreground: th.quiet.foreground)
                 }
-                if p.pages > 1 { peek_button(mut v, "›", .PeekNext) }
-                if !p.is_dir && pane >= 50 { peek_button(mut v, "App", .OpenExternal) }
-                peek_button(mut v, "✕", .ClosePeek)
+                if p.pages > 1 { peek_button(mut v, s, "peek-next", "›", .PeekNext) }
+                if !p.is_dir && pane >= 50 { peek_button(mut v, s, "peek-app", "App", .OpenExternal) }
+                peek_button(mut v, s, "peek-close", "✕", .ClosePeek)
             }
             let ground = th.base
             v.col_keyed("peek_body", width: .Fill, height: .Fill, padding: .x(1), background: ground) { mut v =>

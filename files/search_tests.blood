@@ -1,5 +1,53 @@
 namespace files
 
+test "space separated terms match across punctuation and intervening words" {
+    let photo = sample("manish-bansal-photo copy.jpg", false)
+    let m = NameMatcher.new("manish photo", false)
+    assert m.rank(photo) == .Some(4)
+    assert m.rank(sample("manish photo.jpg", false)) == .Some(2)
+    assert m.rank(sample("archive/Manish_Bansal_Photos", true)) == .Some(7)
+    assert m.rank(sample("manish-sign.jpg", false)) is .None
+    assert m.rank(sample("manish/photo.jpg", false)) is .None
+    let reversed = NameMatcher.new("PHOTO   manish", false)
+    assert reversed.rank(photo) == .Some(4)
+    let sensitive = NameMatcher.new("Manish photo", true)
+    assert sensitive.rank(photo) is .None
+}
+
+test "macOS Home search keeps protected folder names but skips their contents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("files-home")?
+        let home = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            for name in ["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music", ".Trash", "projects"] {
+                let dir = std.path.join(home, name)
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.write_text(std.path.join(dir, "memo.txt"), "text")?
+            }
+            let p = SearchPool.new()
+            defer SearchPool.close(move p)
+            let q = Search { dir: home.clone(), mac_home: home.clone(), query: "memo", hidden: true, include: true, content: true }
+            let cache = Vec.new<Entry>()
+            scan_names(p, q, mut cache, false)
+            let hits = search_hits(load_dir(home)?, cache, q)
+            assert hits.len() == 1 && hits[0].name == "projects/memo.txt"
+            for e in cache {
+                if e.kind is .File { assert e.name == "projects/memo.txt" }
+            }
+            q.query = "Documents"
+            assert search_hits(load_dir(home)?, cache, q)[0].name == "Documents"
+            q.dir = std.path.join(home, "Documents")
+            cache.clear()
+            scan_names(p, q, mut cache, false)
+            assert cache.len() == 1 && cache[0].name == "memo.txt"
+            p.stop()
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
 test "search ranks names by relevance and depth with smart exclusions" {
     let s = State.blank("/w", "")
     let folder: Vec<Entry> = [sample("app-config", true), sample("config.json", false), sample("config", true),

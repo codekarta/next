@@ -11,7 +11,7 @@ cd "$src"
 compiler=$HOME/.blood/toolchains/v0.0.25/blood
 failed=0
 for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bdu bsort bwc bsed bcsv bhash bmd btoml bsqlite bproto bbench bdev bpm bterm; do
-  [[ -x $root/.blood/bin/$app && ( $app != bterm || ( $root/.blood/bin/next -nt $root/scripts/build-tools && $root/.blood/bin/next -nt $root/patch/click.blood.inc && $root/.blood/bin/next -nt $root/patch/zoom.blood && $root/.blood/bin/next -nt $root/patch/tab.blood && $root/.blood/bin/next -nt $root/patch/copy.blood && $root/.blood/bin/next -nt $root/patch/editor.blood && $root/.blood/bin/next -nt $root/patch/pinch.blood && $root/.blood/bin/next -nt $root/patch/drag.blood && $root/.blood/bin/next -nt $root/patch/files_drag.blood.inc && $root/.blood/bin/next -nt $root/patch/brand.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood.inc && $root/.blood/bin/next -nt $root/patch/help.blood ) ) ]] && continue
+  [[ -x $root/.blood/bin/$app && ( $app != bterm || ( $root/.blood/bin/next -nt $root/scripts/build-tools && $root/.blood/bin/next -nt $root/patch/click.blood.inc && $root/.blood/bin/next -nt $root/patch/zoom.blood && $root/.blood/bin/next -nt $root/patch/tab.blood && $root/.blood/bin/next -nt $root/patch/copy.blood && $root/.blood/bin/next -nt $root/patch/editor.blood && $root/.blood/bin/next -nt $root/patch/pinch.blood && $root/.blood/bin/next -nt $root/patch/drag.blood && $root/.blood/bin/next -nt $root/patch/files_drag.blood.inc && $root/.blood/bin/next -nt $root/patch/brand.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood && $root/.blood/bin/next -nt $root/patch/dividers.blood.inc && $root/.blood/bin/next -nt $root/patch/help.blood && $root/.blood/bin/next -nt $root/patch/move_pane.blood ) ) ]] && continue
   entry=${app/-/_}
   [[ $app == bsqlite ]] && entry=bsqlitecli
   if [[ $app == bterm ]]; then
@@ -31,8 +31,10 @@ for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bd
     # X10 tracks clicks only. Keep wheel events local for prompt scrollback.
     sed -i.bak "/let mag: u64 = if clamped/,/let steps: u64/s/if se_mouse_forwarded(modes, mods) {/if !(modes.mouse_tracking is vt.MouseTracking.X10) \&\& se_mouse_forwarded(modes, mods) {/" pkg/ui/terminal/session.blood
     rm -f "$session.bak"
+    # Start apps/bterm from upstream HEAD so stacked patches stay reproducible.
+    git checkout -- apps/bterm
     # These only edit source files, so skip optimization.
-    (cd "$root/patch" && blood build --dev patch.zoom.main -o "$root/.blood/bin/patch-zoom" && blood build --dev patch.tab.main -o "$root/.blood/bin/patch-tab" && blood build --dev patch.copy.main -o "$root/.blood/bin/patch-copy" && blood build --dev patch.pinch.main -o "$root/.blood/bin/patch-pinch" && blood build --dev patch.drag.main -o "$root/.blood/bin/patch-drag" && blood build --dev patch.editor.main -o "$root/.blood/bin/patch-editor" && blood build --dev patch.dividers.main -o "$root/.blood/bin/patch-dividers" && blood build --dev patch.help.main -o "$root/.blood/bin/patch-help" && blood build --dev patch.brand.main -o "$root/.blood/bin/patch-brand")
+    (cd "$root/patch" && blood build --dev patch.zoom.main -o "$root/.blood/bin/patch-zoom" && blood build --dev patch.tab.main -o "$root/.blood/bin/patch-tab" && blood build --dev patch.copy.main -o "$root/.blood/bin/patch-copy" && blood build --dev patch.pinch.main -o "$root/.blood/bin/patch-pinch" && blood build --dev patch.drag.main -o "$root/.blood/bin/patch-drag" && blood build --dev patch.editor.main -o "$root/.blood/bin/patch-editor" && blood build --dev patch.dividers.main -o "$root/.blood/bin/patch-dividers" && blood build --dev patch.help.main -o "$root/.blood/bin/patch-help" && blood build --dev patch.move_pane.main -o "$root/.blood/bin/patch-move-pane" && blood build --dev patch.brand.main -o "$root/.blood/bin/patch-brand")
     "$root/.blood/bin/patch-zoom" "$src/pkg/ui/mac/shell_mac.m"
     "$root/.blood/bin/patch-pinch" "$src"
     "$root/.blood/bin/patch-tab" "$src/apps/bterm"
@@ -41,6 +43,7 @@ for app in blood-loc blood-sd blood-tools bgrep bawk2 bjq bfd bfzf bbat bdiff bd
     "$root/.blood/bin/patch-editor" "$src"
     "$root/.blood/bin/patch-dividers" "$src" "$root/patch/dividers.blood.inc"
     "$root/.blood/bin/patch-help" "$src"
+    "$root/.blood/bin/patch-move-pane" "$src"
     # Runs last, after the other patches have matched upstream text.
     "$root/.blood/bin/patch-brand" "$src/apps/bterm"
     # Release builds report their own version.

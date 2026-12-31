@@ -23,6 +23,7 @@ test "icons follow the file type" {
     assert icon_for(sample("Dockerfile", false)).glyph == 0xF0868
     assert icon_for(sample(".gitignore", false)).glyph == 0xF02A2
     assert icon_for(sample("Downloads", true)).glyph == 0xF024D
+    assert icon_for_pin(Pin { id: 1, label: "Shots", folder: "/tmp/Downloads", extensions: [] }).glyph == 0xF024D
     assert icon_for(sample("Makefile", false)).glyph == 0xE673
     assert icon_for(sample("next.toml", false)).glyph == 0xE6B2
     let link = sample("a.py", false)

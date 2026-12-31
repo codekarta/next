@@ -1,0 +1,129 @@
+namespace files
+
+/// One pinned entry in the Files filter bar. A pin has either a local folder
+/// path or a list of file extensions, never both.
+@derive(std.Eq, std.Json)
+pub struct Pin {
+    pub id: u64,
+    pub label: str,
+    pub folder: str = "",
+    pub extensions: Vec<str> = [],
+}
+
+pub fn Pin.is_folder(p: Pin) -> bool { p.folder.len() > 0 }
+
+fn config_dir() -> str needs { std.sys.Env } {
+    let xdg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(value) => value,
+        .None => "",
+    }
+    if xdg.len() > 0 { return std.path.join(xdg, "next-terminal") }
+    let home = match std.sys.Env.var("HOME") {
+        .Some(value) => value,
+        .None => "",
+    }
+    if home.len() > 0 { return std.path.join(std.path.join(home, ".config"), "next-terminal") }
+    ".next-terminal"
+}
+
+/// Returns the user-wide pins file, or `FILES_PINS_FILE` when set.
+pub fn pins_path() -> str needs { std.sys.Env } {
+    let custom = match std.sys.Env.var("FILES_PINS_FILE") {
+        .Some(value) => value,
+        .None => "",
+    }
+    if custom.len() > 0 { return custom }
+    std.path.join(config_dir(), "files-pins.json")
+}
+
+fn ensure_parent(mut dir: str) needs { std.sys.Fs } {
+    if dir.len() == 0 || dir == "/" { return }
+    if try { std.sys.Fs.exists(dir)? } catch { _ => false } { return }
+    let parent = parent_path(dir)
+    if parent != dir { ensure_parent(mut parent) }
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { _ => () }
+}
+
+fn clean_pin(move pin: Pin, next_id: u64) -> Pin {
+    let label = pin.label.trim().clone()
+    let folder = if pin.folder.len() > 0 { pin.folder.trim().clone() } else { "" }
+    let exts = parse_extensions(extensions_text(pin.extensions))
+    let id = if pin.id == 0 { next_id } else { pin.id }
+    if label.len() == 0 || (folder.len() == 0 && exts.len() == 0) {
+        return Pin { id: 0, label: "", folder: "", extensions: [] }
+    }
+    let extensions = if folder.len() > 0 { [] } else { exts }
+    Pin { id, label, folder, extensions }
+}
+
+/// Loads pins saved beside the Next settings. Missing or unreadable files are
+/// treated as an empty list so Files still starts.
+pub fn load_pins(path: str) -> Vec<Pin> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return [] }
+    let raw = try { std.json.decode<Vec<Pin>>(text)? } catch { _ => return [] }
+    let out = Vec.new<Pin>()
+    let next_id = 1u64
+    for pin in raw {
+        let c = clean_pin(pin.clone(), next_id)
+        if c.id == 0 { continue }
+        let duplicate = true
+        for old in out {
+            if old.id == c.id { duplicate = false; break }
+        }
+        if !duplicate { continue }
+        if c.id >= next_id { next_id = c.id + 1 }
+        out.push(move c)
+    }
+    out
+}
+
+/// Writes the pin list, replacing the old file. Returns false when the folder
+/// or file cannot be written; the caller shows a notice instead of crashing.
+pub fn save_pins(path: str, pins: Vec<Pin>) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return true }
+    let parent = parent_path(path)
+    ensure_parent(mut parent)
+    let temp = "${path}.tmp"
+    let text = std.json.encode(pins)
+    try { std.sys.write_text(temp, text)? } catch { _ => return false }
+    try { std.sys.Fs.rename(temp, path)?; true } catch { _ => {
+        try { std.sys.Fs.remove(path)? } catch { _ => () }
+        try { std.sys.Fs.rename(temp, path)?; true } catch { _ => {
+            try { std.sys.Fs.remove(temp)? } catch { _ => () }
+            false
+        } }
+    } }
+}
+
+/// Splits comma- or space-separated extensions, adds the leading dot, lowercases
+/// them, and removes duplicates.
+pub fn parse_extensions(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let spaced = text.replace(",", " ")
+    for token in std.text.split_whitespace(spaced) {
+        let lower = std.text.lower(token.trim())
+        if lower.len() == 0 || lower == "." { continue }
+        if lower.contains("/") || lower.contains("\\") || lower.contains("*") { continue }
+        let ext = if lower.starts_with(".") { lower } else { ".${lower}" }
+        let duplicate = true
+        for old in out {
+            if old == ext { duplicate = false; break }
+        }
+        if duplicate { out.push(ext) }
+    }
+    out
+}
+
+pub fn extensions_text(exts: Vec<str>) -> str {
+    std.text.join(exts, ", ")
+}
+
+pub fn matches_extensions(e: Entry, exts: Vec<str>) -> bool {
+    if exts.len() == 0 { return true }
+    if e.is_dir { return false }
+    let suffix = suffix_of(e.path)
+    for ext in exts {
+        if suffix == ext { return true }
+    }
+    false
+}
