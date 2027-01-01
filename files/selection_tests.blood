@@ -36,6 +36,14 @@ test "shift selection grows, shrinks and preserves items kept with F6" {
     }
 }
 
+fn delete_key() -> terminal.Event {
+    if std.os.target_os() == 1u8 {
+        chord_ev(terminal.KEY_BACKSPACE, terminal.MOD_SUPER)
+    } else {
+        chord_ev(terminal.KEY_DELETE, terminal.MOD_CTRL)
+    }
+}
+
 test "drag selected paths together, handle collisions and confirm file deletion" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("files-group")?
@@ -49,7 +57,7 @@ test "drag selected paths together, handle collisions and confirm file deletion"
             std.sys.write_text(b, "two")?
             let s = State.blank(root.clone(), "")
             refresh(mut s)
-            send(mut s, press(terminal.KEY_DELETE))
+            send(mut s, delete_key())
             assert s.deleting == [box.clone()] && !s.delete_force
             send(mut s, press(terminal.KEY_ESCAPE))
             assert s.deleting.len() == 0
@@ -72,13 +80,19 @@ test "drag selected paths together, handle collisions and confirm file deletion"
             assert !path_taken(a) && path_taken(b)
             let app = tui.TestApp.new<Msg>(110, 24)
             select_path(mut s, b)
-            route(mut app, mut s, press(terminal.KEY_DELETE))
+            // Cancel with c or Esc, confirm with d (or Tab then Enter).
+            route(mut app, mut s, delete_key())
+            assert s.deleting.len() == 1 && !s.delete_focus_ok && path_taken(b)
+            route(mut app, mut s, press('c'))
+            assert s.deleting.len() == 0 && path_taken(b)
+            route(mut app, mut s, delete_key())
             assert s.deleting.len() == 1 && path_taken(b)
             route(mut app, mut s, press(terminal.KEY_ENTER))
             assert s.deleting.len() == 0 && path_taken(b)
-            route(mut app, mut s, press(terminal.KEY_DELETE))
-            route(mut app, mut s, press(terminal.KEY_TAB))
-            route(mut app, mut s, press(terminal.KEY_ENTER))
+            route(mut app, mut s, delete_key())
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Cancel") && app.contains("Delete")
+            route(mut app, mut s, press('d'))
             assert !path_taken(b) && path_taken(box)
             true
         } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
@@ -302,7 +316,7 @@ test "delete allows empty folders, asks force delete for non-empty and supports 
 
             // Empty folder uses normal Delete dialog and can be undone.
             select_path(mut s, empty)
-            route(mut app, mut s, press(terminal.KEY_DELETE))
+            route(mut app, mut s, delete_key())
             assert s.deleting == [empty.clone()] && !s.delete_force && s.delete_dirs == 1
             assert delete_title(s) == "Delete folder?"
             app.draw { mut v => draw(mut s, mut v) }
@@ -327,7 +341,7 @@ test "delete allows empty folders, asks force delete for non-empty and supports 
 
             // Non-empty folder prompts for Force delete; Cancel keeps it; Confirm moves it with undo.
             select_path(mut s, full)
-            route(mut app, mut s, press(terminal.KEY_DELETE))
+            route(mut app, mut s, delete_key())
             assert s.deleting == [full.clone()] && s.delete_force && s.delete_non_empty == [full.clone()]
             assert delete_title(s) == "Force delete folder?"
             app.draw { mut v => draw(mut s, mut v) }
@@ -335,8 +349,12 @@ test "delete allows empty folders, asks force delete for non-empty and supports 
             // Default focused button is Cancel.
             route(mut app, mut s, press(terminal.KEY_ENTER))
             assert s.deleting.len() == 0 && !s.delete_force && path_taken(full) && path_taken(nested)
-            // Confirm force delete.
-            route(mut app, mut s, press(terminal.KEY_DELETE))
+            // Cancel with c on force delete too.
+            route(mut app, mut s, delete_key())
+            route(mut app, mut s, press('c'))
+            assert s.deleting.len() == 0 && path_taken(full) && path_taken(nested)
+            // Confirm force delete with Tab + Enter.
+            route(mut app, mut s, delete_key())
             route(mut app, mut s, press(terminal.KEY_TAB))
             route(mut app, mut s, press(terminal.KEY_ENTER))
             assert !path_taken(full) && !path_taken(nested) && s.history.len() == 1

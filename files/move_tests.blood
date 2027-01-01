@@ -1,0 +1,113 @@
+namespace files
+
+test "move path defaults to current path with trailing slash and resolves cleanly" {
+    assert default_move_path("/a/b") == "/a/b/"
+    assert default_move_path("/a/b/") == "/a/b/"
+    assert default_move_path("/") == "/"
+
+    let (p1, e1) = resolve_move_path("/a/b/sub", "/a/b", "/home/u")
+    assert p1 == "/a/b/sub" && e1 == ""
+
+    let (p2, e2) = resolve_move_path("archive/2027", "/a/b", "/home/u")
+    assert p2 == "/a/b/archive/2027" && e2 == ""
+
+    let (p3, e3) = resolve_move_path("~/docs/notes/", "/a/b", "/home/u")
+    assert p3 == "/home/u/docs/notes" && e3 == ""
+
+    let (p4, e4) = resolve_move_path("   ", "/a/b", "/home/u")
+    assert p4 == "" && e4.len() > 0
+
+    let (p5, e5) = resolve_move_path("bad\npath", "/a/b", "/home/u")
+    assert p5 == "" && e5.len() > 0
+}
+
+test "move popup moves multiple selected items into a newly created nested folder and supports undo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-move-popup")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let a = std.path.join(root, "a.txt")
+            let b = std.path.join(root, "b.txt")
+            let folder = std.path.join(root, "sub")
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.write_text(a, "one")?
+            std.sys.write_text(b, "two")?
+
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(110, 24)
+            select_path(mut s, a)
+            route(mut app, mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            assert s.marks.len() == 2
+
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Move")
+
+            // Open move popup with Ctrl+X; default path is current folder with trailing slash.
+            let ctrl_x = terminal.Event.Key { code: 'x', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            route(mut app, mut s, ctrl_x)
+            assert s.moving.open
+            assert s.moving.input.text() == default_move_path(root)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Move 2 items") && app.contains("Destination folder")
+
+            // Pressing Enter on the current folder rejects as already there.
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.moving.open && s.moving.problem.contains("Already in this folder")
+
+            // Typing appends after the trailing slash and creates nested folders automatically.
+            let seg: Vec<u32> = ['g', 'r', 'p', '/', 'n', 'e', 'w']
+            for ch in seg {
+                route(mut app, mut s, press(ch))
+            }
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            let dest = std.path.join(root, "grp/new")
+            assert !s.moving.open
+            assert !path_taken(a) && !path_taken(b)
+            assert std.sys.Fs.read_text(std.path.join(dest, "a.txt"))? == "one"
+            assert std.sys.Fs.read_text(std.path.join(dest, "b.txt"))? == "two"
+            assert s.history.len() == 1
+
+            // Undo moves both items back in one step.
+            undo_last(mut s)
+            assert path_taken(a) && path_taken(b)
+
+            // Ctrl+A selects all so typing replaces the whole path with a relative folder name.
+            select_path(mut s, a)
+            route(mut app, mut s, ctrl_x)
+            route(mut app, mut s, chord_ev('a', terminal.MOD_CTRL))
+            assert s.moving.selected
+            route(mut app, mut s, press('x'))
+            assert !s.moving.selected && s.moving.input.text() == "x"
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            assert !s.moving.open && path_taken(a)
+
+            // Moving into an existing file fails with an inline error.
+            route(mut app, mut s, ctrl_x)
+            route(mut app, mut s, chord_ev('a', terminal.MOD_CTRL))
+            let bname: Vec<u32> = ['b', '.', 't', 'x', 't']
+            for ch in bname {
+                route(mut app, mut s, press(ch))
+            }
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.moving.open && s.moving.problem.contains("not a folder")
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+
+            // Moving a folder into itself fails with an inline error.
+            select_path(mut s, folder)
+            route(mut app, mut s, ctrl_x)
+            let sub_in: Vec<u32> = ['s', 'u', 'b', '/', 'i', 'n']
+            for ch in sub_in {
+                route(mut app, mut s, press(ch))
+            }
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.moving.open && s.moving.problem.contains("inside itself")
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            true
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

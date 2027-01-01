@@ -1,0 +1,238 @@
+namespace files
+
+/// State for the popup that moves selected items into a folder (creating it if needed).
+pub struct Moving {
+    pub open: bool = false,
+    pub paths: Vec<str> = [],
+    pub input: tui.TextInputState = tui.TextInputState.single_line(),
+    pub problem: str = "",
+    pub selected: bool = false,
+}
+
+/// Default text for the move popup: the current folder with a trailing slash so
+/// typing a new folder name appends cleanly instead of merging into the last segment.
+pub fn default_move_path(dir: str) -> str {
+    if dir.len() == 0 { return "" }
+    if dir == "/" || dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+/// Resolves a user-entered folder name or path relative to `dir` (expanding leading `~`
+/// against `home` when provided). Returns `(normalized_path, problem)`.
+pub fn resolve_move_path(raw: str, dir: str, home: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 { return ("", "Enter a folder name or path") }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20 || b == 0x7F {
+            return ("", "A path cannot contain control characters")
+        }
+    }
+    let expanded = if home.len() > 0 && trimmed == "~" {
+        home.clone()
+    } else if home.len() > 0 && trimmed.starts_with("~/") {
+        std.path.join(home, trimmed[2..trimmed.len()].clone())
+    } else {
+        trimmed.clone()
+    }
+    let abs = if std.path.is_abs(expanded) {
+        std.path.normalize(expanded)
+    } else {
+        std.path.normalize(std.path.join(dir, expanded))
+    }
+    let clean = if abs.len() > 1 && abs.ends_with("/") {
+        abs[0..abs.len() - 1].clone()
+    } else {
+        abs
+    }
+    (clean, "")
+}
+
+fn close_move(mut s: State) {
+    s.moving = Moving {}
+}
+
+fn open_move(mut s: State) {
+    if s.drag.src.len() > 0 || s.batch.paths.len() > 0 || !(s.net.working is .Idle) || !(s.net.work is .Idle) {
+        say(mut s, "Finish the transfer before moving items", true)
+        return
+    }
+    let paths = top_level_paths(chosen(s))
+    if paths.len() == 0 { return }
+    close_pin_overlays(mut s)
+    s.term_menu = false
+    clear_confirm(mut s)
+    if s.renaming.path.len() > 0 { end_rename(mut s) }
+    s.notice = ""
+    let start = default_move_path(s.dir)
+    s.moving = Moving { open: true, paths, problem: "", selected: false }
+    s.moving.input.set_text(start)
+}
+
+fn move_summary(paths: Vec<str>) -> str {
+    if paths.len() == 0 { return "" }
+    if paths.len() == 1 { return terminal.sanitize(folder_name(paths[0], "")) }
+    let first = terminal.sanitize(folder_name(paths[0], ""))
+    if paths.len() == 2 {
+        return "${first}, ${terminal.sanitize(folder_name(paths[1], ""))}"
+    }
+    "${paths.len()} items including ${first}"
+}
+
+fn confirm_move(mut s: State) needs { std.sys.Fs } {
+    let (dest, bad) = resolve_move_path(s.moving.input.text(), s.dir, s.home)
+    if bad.len() > 0 {
+        s.moving.problem = bad
+        return
+    }
+    if on_remote(s) {
+        if !dest.starts_with("/") {
+            s.moving.problem = "Enter a full path or folder name"
+            return
+        }
+        let movable = Vec.new<str>()
+        for src in s.moving.paths {
+            let parent = parent_path(src)
+            if parent == src {
+                s.moving.problem = "The root folder cannot be moved"
+                return
+            }
+            if parent == dest { continue }
+            if entry_is_real_dir(s, src) && is_inside(dest, src) {
+                s.moving.problem = "A folder cannot go inside itself"
+                return
+            }
+            movable.push(src.clone())
+        }
+        if movable.len() == 0 {
+            s.moving.problem = "Already in this folder"
+            return
+        }
+        s.net.want_move_dir = dest
+        s.net.move_paths = movable
+        return
+    }
+    let exists = false
+    if path_taken(dest) {
+        let target = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest))? } catch {
+            std.sys.IoError { kind, .. } => {
+                s.moving.problem = "Cannot access folder: ${io_reason(kind)}"
+                return
+            },
+        }
+        if !(target.kind is .Dir) {
+            s.moving.problem = "That path is not a folder"
+            return
+        }
+        exists = true
+    }
+    let check_dest = if exists { real_path(dest) } else { dest.clone() }
+    let movable = Vec.new<str>()
+    for src in s.moving.paths {
+        let parent = parent_path(src)
+        if parent == src {
+            s.moving.problem = "The root folder cannot be moved"
+            return
+        }
+        let st = try { std.sys.Fs.lstat(src)? } catch {
+            std.sys.IoError { .. } => {
+                s.moving.problem = "${folder_name(src, "")} no longer exists"
+                return
+            },
+        }
+        let real_parent = real_path(parent)
+        if check_dest == real_parent { continue }
+        if st.kind is .Dir {
+            let name = folder_name(src, "")
+            if is_inside(check_dest, std.path.join(real_parent, name)) {
+                s.moving.problem = "A folder cannot go inside itself"
+                return
+            }
+        }
+        movable.push(src.clone())
+    }
+    if movable.len() == 0 {
+        s.moving.problem = "Already in this folder"
+        return
+    }
+    if !exists {
+        try { std.sys.Fs.make_dir_all(dest)? } catch {
+            std.sys.IoError { kind, .. } => {
+                s.moving.problem = "Cannot create folder: ${io_reason(kind)}"
+                return
+            },
+        }
+    }
+    close_move(mut s)
+    s.marks = Set.new<str>()
+    s.anchor = .None
+    if movable.len() == 1 && !transfer_conflicts(movable[0], dest) {
+        finish_transfer(mut s, movable[0], dest, .Move, false)
+        return
+    }
+    s.batch = DragBatch { paths: movable, dir: dest, op: .Move, from: s.net.at.clone() }
+    continue_batch(mut s, false)
+}
+
+fn move_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        close_move(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        confirm_move(mut s)
+        return .Redraw
+    }
+    let .Some(key) = key_event(ev) else { return .None }
+    if key.kind == terminal.KEY_RELEASE { return .None }
+    let (handled, sel_act) = apply_selected_key(mut s.moving.input, mut s.moving.selected, key)
+    if handled {
+        if sel_act is .Changed { s.moving.problem = "" }
+        return .Redraw
+    }
+    match s.moving.input.handle_key(key) {
+        .Changed => s.moving.problem = "",
+        .Submit => confirm_move(mut s),
+        .Cancel => close_move(mut s),
+        .None => (),
+    }
+    .Redraw
+}
+
+fn draw_move_dialog(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let count = s.moving.paths.len()
+    let title = if count == 1 { "Move 1 item" } else { "Move ${count} items" }
+    let vw = v.width()
+    let mw: u16 = if vw > 72 { 68 } else if vw > 38 { vw - 4 } else { 34 }
+    let inner: u16 = if mw > 10 { mw - 8 } else { 10 }
+    let input_bg = if s.moving.selected { th.accent.foreground } else { th.raised }
+    let input_fg = if s.moving.selected { th.base } else { th.text.foreground }
+    tui.kit.modal(mut v, "move-dialog", title, tui.Overlay { width: .fixed(mw), height: .Hug }) { mut v =>
+        v.text("Moving ${move_summary(s.moving.paths)}", width: .Fill, wrap: true, foreground: th.text.foreground)
+        v.text("Destination folder", foreground: th.quiet.foreground)
+        s.moving.input.sync_scroll(inner, 1)
+        tui.text_input_themed(
+            mut v,
+            "move-dest",
+            mut s.moving.input,
+            "Folder name or path",
+            height: .fixed(1),
+            width: .Fill,
+            border: .Rounded,
+            padding: .x(1),
+            foreground: input_fg,
+            background: input_bg,
+            bold: s.moving.selected,
+        )
+        v.text("Type a folder name or path. Missing folders are created automatically.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        if s.moving.problem.len() > 0 {
+            v.text(s.moving.problem, width: .Fill, wrap: true, foreground: th.danger.foreground, bold: true)
+        }
+        v.text("Enter moves · Esc cancels · Ctrl+A selects all · Ctrl+U clears", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        v.row_keyed("move-actions", width: .Fill, gap: 1, justify: .End) { mut v =>
+            bar_button(mut v, s, "move-cancel", "Cancel", "", th.text.foreground, .MoveCancel)
+            bar_button(mut v, s, "move-ok", "Move", "", th.accent.foreground, .MoveConfirm)
+        }
+    }
+}

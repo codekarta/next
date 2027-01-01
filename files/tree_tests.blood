@@ -55,6 +55,46 @@ test "arrows expand and collapse nested folders without changing the root" {
     }
 }
 
+test "left jumps to row 0 before going up, ignores repeat for go-up, and moves caret while searching" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-left-guard")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let sub = std.path.join(root, "sub")
+            std.sys.Fs.make_dir_all(sub)?
+            std.sys.write_text(std.path.join(sub, "a.txt"), "a")?
+            std.sys.write_text(std.path.join(sub, "b.txt"), "b")?
+            let s = peek_state(sub)
+            let app = tui.TestApp.new<Msg>(120, 24)
+            route(mut app, mut s, press(terminal.KEY_DOWN))
+            assert s.table.selected == 1 && s.dir == sub
+            // First Left from row > 0 jumps to row 0 instead of leaving the folder.
+            route(mut app, mut s, press(terminal.KEY_LEFT))
+            assert s.table.selected == 0 && s.dir == sub
+            // Held repeat Left at row 0 must not go up.
+            route(mut app, mut s, terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0, kind: terminal.KEY_REPEAT })
+            assert s.table.selected == 0 && s.dir == sub
+            // While searching, Left moves the caret and does not leave the folder.
+            route(mut app, mut s, press('a'))
+            route(mut app, mut s, press('b'))
+            assert s.search.text() == "ab" && s.search.caret() == 2
+            route(mut app, mut s, press(terminal.KEY_LEFT))
+            assert s.search.caret() == 1 && s.dir == sub && s.search.text() == "ab"
+            route(mut app, mut s, press(terminal.KEY_LEFT))
+            route(mut app, mut s, press(terminal.KEY_LEFT))
+            assert s.search.caret() == 0 && s.dir == sub && s.search.text() == "ab"
+            // Clear search; fresh Left at row 0 goes up.
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            assert s.search.text() == "" && s.table.selected == 0
+            route(mut app, mut s, press(terminal.KEY_LEFT))
+            assert s.dir == root
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
 test "right previews files, follows selection and focuses scrolling on a second press" {
     provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
         let s = shown_state()

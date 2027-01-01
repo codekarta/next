@@ -179,17 +179,22 @@ Up / Down ;; Move the selection
 Enter ;; Enter a folder or open a file
 Right ;; Expand a folder, then select its first child (outside search)
 Right ;; Preview a file, then focus the preview to scroll with Up and Down
-Left ;; Close preview, collapse folder, select parent, or go up a folder
+Left ;; Close preview, collapse folder, select parent, jump to first row, or go up from row 0 (fresh press); moves the caret while searching
 Shift+Up / Shift+Down ;; Extend or shrink a highlighted range of files and folders
 F6 ;; Keep this row selected while moving, or release it. Drag a highlighted row to move the group.
 F7 / F8 ;; Copy names / full paths of the highlighted selection
+Ctrl+N, + Folder ;; Create a new folder with its name highlighted (Enter creates, Esc cancels)
+Ctrl+X, Move ;; Move selected items to a folder or new path (creates missing folders)
 !n F9, Terminal here ;; Open a shell split on the right or bottom (menu) at the highlighted folder or file's parent (local)
-Delete ;; Confirm deletion of files and empty folders (prompts Force delete if non-empty). Originals stay in hidden .next-trash-… folders.
+!nm Cmd+Delete ;; Confirm deletion of files and empty folders (with or without Fn). Prompts Force delete if non-empty. Originals stay in hidden .next-trash-… folders.
+!xm Delete button ;; Confirm deletion in external terminals. Originals stay in hidden .next-trash-… folders.
+!o Ctrl+Delete ;; Confirm deletion of files and empty folders (prompts Force delete if non-empty). Originals stay in hidden .next-trash-… folders.
+!m Delete ;; Delete a character while searching (Fn+Delete alone shows a hint)
+!o Backspace ;; Delete a character while searching
+!o Delete ;; Shows a hint to use Ctrl+Delete (outside search)
 F11, Undo ;; Undo a move, deletion or rename in this pane. For a drop, use the destination pane.
 !nm Cmd+Z ;; Undo the last file operation with an empty search
 Ctrl+Z ;; Undo the last file operation with an empty search, or undo text edits while typing
-!m Delete ;; No Fn needed. While searching, erase a character.
-!o Backspace ;; Go up a folder, or delete a character while searching
 PageUp / PageDown ;; Move one page when the preview is closed
 Ctrl+U / Ctrl+D ;; Move one page up (empty search) / down
 Home / End ;; First / last item
@@ -202,7 +207,9 @@ Ctrl+B ;; Open Pins to pin or unpin the current folder, create an extension filt
 !nm Ctrl+O, Cmd+Enter ;; Open in the default app
 !o Ctrl+O ;; Open in the default app
 !xm Ctrl+O ;; Open in the default app
-g ;; Leave and go to this folder (empty search)
+!nm Cmd+G ;; Leave and go to this folder
+!o Ctrl+G ;; Leave and go to this folder
+!xm Ctrl+G ;; Leave and go to this folder
 F1 ;; Show this help
 q ;; Quit (empty search)
 Esc ;; Return to one selected row, clear search, close preview, then quit
@@ -241,6 +248,7 @@ Esc ;; Cancel the drag
 Wheel ;; Scroll the list while dragging
 Tab / Shift+Tab ;; Switch buttons in a dialog
 Enter, Space ;; Press the focused button in a dialog
+d / c, Esc ;; Confirm / cancel in the delete confirmation dialog
 Esc ;; Cancel a dialog
 # Renaming and search box
 Enter ;; Save the new name
@@ -248,7 +256,7 @@ Esc, Ctrl+C ;; Cancel renaming
 Click outside ;; Cancel renaming
 Left / Right ;; Move the caret while renaming
 Alt+Left / Right ;; Move by word (Ctrl also works)
-Home, Ctrl+A ;; Start of text
+Home, Ctrl+A ;; Start of text (in Move and New folder, Ctrl+A selects all)
 End, Ctrl+E ;; End of text
 Backspace / Delete ;; Delete before / after the caret
 Ctrl+W ;; Delete the previous word
@@ -266,7 +274,7 @@ Ctrl+Y{{, Ctrl+Shift+Z|}} ;; Redo
 !s Drag between sides ;; Copy between machines
 !s Drag within one side ;; Move, or copy with {{A}} or Ctrl
 !s Drop on a prompt ;; Insert host:/path in another split
-!s g ;; On the remote side, return and move the remote shell here
+!s {{Cmd+G|Ctrl+G}} ;; On the remote side, return and move the remote shell here
 !s Esc ;; Cancel a running transfer or search
 !s Esc, q ;; Return to the terminal
 !s {{M}}+W ;; Return to the terminal and keep the session

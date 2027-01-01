@@ -63,7 +63,7 @@ fn collapse_folder(mut s: State, path: str) {
     }
 }
 
-fn browse_left(mut s: State) needs { std.sys.Fs } {
+fn browse_left(mut s: State, allow_up: bool) needs { std.sys.Fs } {
     if peek_shown(s) { close_peek(mut s); return }
     if s.search.text().len() == 0 && selected_entry(s) is .Some(item) {
         if s.branches.contains(item.path) {
@@ -78,5 +78,9 @@ fn browse_left(mut s: State) needs { std.sys.Fs } {
             return
         }
     }
-    go_up(mut s)
+    if s.visible.len() > 0 && s.table.selected != 0 {
+        s.table.select(0, s.visible.len(), s.view_rows)
+        return
+    }
+    if allow_up { go_up(mut s) }
 }

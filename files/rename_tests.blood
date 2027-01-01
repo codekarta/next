@@ -92,3 +92,78 @@ test "ctrl+r and f2 rename in place without overwriting" {
         assert ok
     }
 }
+
+test "new folder starts highlighted, typing replaces it, esc cancels without creating, enter creates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-new-folder")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            std.sys.write_text(std.path.join(root, "note.txt"), "hi")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(110, 24)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("+ Folder")
+
+            let ctrl_n = terminal.Event.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            route(mut app, mut s, ctrl_n)
+            assert s.renaming.creating && s.renaming.selected
+            assert s.renaming.input.text() == "New folder"
+            assert s.table.selected == 0
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("New folder") && app.contains("replace")
+
+            // Esc removes the draft row without creating anything on disk.
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            assert !s.renaming.creating && s.renaming.path == ""
+            assert !path_taken(std.path.join(root, "New folder"))
+            assert s.visible.len() == 1
+
+            // Typing while highlighted replaces the default name completely.
+            route(mut app, mut s, ctrl_n)
+            assert s.renaming.selected
+            route(mut app, mut s, press('d'))
+            assert !s.renaming.selected && s.renaming.input.text() == "d"
+            route(mut app, mut s, press('o'))
+            route(mut app, mut s, press('c'))
+            route(mut app, mut s, press('s'))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            let docs = std.path.join(root, "docs")
+            assert s.renaming.path == "" && path_taken(docs)
+            assert s.notice == "Created folder docs"
+            assert s.outbox == wire_message("op=changed") || s.outbox == ""
+            if selected_entry(s) is .Some(e) { assert e.path == docs && e.is_dir } else { assert false }
+
+            // Pressing Enter immediately creates "New folder", then next default is "New folder 2".
+            route(mut app, mut s, ctrl_n)
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert path_taken(std.path.join(root, "New folder"))
+            route(mut app, mut s, ctrl_n)
+            assert s.renaming.input.text() == "New folder 2"
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            assert !path_taken(std.path.join(root, "New folder 2"))
+
+            // Starting New folder clears a file-only filter so the draft row is visible.
+            let _ = on_msg(mut s, .FilterFiles)
+            assert s.filter is .Files
+            route(mut app, mut s, ctrl_n)
+            assert s.filter is .All && s.renaming.creating
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+
+            // Collision keeps the editor open with an error message.
+            route(mut app, mut s, ctrl_n)
+            route(mut app, mut s, press('d'))
+            route(mut app, mut s, press('o'))
+            route(mut app, mut s, press('c'))
+            route(mut app, mut s, press('s'))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.renaming.creating && s.renaming.problem.contains("already exists")
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

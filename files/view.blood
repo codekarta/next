@@ -7,6 +7,10 @@ pub enum Msg {
     DeleteNo,
     CopyNames,
     CopyPaths,
+    NewFolder,
+    OpenMove,
+    MoveConfirm,
+    MoveCancel,
     TerminalHere,
     TerminalMenuClose,
     TerminalRight,
@@ -77,6 +81,7 @@ pub struct State {
     pub before_range: Vec<str> = [],
     pub deleting: Vec<str> = [],
     pub delete_force: bool = false,
+    pub delete_focus_ok: bool = false,
     pub delete_non_empty: Vec<str> = [],
     pub delete_unreadable: u64 = 0,
     pub delete_dirs: u64 = 0,
@@ -113,6 +118,7 @@ pub struct State {
     pub drag: Drag = Drag {},
     pub clash: Clash = Clash {},
     pub renaming: Renaming = Renaming {},
+    pub moving: Moving = Moving {},
     /// Cmd replaces Ctrl for renaming and toggling the preview (Next on macOS).
     pub cmd_rename: bool = false,
     pub notice: str = "",
@@ -448,6 +454,15 @@ fn draw_icon(mut v: tui.View<Msg>, i: Icon, style: IconStyle) {
     }
 }
 
+/// Cmd+G where Next delivers Cmd, and Ctrl+G elsewhere.
+fn is_go_here_key(ev: terminal.Event, cmd: bool) -> bool {
+    tui.matches_chord(tui.chord('g', if cmd { terminal.MOD_SUPER } else { terminal.MOD_CTRL }), ev)
+}
+
+fn go_here_hint(cmd: bool) -> str {
+    if cmd { "⌘G" } else { "ctrl+g" }
+}
+
 /// Drops the less needed hints in narrow splits so the rest stay readable.
 /// `peek_key` is empty when the side preview cannot be shown.
 fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: str) -> Vec<tui.kit.KeyHint> {
@@ -467,7 +482,7 @@ fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: 
     if width >= 52 && roomy { hints.push(tui.kit.KeyHint { key: "type", label: "search" }) }
     if width >= 80 && ext == 0 && roomy { hints.push(tui.kit.KeyHint { key: "↑↓", label: "move" }) }
     hints.push(tui.kit.KeyHint { key: "↵", label: "open" })
-    if width >= 30 { hints.push(tui.kit.KeyHint { key: "g", label: "cd here" }) }
+    if width >= 30 { hints.push(tui.kit.KeyHint { key: go_here_hint(cmd_rename), label: "cd here" }) }
     if width >= 30 { hints.push(tui.kit.KeyHint { key: "esc", label: "close" }) }
     if width >= 60 { hints.push(tui.kit.KeyHint { key: "←→", label: "tree" }) }
     if can_peek { hints.push(tui.kit.KeyHint { key: peek_key.clone(), label: "preview" }) }
@@ -491,7 +506,7 @@ fn draw_browse_hints(mut v: tui.View<Msg>, hints: Vec<tui.kit.KeyHint>, away: bo
             v.rich { v =>
                 v.span(hints[i].key, accent)
                 v.span(" ", quiet)
-                v.span(hints[i].label, if hints[i].key == "g" { accent } else { quiet })
+                v.span(hints[i].label, if hints[i].label == "cd here" { accent } else { quiet })
             }
         }
     }
@@ -938,15 +953,16 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 let words = width >= (if on_remote(s) { 80u16 } else { 72u16 })
                 let gap = if width >= 32 { "  " } else { " " }
                 if width >= 48 { bar_button(mut v, s, "help", "?", gap, th.text.foreground, .ShowHelp) }
+                if width >= 62 { bar_button(mut v, s, "new-folder", "+ Folder", gap, th.text.foreground, .NewFolder) }
                 if !on_remote(s) && width >= 96 { bar_button(mut v, s, "term-here", "Terminal here ▾", gap, th.text.foreground, .TerminalHere) }
                 if on_remote(s) && width >= 40 { bar_button(mut v, s, "local", "Local", gap, th.text.foreground, .SplitLocal) }
                 bar_button(mut v, s, "split-right", if words { "${right} Split right" } else { right }, gap, th.text.foreground, .SplitRight)
                 bar_button(mut v, s, "split-down", if words { "${down} Split down" } else { down }, gap, th.text.foreground, .SplitDown)
                 bar_button(mut v, s, "close-pane", close, gap, th.danger.foreground, .ClosePane)
             } else {
-                v.text_untrusted(shown_path(s), foreground: th.text.foreground)
-                v.spacer(.Fill, .fixed(1))
-                v.text("${s.visible.len()} items", foreground: th.quiet.foreground)
+                v.text_untrusted(shown_path(s), width: .Fill, height: .fixed(1), cut: .Left, foreground: th.text.foreground)
+                v.text(" ${s.visible.len()} items", foreground: th.quiet.foreground)
+                if width >= 56 { bar_button(mut v, s, "new-folder", "+ Folder", " ", th.text.foreground, .NewFolder) }
                 if width >= 48 { bar_button(mut v, s, "help", "?", " ", th.text.foreground, .ShowHelp) }
             }
         }
@@ -1056,7 +1072,10 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                                             // Leave a cell for the scrollbar.
                                             let room: u16 = if lw > indent + icon_w + 4 { lw - indent - icon_w - 3 } else { 1 }
                                             s.renaming.input.sync_scroll(room, 1)
-                                            tui.text_input_themed(mut v, "rename", mut s.renaming.input, "New name", width: .Fill, height: .fixed(1), background: shade(th, s.peek.ground, 0x24405F, th.link.foreground, 28))
+                                            let input_bg = if s.renaming.selected { th.accent.foreground } else { shade(th, s.peek.ground, 0x24405F, th.link.foreground, 28) }
+                                            let input_fg = if s.renaming.selected { th.base } else { th.text.foreground }
+                                            let hint = if s.renaming.creating { "Folder name" } else { "New name" }
+                                            tui.text_input_themed(mut v, "rename", mut s.renaming.input, hint, width: .Fill, height: .fixed(1), foreground: input_fg, background: input_bg, bold: s.renaming.selected)
                                         } else if searching {
                                             let leaf = leaf_name(entry)
                                             let label = if entry.is_dir { "${leaf}/" } else { leaf.clone() }
@@ -1092,13 +1111,14 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         }
         if renaming {
             let bad = s.renaming.problem.len() > 0
+            let label = if bad { s.renaming.problem.clone() } else if s.renaming.creating { "New folder" } else { "Renaming ${folder_name(s.renaming.path, "")}" }
             v.row_keyed("status", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { mut v =>
-                v.text_untrusted(if bad { s.renaming.problem.clone() } else { "Renaming ${folder_name(s.renaming.path, "")}" }, foreground: if bad { th.danger.foreground } else { th.text.foreground }, bold: bad)
+                v.text_untrusted(label, foreground: if bad { th.danger.foreground } else { th.text.foreground }, bold: bad)
             }
             tui.kit.key_hints(mut v, "hints", [
-                tui.kit.KeyHint { key: "↵", label: "save" },
+                tui.kit.KeyHint { key: "↵", label: if s.renaming.creating { "create" } else { "save" } },
                 tui.kit.KeyHint { key: "esc", label: "cancel" },
-                tui.kit.KeyHint { key: "ctrl+u", label: "erase before cursor" },
+                tui.kit.KeyHint { key: if s.renaming.selected { "type" } else { "ctrl+u" }, label: if s.renaming.selected { "replace" } else { "erase before cursor" } },
             ])
         } else if dragging {
             tui.kit.status_bar(mut v, "status", terminal.sanitize(drag_status(s)), "")
@@ -1128,10 +1148,11 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                     v.text(count_label, foreground: th.accent.foreground, bold: true)
                     bar_button(mut v, s, "copy-name", "Copy name", "", th.text.foreground, .CopyNames)
                     bar_button(mut v, s, "copy-path", "Copy path", "", th.text.foreground, .CopyPaths)
+                    bar_button(mut v, s, "move", "Move", "", th.text.foreground, .OpenMove)
                     bar_button(mut v, s, "delete", "Delete", "", th.danger.foreground, .DeleteFiles)
                     if s.history.len() > 0 { bar_button(mut v, s, "undo", "Undo", "", th.text.foreground, .UndoFiles) }
                     if tail.len() > 0 {
-                        let used = 2 + std.text.str_width(count_label) + 1 + 11 + 1 + 11 + 1 + 8 + (if s.history.len() > 0 { 7u64 } else { 0u64 })
+                        let used = 2 + std.text.str_width(count_label) + 1 + 11 + 1 + 11 + 1 + 6 + 1 + 8 + (if s.history.len() > 0 { 7u64 } else { 0u64 })
                         if width.to_u64() >= used + std.text.str_width(tail) + 3 {
                             v.spacer(.Fill, .fixed(1))
                             v.text(tail, foreground: th.quiet.foreground)
@@ -1172,8 +1193,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         draw_drag_label(s, mut v, width, rows)
         draw_ask(s, mut v)
         if s.deleting.len() > 0 {
-            let ok_label = if s.delete_force { "Force delete" } else { "Delete" }
-            tui.kit.confirm_dialog(mut v, "delete", delete_title(s), delete_prompt(s), .DeleteYes, .DeleteNo, ok_label: ok_label)
+            draw_delete_dialog(s, mut v)
         }
         if s.clash.src.len() > 0 {
             let name = terminal.sanitize(folder_name(s.clash.src, ""))
@@ -1202,6 +1222,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         if s.pin_menu { draw_pin_menu(s, mut v) }
         if s.pin_manage { draw_pin_manage(s, mut v) }
         if s.pin_editor { draw_pin_editor(mut s, mut v) }
+        if s.moving.open { draw_move_dialog(mut s, mut v) }
     }
 }
 
@@ -1380,6 +1401,10 @@ fn press_key(msg: Msg) -> str {
         .DeleteNo => "delete-no",
         .CopyNames => "copy-name",
         .CopyPaths => "copy-path",
+        .NewFolder => "new-folder",
+        .OpenMove => "move",
+        .MoveConfirm => "move-ok",
+        .MoveCancel => "move-cancel",
         .TerminalHere => "term-here",
         .TerminalMenuClose => "",
         .TerminalRight => "term-right",
@@ -1443,12 +1468,19 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         else if msg is .DeleteNo { clear_delete(mut s) }
         return .Redraw
     }
+    if s.moving.open {
+        if msg is .MoveConfirm { confirm_move(mut s) }
+        else if msg is .MoveCancel { close_move(mut s) }
+        return .Redraw
+    }
     // Clicking another control abandons the edit.
     if s.renaming.path.len() > 0 { end_rename(mut s) }
     match move msg {
-        .DeleteYes | .DeleteNo => .None,
+        .DeleteYes | .DeleteNo | .MoveConfirm | .MoveCancel => .None,
         .CopyNames => { copy_chosen(mut s, false); .Redraw },
         .CopyPaths => { copy_chosen(mut s, true); .Redraw },
+        .NewFolder => { start_new_folder(mut s); .Redraw },
+        .OpenMove => { open_move(mut s); .Redraw },
         .TerminalHere => {
             if on_remote(s) || s.token.len() == 0 {
                 terminal_here(mut s, false)
@@ -1635,8 +1667,19 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
 
 fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
     if s.deleting.len() > 0 {
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { clear_delete(mut s) }
-        return .Redraw
+        return delete_dialog_key(mut s, ev)
+    }
+    if s.moving.open {
+        if ev is .Paste { span } {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end > rx.len() { return .None }
+            let text = std.text.from_utf8_lossy(rx[start..end])
+            let _ = clear_selected_input(mut s.moving.input, mut s.moving.selected)
+            if s.moving.input.paste(text.trim()) { s.moving.problem = "" }
+            return .Redraw
+        }
+        return move_key(mut s, ev)
     }
     if s.pin_editor {
         if ev is .Paste { span } {
@@ -1668,6 +1711,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
         let text = std.text.from_utf8_lossy(rx[start..end])
         if !on_wire(mut s, text) {
             if s.renaming.path.len() == 0 { return .None }
+            let _ = clear_selected_input(mut s.renaming.input, mut s.renaming.selected)
             if s.renaming.input.paste(text.trim()) { s.renaming.problem = "" }
             return .Redraw
         }
@@ -1766,20 +1810,34 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 6, 0), ev) { return on_msg(mut s, .CopyNames) }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 7, 0), ev) { return on_msg(mut s, .CopyPaths) }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 8, 0), ev) { return on_msg(mut s, .TerminalRight) }
+    if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .NewFolder)
+    }
+    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .OpenMove)
+    }
     if tui.matches_chord(tui.chord(terminal.KEY_F1 + 10, 0), ev) || (s.search.text().len() == 0 &&
         (tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('z', terminal.MOD_SUPER), ev))) {
         if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
         return on_msg(mut s, .UndoFiles)
     }
-    // The key labelled Delete on a Mac sends Backspace without Fn.
-    let backspace = tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev)
-    if s.search.text().len() == 0 && (backspace || tui.matches_chord(tui.chord(terminal.KEY_DELETE, 0), ev)) {
-        if backspace && std.os.target_os() != 1u8 {
-            go_up(mut s)
-            return .Redraw
-        }
+    // On Mac, the key labelled Delete without Fn sends Backspace, same as an external Backspace key.
+    let is_mac = std.os.target_os() == 1u8
+    let cmd_delete = tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, terminal.MOD_SUPER), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_DELETE, terminal.MOD_SUPER), ev)
+    let ctrl_delete = tui.matches_chord(tui.chord(terminal.KEY_DELETE, terminal.MOD_CTRL), ev)
+    if (is_mac && cmd_delete) || (!is_mac && ctrl_delete) {
         if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
         return on_msg(mut s, .DeleteFiles)
+    }
+    let delete = tui.matches_chord(tui.chord(terminal.KEY_DELETE, 0), ev)
+    if s.search.text().len() == 0 && delete {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        let hint = if is_mac { "Use Cmd+Delete to delete" } else { "Use Ctrl+Delete to delete" }
+        say(mut s, hint, false)
+        return .Redraw
     }
     if !on_remote(s) && tui.matches_chord(tui.chord(terminal.KEY_F1 + 2, 0), ev) { return on_msg(mut s, .ToggleContent) }
     if s.search.text().len() > 0 {
@@ -1811,6 +1869,10 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         open_selected(mut s)
         return if s.pending is .Open { .. } { .Quit } else { .Redraw }
     }
+    if is_go_here_key(ev, s.cmd_rename) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return leave_view(mut s, true)
+    }
     if is_rename_key(ev, s.cmd_rename) {
         start_rename(mut s)
         return .Redraw
@@ -1824,7 +1886,16 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) {
-        browse_left(mut s)
+        if s.search.text().len() > 0 {
+            if key_event(ev) is .Some(key) {
+                let before = s.search.caret()
+                let _ = s.search.handle_key(key)
+                if s.search.caret() != before { return .Redraw }
+            }
+            return .None
+        }
+        let allow_up = !(ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT)
+        browse_left(mut s, allow_up)
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
@@ -1856,7 +1927,6 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     }
     if s.search.text().len() == 0 {
         if tui.matches_chord(tui.chord('q', 0), ev) { return leave_view(mut s, false) }
-        if tui.matches_chord(tui.chord('g', 0), ev) { return leave_view(mut s, true) }
         if tui.matches_chord(tui.chord('.', 0), ev) {
             s.show_hidden = !s.show_hidden
             apply_view(mut s)

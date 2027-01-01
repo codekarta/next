@@ -60,19 +60,53 @@ test "platform delete keys prompt and undo can retry after a name conflict" {
             send(mut s, press('a'))
             send(mut s, press(terminal.KEY_BACKSPACE))
             assert s.search.text() == "" && s.deleting.len() == 0 && s.dir == dir
+            // Extra Backspace on an empty search stays in the current folder.
             send(mut s, press(terminal.KEY_BACKSPACE))
-            if std.os.target_os() == 1u8 {
-                assert s.dir == dir && s.deleting == [a.clone()] && path_taken(a)
-                send(mut s, press(terminal.KEY_ESCAPE))
-                assert s.deleting.len() == 0 && path_taken(a)
-                send(mut s, press(terminal.KEY_LEFT))
-            }
+            assert s.dir == dir && s.deleting.len() == 0
+            send(mut s, press(terminal.KEY_LEFT))
             assert s.dir == root && s.deleting.len() == 0
             send(mut s, press(terminal.KEY_ENTER))
             send(mut s, press(terminal.KEY_F1 + 9))
             assert s.dir == dir && s.deleting.len() == 0
-            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            // Plain forward Delete does not delete and shows a hint instead.
             send(mut s, press(terminal.KEY_DELETE))
+            assert s.deleting.len() == 0 && path_taken(a)
+            assert s.notice == (if std.os.target_os() == 1u8 { "Use Cmd+Delete to delete" } else { "Use Ctrl+Delete to delete" })
+            s.notice = ""
+            if std.os.target_os() == 1u8 {
+                // Cmd+Fn+Delete also opens the delete confirmation dialog on macOS.
+                send(mut s, chord_ev(terminal.KEY_DELETE, terminal.MOD_SUPER))
+                assert s.deleting == [a.clone()] && path_taken(a)
+                send(mut s, press(terminal.KEY_ESCAPE))
+                assert s.deleting.len() == 0
+                // Bridge messages from Next respect search/rename focus and delete when idle.
+                s.token = "abcd"
+                s.cmd_rename = true
+                assert on_wire(mut s, "abcd;delete-back")
+                assert s.deleting == [a.clone()] && path_taken(a)
+                send(mut s, press(terminal.KEY_ESCAPE))
+                assert on_wire(mut s, "abcd;delete")
+                assert s.deleting == [a.clone()] && path_taken(a)
+                send(mut s, press(terminal.KEY_ESCAPE))
+                // While searching, Cmd+Delete opens delete confirmation and keeps the search text.
+                send(mut s, press('a'))
+                assert on_wire(mut s, "abcd;delete-back")
+                assert s.deleting == [a.clone()] && s.search.text() == "a"
+                send(mut s, press('c'))
+                assert s.deleting.len() == 0 && s.search.text() == "a"
+                send(mut s, press(terminal.KEY_BACKSPACE))
+                assert s.search.text() == "" && s.deleting.len() == 0
+            }
+            // Direct delete chord also works while searching without clearing search.
+            send(mut s, press('a'))
+            send(mut s, delete_key())
+            assert s.deleting == [a.clone()] && s.search.text() == "a"
+            send(mut s, press('c'))
+            assert s.deleting.len() == 0 && s.search.text() == "a"
+            send(mut s, press(terminal.KEY_BACKSPACE))
+            assert s.search.text() == "" && s.deleting.len() == 0
+            send(mut s, chord_ev(terminal.KEY_DOWN, terminal.MOD_SHIFT))
+            send(mut s, delete_key())
             assert s.deleting.len() == 2 && path_taken(a)
             let _ = on_msg(mut s, .DeleteYes)
             assert !path_taken(a) && !path_taken(b) && s.history.len() == 1
