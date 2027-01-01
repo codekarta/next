@@ -30,7 +30,13 @@ fn expand_folder(mut s: State, move path: str, move children: Vec<Entry>) {
 fn browse_right(mut s: State) needs { std.sys.Fs } {
     let .Some(item) = selected_entry(s) else { return }
     if !item.is_dir {
-        if peek_shown(s) { s.peek.focused = true }
+        if peek_shown(s) {
+            if s.peek.focused && s.peek.kind is .Table {
+                pan_peek(mut s, true)
+            } else {
+                s.peek.focused = true
+            }
+        }
         else if s.peek.loader.len() == 0 { say(mut s, "Preview unavailable", true) }
         else { toggle_peek(mut s) }
         return
@@ -64,7 +70,14 @@ fn collapse_folder(mut s: State, path: str) {
 }
 
 fn browse_left(mut s: State, allow_up: bool) needs { std.sys.Fs } {
-    if peek_shown(s) { close_peek(mut s); return }
+    if peek_shown(s) {
+        if s.peek.focused && s.peek.kind is .Table {
+            pan_peek(mut s, false)
+            return
+        }
+        close_peek(mut s)
+        return
+    }
     if s.search.text().len() == 0 && selected_entry(s) is .Some(item) {
         if s.branches.contains(item.path) {
             s.anchor = .None

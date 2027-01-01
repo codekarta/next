@@ -164,7 +164,12 @@ test "clicking opens on release and dragging moves or copies" {
             assert s.clash.src.len() > 0
             app.draw { mut v => draw(mut s, mut v) }
             assert app.contains("Keep both")
+            // Cancel is focused by default, so Enter cancels; K confirms Keep both.
             send(mut s, press(terminal.KEY_ENTER))
+            assert s.clash.src.len() == 0 && std.sys.Fs.exists(std.path.join(root, "one.txt"))?
+            drag_to(mut s, 7, 6, 0)
+            assert s.clash.src.len() > 0
+            send(mut s, press('k'))
             assert std.sys.Fs.exists(std.path.join(box, "one 2.txt"))?
             assert !std.sys.Fs.exists(std.path.join(root, "one.txt"))?
 
@@ -218,9 +223,12 @@ test "a drop from another split lands in this folder" {
             let _ = wire(mut src, "aa;away")
             assert src.drag.away
 
-            // A paste without this view's token is ignored.
-            assert wire(mut dst, "cc;drop;10;move;${hex}") is .None
+            // A paste without this view's token is not treated as a wire drop.
+            let _ = wire(mut dst, "cc;drop;10;move;${hex}")
             assert std.sys.Fs.exists(f)?
+            assert dst.visible.len() == 0
+            dst.search.clear()
+            apply_view(mut dst)
 
             let _ = wire(mut dst, "bb;over;10;move;${hex}")
             app.draw { mut v => draw(mut dst, mut v) }

@@ -66,8 +66,11 @@ test "platform delete keys prompt and undo can retry after a name conflict" {
             send(mut s, press(terminal.KEY_LEFT))
             assert s.dir == root && s.deleting.len() == 0
             send(mut s, press(terminal.KEY_ENTER))
+            // F10 opens the Actions palette; Esc closes it without deleting or leaving.
             send(mut s, press(terminal.KEY_F1 + 9))
-            assert s.dir == dir && s.deleting.len() == 0
+            assert s.palette_open && s.dir == dir && s.deleting.len() == 0
+            send(mut s, press(terminal.KEY_ESCAPE))
+            assert !s.palette_open && s.dir == dir && s.deleting.len() == 0
             // Plain forward Delete does not delete and shows a hint instead.
             send(mut s, press(terminal.KEY_DELETE))
             assert s.deleting.len() == 0 && path_taken(a)

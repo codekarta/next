@@ -7,10 +7,17 @@ pub enum Msg {
     DeleteNo,
     CopyNames,
     CopyPaths,
+    SelectAll,
+    ClearSelection,
     NewFolder,
     OpenMove,
+    OpenCopy,
+    MoveToggleMode,
     MoveConfirm,
     MoveCancel,
+    PaletteOpen,
+    PaletteClose,
+    PaletteRun { act: str },
     TerminalHere,
     TerminalMenuClose,
     TerminalRight,
@@ -22,6 +29,8 @@ pub enum Msg {
     ClosePane,
     CancelClash,
     Sort { col: u64 },
+    SortCycle,
+    SortFlip,
     FilterAll,
     FilterContent,
     ToggleContent,
@@ -44,6 +53,7 @@ pub enum Msg {
     PinRemove { id: u64 },
     PinMove { id: u64, up: bool },
     PinFocus { extensions: bool },
+    PinEditorFocus { idx: u8 },
     PinSave,
     PinCancel,
     ToggleHidden,
@@ -53,6 +63,9 @@ pub enum Msg {
     ConfirmOpen,
     CancelOpen,
     Quit,
+    TogglePeek,
+    TogglePeekFocus,
+    ResetSplit,
     PeekPrev,
     PeekNext,
     ClosePeek,
@@ -124,7 +137,9 @@ pub struct State {
     pub notice: str = "",
     pub notice_bad: bool = false,
     pub confirm_external: bool = false,
+    pub confirm_focus_ok: bool = false,
     pub width: u64 = 0,
+    pub height: u64 = 24,
     pub now: u64 = 0,
     pub peek: Peek = Peek {},
     pub click_path: str = "",
@@ -138,16 +153,28 @@ pub struct State {
     /// Selected pinned extension filter, or 0 for a built-in filter.
     pub pin_filter: u64 = 0,
     pub pin_menu: bool = false,
+    pub pin_menu_idx: u64 = 0,
     pub term_menu: bool = false,
+    pub term_menu_idx: u64 = 0,
     pub pin_manage: bool = false,
+    pub pin_manage_idx: u64 = 0,
+    pub pin_manage_scroll: u64 = 0,
     pub pin_editor: bool = false,
     pub pin_edit_id: u64 = 0,
     pub pin_edit_filter: bool = true,
     pub pin_ext_focus: bool = false,
+    /// 0 = name, 1 = extensions (filter only), 2 = cancel, 3 = save.
+    pub pin_editor_focus: u8 = 0,
+    pub pin_name_sel: bool = false,
+    pub pin_ext_sel: bool = false,
     pub pin_problem: str = "",
     pub pin_name: tui.TextInputState,
     pub pin_exts: tui.TextInputState,
     pub pin_path: str = "",
+    pub palette_open: bool = false,
+    pub palette_idx: u64 = 0,
+    pub palette_scroll: u64 = 0,
+    pub palette_query: tui.TextInputState,
     /// Key of the Files control currently held down, or empty.
     pub pressed: str = "",
 }
@@ -177,6 +204,7 @@ pub fn State.blank(move dir: str, move home: str) -> State {
         view_rows: 12,
         pin_name: tui.TextInputState.single_line(),
         pin_exts: tui.TextInputState.single_line(),
+        palette_query: tui.TextInputState.single_line(),
     }
 }
 
@@ -363,6 +391,7 @@ fn clear_confirm(mut s: State) {
     s.confirm_path = ""
     s.confirm_name = ""
     s.confirm_external = false
+    s.confirm_focus_ok = false
 }
 
 pub fn open_selected(mut s: State) needs { std.sys.Fs } {
@@ -465,13 +494,21 @@ fn go_here_hint(cmd: bool) -> str {
 
 /// Drops the less needed hints in narrow splits so the rest stay readable.
 /// `peek_key` is empty when the side preview cannot be shown.
-fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: str) -> Vec<tui.kit.KeyHint> {
+fn browse_hints(width: u16, ext: u8, peeking: bool, peek_focused: bool, is_table: bool, cmd_rename: bool, peek_key: str) -> Vec<tui.kit.KeyHint> {
     let hints: Vec<tui.kit.KeyHint> = []
     if peeking {
+        if peek_focused {
+            if is_table { hints.push(tui.kit.KeyHint { key: "←→", label: "pan" }) }
+            hints.push(tui.kit.KeyHint { key: "↑↓/pgdn", label: "scroll" })
+            hints.push(tui.kit.KeyHint { key: "g/G", label: "ends" })
+            hints.push(tui.kit.KeyHint { key: "=", label: "reset" })
+            hints.push(tui.kit.KeyHint { key: "esc", label: "list" })
+            return hints
+        }
         hints.push(tui.kit.KeyHint { key: "↵", label: "open" })
         hints.push(tui.kit.KeyHint { key: external_hint(ext), label: "open in app" })
         hints.push(tui.kit.KeyHint { key: "pgup/pgdn", label: "scroll" })
-        hints.push(tui.kit.KeyHint { key: "drag │", label: "resize" })
+        hints.push(tui.kit.KeyHint { key: "shift+←→", label: "resize" })
         let close = if width >= 104 { "${peek_key}/esc" } else { "esc" }
         hints.push(tui.kit.KeyHint { key: close, label: "close preview" })
         return hints
@@ -479,8 +516,8 @@ fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: 
     let can_peek = peek_key.len() > 0
     // The preview hint takes the place of less needed ones until there is room for all.
     let roomy = !can_peek || width >= 136
-    if width >= 52 && roomy { hints.push(tui.kit.KeyHint { key: "type", label: "search" }) }
-    if width >= 80 && ext == 0 && roomy { hints.push(tui.kit.KeyHint { key: "↑↓", label: "move" }) }
+    if width >= 96 && roomy { hints.push(tui.kit.KeyHint { key: "type", label: "search" }) }
+    if width >= 96 && ext == 0 && roomy { hints.push(tui.kit.KeyHint { key: "↑↓", label: "move" }) }
     hints.push(tui.kit.KeyHint { key: "↵", label: "open" })
     if width >= 30 { hints.push(tui.kit.KeyHint { key: go_here_hint(cmd_rename), label: "cd here" }) }
     if width >= 30 { hints.push(tui.kit.KeyHint { key: "esc", label: "close" }) }
@@ -489,7 +526,7 @@ fn browse_hints(width: u16, ext: u8, peeking: bool, cmd_rename: bool, peek_key: 
     if ext != 0 && width >= 70 && (!can_peek || width >= 122) { hints.push(tui.kit.KeyHint { key: external_hint(ext), label: "open in app" }) }
     hints.push(tui.kit.KeyHint { key: "⇧↑↓", label: "select" })
     if width >= 64 { hints.push(tui.kit.KeyHint { key: rename_hint(cmd_rename), label: "rename" }) }
-    if width >= (if can_peek { 150u16 } else if ext != 0 { 110u16 } else { 92u16 }) { hints.push(tui.kit.KeyHint { key: "wheel", label: "scroll" }) }
+    if width >= (if can_peek { 150u16 } else if ext != 0 { 112u16 } else { 96u16 }) { hints.push(tui.kit.KeyHint { key: "F10/^L", label: "actions" }) }
     hints
 }
 
@@ -824,6 +861,9 @@ fn begin_new_filter(mut s: State) {
     s.pin_edit_id = 0
     s.pin_edit_filter = true
     s.pin_ext_focus = false
+    s.pin_editor_focus = 0
+    s.pin_name_sel = false
+    s.pin_ext_sel = false
     s.pin_name.clear()
     s.pin_exts.clear()
 }
@@ -836,6 +876,9 @@ fn begin_edit_pin(mut s: State, id: u64) {
     s.pin_edit_id = id
     s.pin_edit_filter = !pin.is_folder()
     s.pin_ext_focus = false
+    s.pin_editor_focus = 0
+    s.pin_name_sel = false
+    s.pin_ext_sel = false
     s.pin_name.set_text(pin.label)
     s.pin_exts.set_text(extensions_text(pin.extensions))
 }
@@ -928,8 +971,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
     let chrome = 8u16
     let rows = v.height()
     let width = v.width()
+    s.height = rows.to_u64()
     s.view_rows = if rows > chrome { (rows - chrome).to_u64() } else { 1 }
-    if s.term_menu && (on_remote(s) || s.token.len() == 0 || width < 96) { s.term_menu = false }
+    if s.term_menu && (on_remote(s) || s.token.len() == 0) { s.term_menu = false }
     s.table.clamp(s.visible.len(), s.view_rows)
     size_peek(mut s, width.to_u64())
     let th = v.theme()
@@ -1187,7 +1231,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
                 ])
             } else {
                 let peek_key = if peek_fits(s) { peek_hint(s.cmd_rename, s.search.text().len() > 0) } else { "" }
-                draw_browse_hints(mut v, browse_hints(width, s.ext_mod, peek_shown(s), s.cmd_rename, peek_key), s.dir != s.start_dir)
+                draw_browse_hints(mut v, browse_hints(width, s.ext_mod, peek_shown(s), s.peek.focused, s.peek.kind is .Table, s.cmd_rename, peek_key), s.dir != s.start_dir)
             }
         }
         draw_drag_label(s, mut v, width, rows)
@@ -1198,31 +1242,43 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         if s.clash.src.len() > 0 {
             let name = terminal.sanitize(folder_name(s.clash.src, ""))
             let dir = terminal.sanitize(folder_name(s.clash.dir, s.home))
-            tui.kit.confirm_dialog(
+            draw_choice_dialog(
                 mut v,
                 "clash",
                 "Name already taken",
                 "${dir} already has an item named ${name}. Keep both by numbering the new one?",
+                "K keeps both · C/Esc/^C cancels · Tab/←→ switches",
+                "", "K", "eep both",
+                false,
+                s.confirm_focus_ok,
                 .KeepBoth,
                 .CancelClash,
-                ok_label: "Keep both",
+                "keep-both",
+                "cancel-clash",
             )
         }
         if s.confirm_path.len() > 0 {
-            tui.kit.confirm_dialog(
+            draw_choice_dialog(
                 mut v,
                 "exec",
                 if s.confirm_external { "Open in external app?" } else { "Open executable?" },
                 if s.confirm_external { "Open ${terminal.sanitize(s.confirm_name)}? Opening this file outside the terminal may run it." } else { "Open ${s.confirm_name}? This file is executable." },
+                "O opens · C/Esc/^C cancels · Tab/←→ switches",
+                "", "O", "pen",
+                true,
+                s.confirm_focus_ok,
                 .ConfirmOpen,
                 .CancelOpen,
+                "confirm-open",
+                "cancel-open",
             )
         }
         if s.term_menu { draw_term_menu(s, mut v) }
         if s.pin_menu { draw_pin_menu(s, mut v) }
-        if s.pin_manage { draw_pin_manage(s, mut v) }
+        if s.pin_manage { draw_pin_manage(mut s, mut v) }
         if s.pin_editor { draw_pin_editor(mut s, mut v) }
         if s.moving.open { draw_move_dialog(mut s, mut v) }
+        if s.palette_open { draw_palette(mut s, mut v) }
     }
 }
 
@@ -1244,11 +1300,12 @@ fn draw_term_menu(s: State, mut v: tui.View<Msg>) {
     let nerd = s.icons is .Nerd
     let right = if nerd { std.text.from_scalar(0xF0BCC) } else { "◫" }
     let down = if nerd { std.text.from_scalar(0xF0BCB) } else { "⊟" }
+    let ox: i16 = if v.width() >= 96 { term_menu_offset(s.icons) } else { 1 }
     let o = tui.Overlay {
-        width: .fixed(22),
+        width: .fixed(26),
         height: .Hug,
         anchor: .TopRight,
-        offset_x: term_menu_offset(s.icons),
+        offset_x: ox,
         offset_y: 1,
         background: th.overlay,
         border: .Rounded,
@@ -1259,60 +1316,277 @@ fn draw_term_menu(s: State, mut v: tui.View<Msg>) {
         trap_focus: true,
     }
     v.overlay("term-menu", o) { mut v =>
-        menu_button(mut v, s, "term-right", "${right} Open on right", .TerminalRight, .Fill)
-        menu_button(mut v, s, "term-down", "${down} Open on bottom", .TerminalDown, .Fill)
+        dlg_row(mut v, "term-right", "${right} Open on right", "R", s.term_menu_idx == 0, .TerminalRight)
+        dlg_row(mut v, "term-down", "${down} Open on bottom", "D", s.term_menu_idx == 1, .TerminalDown)
+        v.text("↑↓ move · ↵ open · Esc", width: .Fill, foreground: th.quiet.foreground)
     }
     v.on_backdrop_click(.TerminalMenuClose)
 }
 
+fn term_menu_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        s.term_menu = false
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) || tui.matches_chord(tui.chord('R', 0), ev) {
+        return on_msg(mut s, .TerminalRight)
+    }
+    if tui.matches_chord(tui.chord('d', 0), ev) || tui.matches_chord(tui.chord('D', 0), ev)
+        || tui.matches_chord(tui.chord('b', 0), ev) || tui.matches_chord(tui.chord('B', 0), ev) {
+        return on_msg(mut s, .TerminalDown)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev)
+        || tui.matches_chord(tui.chord('j', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.term_menu_idx = step_menu_idx(s.term_menu_idx, 2, true)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev)
+        || tui.matches_chord(tui.chord('k', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        s.term_menu_idx = step_menu_idx(s.term_menu_idx, 2, false)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) { s.term_menu_idx = 0; return .Redraw }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { s.term_menu_idx = 1; return .Redraw }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord(' ', 0), ev) {
+        return if s.term_menu_idx == 0 { on_msg(mut s, .TerminalRight) } else { on_msg(mut s, .TerminalDown) }
+    }
+    .Redraw
+}
+
 fn draw_pin_menu(s: State, mut v: tui.View<Msg>) {
     let th = v.theme()
-    tui.kit.modal(mut v, "pin-menu", "Pins", tui.Overlay { width: .fixed(48), height: .Hug }) { mut v =>
+    tui.kit.modal(mut v, "pin-menu", "Pins", tui.Overlay { width: .fixed(50), height: .Hug }) { mut v =>
         if current_folder_pin(s) is .Some(id) {
-            menu_button(mut v, s, "pin-folder", "Unpin this folder", .PinRemove { id }, .Fill)
+            dlg_row(mut v, "pin-folder", "Unpin this folder", "P", s.pin_menu_idx == 0, .PinRemove { id })
         } else {
-            menu_button(mut v, s, "pin-folder", "Pin current folder", .PinAddFolder, .Fill)
+            dlg_row(mut v, "pin-folder", "Pin current folder", "P", s.pin_menu_idx == 0, .PinAddFolder)
         }
-        menu_button(mut v, s, "pin-filter", "New filter…", .PinNewFilter, .Fill)
-        menu_button(mut v, s, "pin-manage", "Manage pins…", .PinManage, .Fill)
-        v.text("Click × on a pin to remove it. Use + to pin this folder or a file extension filter.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
-        menu_button(mut v, s, "pin-close", "Close", .PinClose, .Fill)
+        dlg_row(mut v, "pin-filter", "New filter…", "N", s.pin_menu_idx == 1, .PinNewFilter)
+        dlg_row(mut v, "pin-manage", "Manage pins…", "M", s.pin_menu_idx == 2, .PinManage)
+        v.text("↑↓/Enter selects · Ctrl+B opens Pins · Esc/^C closes · or click × on a pin.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        dlg_row(mut v, "pin-close", "Close", "Esc", s.pin_menu_idx == 3, .PinClose)
     }
 }
 
-fn draw_pin_manage(s: State, mut v: tui.View<Msg>) {
+fn pin_menu_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord('b', terminal.MOD_CTRL), ev) {
+        close_pin_overlays(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('p', 0), ev) || tui.matches_chord(tui.chord('P', 0), ev) {
+        if current_folder_pin(s) is .Some(id) { return on_msg(mut s, .PinRemove { id }) }
+        return on_msg(mut s, .PinAddFolder)
+    }
+    if tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('N', 0), ev) {
+        return on_msg(mut s, .PinNewFilter)
+    }
+    if tui.matches_chord(tui.chord('m', 0), ev) || tui.matches_chord(tui.chord('M', 0), ev) {
+        return on_msg(mut s, .PinManage)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev)
+        || tui.matches_chord(tui.chord('j', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.pin_menu_idx = step_menu_idx(s.pin_menu_idx, 4, true)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev)
+        || tui.matches_chord(tui.chord('k', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        s.pin_menu_idx = step_menu_idx(s.pin_menu_idx, 4, false)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) { s.pin_menu_idx = 0; return .Redraw }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { s.pin_menu_idx = 3; return .Redraw }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord(' ', 0), ev) {
+        match s.pin_menu_idx {
+            0 => if current_folder_pin(s) is .Some(id) { return on_msg(mut s, .PinRemove { id }) } else { return on_msg(mut s, .PinAddFolder) },
+            1 => return on_msg(mut s, .PinNewFilter),
+            2 => return on_msg(mut s, .PinManage),
+            _ => { close_pin_overlays(mut s); return .Redraw },
+        }
+    }
+    .Redraw
+}
+
+fn pin_manage_rows(vh: u64) -> u64 {
+    if vh > 10 { std.num.min(vh - 10, 12) } else { 3 }
+}
+
+fn draw_pin_manage(mut s: State, mut v: tui.View<Msg>) {
     let th = v.theme()
-    tui.kit.modal(mut v, "pin-manager", "Pinned shortcuts", tui.Overlay { width: .fixed(68), height: .Hug }) { mut v =>
-        if s.pins.len() == 0 {
-            v.text("No pins yet. Add the current folder or a filter from +.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    let pin_count = s.pins.len()
+    let total_items = pin_count + 3
+    if s.pin_manage_idx >= total_items { s.pin_manage_idx = total_items - 1 }
+    let view_h = pin_manage_rows(v.height().to_u64())
+    if s.pin_manage_idx < pin_count {
+        keep_row_visible(s.pin_manage_idx, mut s.pin_manage_scroll, pin_count, view_h)
+    }
+    let vw = v.width()
+    let mw: u16 = if vw > 72 { 68 } else if vw > 24 { vw - 4 } else { vw }
+    tui.kit.modal(mut v, "pin-manager", "Pinned shortcuts", tui.Overlay { width: .fixed(mw), height: .Hug }) { mut v =>
+        if pin_count == 0 {
+            v.text("No pins yet. Add the current folder or a filter below.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
         } else {
-            for pin in s.pins {
-                let label = pin_display(s, pin)
-                let detail = if pin.is_folder() {
-                    display_path(pin.folder, s.home)
-                } else {
-                    extensions_text(pin.extensions)
-                }
-                v.row_keyed("pinrow${pin.id}", width: .Fill, gap: 1) { mut v =>
-                    draw_icon(mut v, icon_for_pin(pin), s.icons)
-                    menu_button(mut v, s, "pinopen${pin.id}", ui.tokens.fit(label, 16, .Right), .PinOpen { id: pin.id }, .fixed(20))
-                    v.text(ui.tokens.fit(terminal.sanitize(detail), 22, .Right), width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
-                    menu_button(mut v, s, "pinup${pin.id}", "↑", .PinMove { id: pin.id, up: true }, .fixed(4))
-                    menu_button(mut v, s, "pindown${pin.id}", "↓", .PinMove { id: pin.id, up: false }, .fixed(4))
-                    menu_button(mut v, s, "pinedit${pin.id}", "Rename", .PinEdit { id: pin.id }, .fixed(9))
-                    menu_button(mut v, s, "pinrm${pin.id}", "Remove", .PinRemove { id: pin.id }, .fixed(9))
+            let shown_h = std.num.min(pin_count, view_h).to_u16()
+            v.scroll("pin-list", width: .Fill, height: .fixed(shown_h), offset_y: s.pin_manage_scroll.to_u32()) { mut v =>
+                for i in 0..pin_count {
+                    let pin = s.pins[i]
+                    let active = s.pin_manage_idx == i
+                    let label = pin_display(s, pin)
+                    let detail = if pin.is_folder() {
+                        display_path(pin.folder, s.home)
+                    } else {
+                        extensions_text(pin.extensions)
+                    }
+                    let row_bg = if active { th.selected } else { ui.tokens.PackedColor.default() }
+                    let act_bg = if active { th.overlay } else { th.raised }
+                    v.row_keyed("pinrow${pin.id}", width: .Fill, height: .fixed(1), gap: 1, background: row_bg) { mut v =>
+                        draw_icon(mut v, icon_for_pin(pin), s.icons)
+                        dlg_button(mut v, "pinopen${pin.id}", ui.tokens.fit(label, 16, .Right), "", "", th.text.foreground, row_bg, th.raised, active, .PinOpen { id: pin.id })
+                        v.text(ui.tokens.fit(terminal.sanitize(detail), 22, .Right), width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                        dlg_button(mut v, "pinup${pin.id}", "↑", "", "", th.text.foreground, act_bg, th.selected, false, .PinMove { id: pin.id, up: true })
+                        dlg_button(mut v, "pindown${pin.id}", "↓", "", "", th.text.foreground, act_bg, th.selected, false, .PinMove { id: pin.id, up: false })
+                        dlg_button(mut v, "pinedit${pin.id}", "Rename", "", "", th.text.foreground, act_bg, th.selected, false, .PinEdit { id: pin.id })
+                        dlg_button(mut v, "pinrm${pin.id}", "Remove", "", "", th.danger.foreground, act_bg, th.selected, false, .PinRemove { id: pin.id })
+                    }
                 }
             }
         }
         v.row_keyed("pin-manage-actions", width: .Fill, gap: 1) { mut v =>
+            let folder_active = s.pin_manage_idx == pin_count
+            let filter_active = s.pin_manage_idx == pin_count + 1
+            let f_bg = if folder_active { th.selected } else { th.raised }
+            let n_bg = if filter_active { th.selected } else { th.raised }
             if current_folder_pin(s) is .Some(id) {
-                menu_button(mut v, s, "pin-manage-folder", "Unpin this folder", .PinRemove { id }, .Fill)
+                dlg_button(mut v, "pin-manage-folder", "Unpin this folder", "", "", th.text.foreground, f_bg, th.selected, folder_active, .PinRemove { id })
             } else {
-                menu_button(mut v, s, "pin-manage-folder", "Pin current folder", .PinAddFolder, .Fill)
+                dlg_button(mut v, "pin-manage-folder", "Pin current folder", "", "", th.text.foreground, f_bg, th.selected, folder_active, .PinAddFolder)
             }
-            menu_button(mut v, s, "pin-manage-filter", "New filter…", .PinNewFilter, .Fill)
+            dlg_button(mut v, "pin-manage-filter", "New filter…", "", "", th.text.foreground, n_bg, th.selected, filter_active, .PinNewFilter)
+            v.spacer(.Fill, .fixed(1))
+            let close_active = s.pin_manage_idx == pin_count + 2
+            let c_bg = if close_active { th.selected } else { th.raised }
+            dlg_button(mut v, "pin-manage-close", "Close", "", "", th.text.foreground, c_bg, th.selected, close_active, .PinManageClose)
         }
-        menu_button(mut v, s, "pin-manage-close", "Close", .PinManageClose, .Fill)
+        v.text("↑↓ move · ↵ open · e rename · d remove · J/K reorder · Esc/^C close", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+}
+
+fn pin_manage_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        close_pin_overlays(mut s)
+        return .Redraw
+    }
+    let pin_count = s.pins.len()
+    let total = pin_count + 3
+    let view_h = pin_manage_rows(s.height)
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, terminal.MOD_SHIFT), ev)
+        || tui.matches_chord(tui.chord('J', 0), ev)
+        || tui.matches_chord(tui.chord(']', 0), ev) {
+        if s.pin_manage_idx + 1 < pin_count {
+            let id = s.pins[s.pin_manage_idx].id
+            move_pin(mut s, id, false)
+            s.pin_manage_idx += 1
+            keep_row_visible(s.pin_manage_idx, mut s.pin_manage_scroll, pin_count, view_h)
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, terminal.MOD_SHIFT), ev)
+        || tui.matches_chord(tui.chord('K', 0), ev)
+        || tui.matches_chord(tui.chord('[', 0), ev) {
+        if s.pin_manage_idx > 0 && s.pin_manage_idx < pin_count {
+            let id = s.pins[s.pin_manage_idx].id
+            move_pin(mut s, id, true)
+            s.pin_manage_idx -= 1
+            keep_row_visible(s.pin_manage_idx, mut s.pin_manage_scroll, pin_count, view_h)
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev)
+        || tui.matches_chord(tui.chord('j', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.pin_manage_idx = step_menu_idx(s.pin_manage_idx, total, true)
+        if s.pin_manage_idx < pin_count { keep_row_visible(s.pin_manage_idx, mut s.pin_manage_scroll, pin_count, view_h) }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev)
+        || tui.matches_chord(tui.chord('k', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        s.pin_manage_idx = step_menu_idx(s.pin_manage_idx, total, false)
+        if s.pin_manage_idx < pin_count { keep_row_visible(s.pin_manage_idx, mut s.pin_manage_scroll, pin_count, view_h) }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) {
+        s.pin_manage_idx = 0
+        s.pin_manage_scroll = 0
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) {
+        s.pin_manage_idx = total - 1
+        return .Redraw
+    }
+    if s.pin_manage_idx < pin_count {
+        let id = s.pins[s.pin_manage_idx].id
+        if tui.matches_chord(tui.chord('e', 0), ev) || tui.matches_chord(tui.chord('E', 0), ev) {
+            begin_edit_pin(mut s, id)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('d', 0), ev) || tui.matches_chord(tui.chord('D', 0), ev)
+            || tui.matches_chord(tui.chord('r', 0), ev) || tui.matches_chord(tui.chord('R', 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_DELETE, 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) {
+            remove_pin(mut s, id)
+            let next_total = s.pins.len() + 3
+            if s.pin_manage_idx >= next_total { s.pin_manage_idx = next_total - 1 }
+            return .Redraw
+        }
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord(' ', 0), ev) {
+        if s.pin_manage_idx < pin_count {
+            let id = s.pins[s.pin_manage_idx].id
+            open_pin(mut s, id)
+            return .Redraw
+        }
+        if s.pin_manage_idx == pin_count {
+            if current_folder_pin(s) is .Some(id) { remove_pin(mut s, id) } else { add_folder_pin(mut s) }
+            return .Redraw
+        }
+        if s.pin_manage_idx == pin_count + 1 {
+            begin_new_filter(mut s)
+            return .Redraw
+        }
+        close_pin_overlays(mut s)
+        return .Redraw
+    }
+    .Redraw
+}
+
+fn pin_editor_step(s: State, forward: bool) -> u8 {
+    let f = s.pin_editor_focus
+    if s.pin_edit_filter {
+        if forward { (f + 1) % 4 } else { (f + 3) % 4 }
+    } else {
+        match (f, forward) {
+            (0, true) => 2,
+            (2, true) => 3,
+            (3, true) => 0,
+            (0, false) => 3,
+            (2, false) => 0,
+            (3, false) => 2,
+            _ => 0,
+        }
     }
 }
 
@@ -1322,40 +1596,86 @@ fn draw_pin_editor(mut s: State, mut v: tui.View<Msg>) {
     let title = if s.pin_edit_filter {
         if editing { "Edit filter" } else { "New filter" }
     } else { "Rename pin" }
+    if !s.pin_edit_filter && s.pin_editor_focus == 1 { s.pin_editor_focus = 0 }
+    let name_on = s.pin_editor_focus == 0
+    let ext_on = s.pin_edit_filter && s.pin_editor_focus == 1
+    let cancel_on = s.pin_editor_focus == 2
+    let save_on = s.pin_editor_focus == 3
+    let name_bg = if name_on && s.pin_name_sel { th.accent.foreground } else if name_on { th.raised } else { th.base }
+    let name_fg = if name_on && s.pin_name_sel { th.base } else { th.text.foreground }
+    let ext_bg = if ext_on && s.pin_ext_sel { th.accent.foreground } else if ext_on { th.raised } else { th.base }
+    let ext_fg = if ext_on && s.pin_ext_sel { th.base } else { th.text.foreground }
+    let cancel_bg = if cancel_on { th.selected } else { th.raised }
+    let save_bg = if save_on { th.accent.foreground } else { th.raised }
+    let save_fg = if save_on { th.base } else { th.accent.foreground }
     tui.kit.modal(mut v, "pin-editor", title, tui.Overlay { width: .fixed(58), height: .Hug }) { mut v =>
         v.text("Name", foreground: th.quiet.foreground)
         v.row_keyed("pin-name-row", width: .Fill) { mut v =>
-            tui.text_input_themed(mut v, "pin-name", mut s.pin_name, "Filter name", height: .fixed(1), width: .Fill, border: .Rounded, padding: .x(1), background: if !s.pin_ext_focus { th.raised } else { th.base })
+            if name_on {
+                tui.text_input_themed(mut v, "pin-name", mut s.pin_name, "Filter name", height: .fixed(1), width: .Fill, border: .Rounded, padding: .x(1), foreground: name_fg, background: name_bg, bold: s.pin_name_sel)
+            } else {
+                static_input_box(mut v, "pin-name-ro", s.pin_name.text(), "Filter name", name_fg, name_bg)
+            }
         }
-        v.on_click(.PinFocus { extensions: false })
+        v.on_click(.PinEditorFocus { idx: 0 })
         if s.pin_edit_filter {
             v.text("Extensions", foreground: th.quiet.foreground)
             v.row_keyed("pin-ext-row", width: .Fill) { mut v =>
-                tui.text_input_themed(mut v, "pin-exts", mut s.pin_exts, "log, yaml, json", height: .fixed(1), width: .Fill, border: .Rounded, padding: .x(1), background: if s.pin_ext_focus { th.raised } else { th.base })
+                if ext_on {
+                    tui.text_input_themed(mut v, "pin-exts", mut s.pin_exts, "log, yaml, json", height: .fixed(1), width: .Fill, border: .Rounded, padding: .x(1), foreground: ext_fg, background: ext_bg, bold: s.pin_ext_sel)
+                } else {
+                    static_input_box(mut v, "pin-exts-ro", s.pin_exts.text(), "log, yaml, json", ext_fg, ext_bg)
+                }
             }
-            v.on_click(.PinFocus { extensions: true })
+            v.on_click(.PinEditorFocus { idx: 1 })
             v.text("Separate extensions with commas or spaces. A leading dot is optional.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
         }
         if s.pin_problem.len() > 0 {
             v.text(s.pin_problem, width: .Fill, wrap: true, foreground: th.danger.foreground, bold: true)
         }
-        v.text("Tab switches fields · Enter saves · Esc cancels", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        v.text("Tab switches controls · ^A selects all · ↵ saves · Esc/^C cancels", width: .Fill, wrap: true, foreground: th.quiet.foreground)
         v.row_keyed("pin-editor-actions", width: .Fill, gap: 1, justify: .End) { mut v =>
-            menu_button(mut v, s, "pin-cancel", "Cancel", .PinCancel, .Hug)
-            menu_button(mut v, s, "pin-save", "Save", .PinSave, .Hug)
+            dlg_button(mut v, "pin-cancel", "", "C", "ancel", th.text.foreground, cancel_bg, th.selected, cancel_on, .PinCancel)
+            dlg_button(mut v, "pin-save", "", "S", "ave", save_fg, save_bg, th.selected, save_on, .PinSave)
         }
     }
 }
 
 fn pin_editor_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
     if ev is .Mouse { return .None }
-    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
         close_pin_overlays(mut s)
         return .Redraw
     }
     let back = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
     if back || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
-        if s.pin_edit_filter { s.pin_ext_focus = !s.pin_ext_focus }
+        s.pin_editor_focus = pin_editor_step(s, !back)
+        s.pin_ext_focus = s.pin_edit_filter && s.pin_editor_focus == 1
+        s.pin_name_sel = false
+        s.pin_ext_sel = false
+        return .Redraw
+    }
+    if s.pin_editor_focus >= 2 {
+        if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
+            s.pin_editor_focus = if s.pin_editor_focus == 2 { 3 } else { 2 }
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev)
+            || tui.matches_chord(tui.chord(' ', 0), ev) {
+            if s.pin_editor_focus == 3 { save_pin_editor(mut s) } else { close_pin_overlays(mut s) }
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('c', 0), ev) || tui.matches_chord(tui.chord('C', 0), ev) {
+            close_pin_overlays(mut s)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('s', 0), ev) || tui.matches_chord(tui.chord('S', 0), ev) {
+            save_pin_editor(mut s)
+            return .Redraw
+        }
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
@@ -1363,14 +1683,23 @@ fn pin_editor_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sy
         return .Redraw
     }
     let .Some(key) = key_event(ev) else { return .None }
-    if key.kind == terminal.KEY_RELEASE { return .None }
-    if s.pin_edit_filter && s.pin_ext_focus {
+    if s.pin_edit_filter && s.pin_editor_focus == 1 {
+        let (handled, sel_act) = apply_selected_key(mut s.pin_exts, mut s.pin_ext_sel, key)
+        if handled {
+            if sel_act is .Changed { s.pin_problem = "" }
+            return .Redraw
+        }
         match s.pin_exts.handle_key(key) {
             .Changed => s.pin_problem = "",
             .Submit => save_pin_editor(mut s),
             _ => (),
         }
     } else {
+        let (handled, sel_act) = apply_selected_key(mut s.pin_name, mut s.pin_name_sel, key)
+        if handled {
+            if sel_act is .Changed { s.pin_problem = "" }
+            return .Redraw
+        }
         match s.pin_name.handle_key(key) {
             .Changed => s.pin_problem = "",
             .Submit => save_pin_editor(mut s),
@@ -1401,10 +1730,17 @@ fn press_key(msg: Msg) -> str {
         .DeleteNo => "delete-no",
         .CopyNames => "copy-name",
         .CopyPaths => "copy-path",
+        .SelectAll => "",
+        .ClearSelection => "",
         .NewFolder => "new-folder",
         .OpenMove => "move",
+        .OpenCopy => "copy",
+        .MoveToggleMode => "move-mode",
         .MoveConfirm => "move-ok",
         .MoveCancel => "move-cancel",
+        .PaletteOpen => "",
+        .PaletteClose => "",
+        .PaletteRun { .. } => "",
         .TerminalHere => "term-here",
         .TerminalMenuClose => "",
         .TerminalRight => "term-right",
@@ -1416,6 +1752,8 @@ fn press_key(msg: Msg) -> str {
         .ClosePane => "close-pane",
         .CancelClash => "cancel-clash",
         .Sort { col } => "sort${col}",
+        .SortCycle => "",
+        .SortFlip => "",
         .FilterAll => "all",
         .FilterContent => "text",
         .ToggleContent => "content",
@@ -1438,6 +1776,7 @@ fn press_key(msg: Msg) -> str {
         .PinRemove { id } => "pinx${id}",
         .PinMove { id, up } => if up { "pinup${id}" } else { "pindown${id}" },
         .PinFocus { .. } => "",
+        .PinEditorFocus { .. } => "",
         .PinSave => "pin-save",
         .PinCancel => "pin-cancel",
         .ToggleHidden => "hidden",
@@ -1447,6 +1786,9 @@ fn press_key(msg: Msg) -> str {
         .ConfirmOpen => "confirm-open",
         .CancelOpen => "cancel-open",
         .Quit => "",
+        .TogglePeek => "",
+        .TogglePeekFocus => "",
+        .ResetSplit => "",
         .PeekPrev => "peek-prev",
         .PeekNext => "peek-next",
         .ClosePeek => "peek-close",
@@ -1469,25 +1811,55 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         return .Redraw
     }
     if s.moving.open {
-        if msg is .MoveConfirm { confirm_move(mut s) }
-        else if msg is .MoveCancel { close_move(mut s) }
+        match move msg {
+            .MoveConfirm => confirm_move(mut s),
+            .MoveCancel => close_move(mut s),
+            .MoveToggleMode => { s.moving.copy = !s.moving.copy; s.moving.problem = "" },
+            _ => (),
+        }
+        return .Redraw
+    }
+    if s.palette_open {
+        match move msg {
+            .PaletteRun { act } => return run_palette_action(mut s, act),
+            .PaletteClose => close_palette(mut s),
+            _ => (),
+        }
         return .Redraw
     }
     // Clicking another control abandons the edit.
     if s.renaming.path.len() > 0 { end_rename(mut s) }
     match move msg {
-        .DeleteYes | .DeleteNo | .MoveConfirm | .MoveCancel => .None,
+        .DeleteYes | .DeleteNo | .MoveConfirm | .MoveCancel | .MoveToggleMode | .PaletteClose | .PaletteRun { .. } => .None,
+        .PaletteOpen => { open_palette(mut s); .Redraw },
         .CopyNames => { copy_chosen(mut s, false); .Redraw },
         .CopyPaths => { copy_chosen(mut s, true); .Redraw },
+        .SelectAll => {
+            s.anchor = .None
+            s.marks = Set.new<str>()
+            for idx in s.visible {
+                let _ = s.marks.insert(s.entries[idx].path.clone())
+            }
+            say(mut s, "Selected ${s.marks.len()} items", false)
+            .Redraw
+        },
+        .ClearSelection => {
+            s.anchor = .None
+            s.marks = Set.new<str>()
+            .Redraw
+        },
         .NewFolder => { start_new_folder(mut s); .Redraw },
         .OpenMove => { open_move(mut s); .Redraw },
+        .OpenCopy => { open_transfer_dialog(mut s, true); .Redraw },
         .TerminalHere => {
             if on_remote(s) || s.token.len() == 0 {
                 terminal_here(mut s, false)
             } else {
                 let was_open = s.term_menu
                 close_pin_overlays(mut s)
+                s.palette_open = false
                 s.term_menu = !was_open
+                s.term_menu_idx = 0
             }
             .Redraw
         },
@@ -1529,6 +1901,20 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
                 s.sort_desc = col != 0
             }
             apply_view(mut s)
+            .Redraw
+        },
+        .SortCycle => {
+            let next = (s.sort_col + 1) % 4
+            s.sort_col = next
+            s.sort_desc = next != 0
+            apply_view(mut s)
+            say(mut s, sort_label(next, s), false)
+            .Redraw
+        },
+        .SortFlip => {
+            s.sort_desc = !s.sort_desc
+            apply_view(mut s)
+            say(mut s, sort_label(s.sort_col, s), false)
             .Redraw
         },
         .ToggleContent => {
@@ -1591,7 +1977,9 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
             let was_open = s.pin_menu
             close_pin_overlays(mut s)
             s.term_menu = false
+            s.palette_open = false
             s.pin_menu = !was_open
+            s.pin_menu_idx = 0
             .Redraw
         },
         .PinClose | .PinManageClose | .PinCancel => {
@@ -1603,6 +1991,8 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         .PinManage => {
             close_pin_overlays(mut s)
             s.pin_manage = true
+            s.pin_manage_idx = 0
+            s.pin_manage_scroll = 0
             .Redraw
         },
         .PinOpen { id } => { open_pin(mut s, id); .Redraw },
@@ -1614,7 +2004,18 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         },
         .PinMove { id, up } => { move_pin(mut s, id, up); .Redraw },
         .PinFocus { extensions } => {
-            if s.pin_edit_filter { s.pin_ext_focus = extensions }
+            if s.pin_edit_filter {
+                s.pin_ext_focus = extensions
+                s.pin_editor_focus = if extensions { 1 } else { 0 }
+            }
+            .Redraw
+        },
+        .PinEditorFocus { idx } => {
+            let allowed = if idx == 1 && !s.pin_edit_filter { 0 } else { idx }
+            s.pin_editor_focus = allowed
+            s.pin_ext_focus = s.pin_edit_filter && allowed == 1
+            s.pin_name_sel = false
+            s.pin_ext_sel = false
             .Redraw
         },
         .PinSave => { save_pin_editor(mut s); .Redraw },
@@ -1637,6 +2038,15 @@ fn handle_msg(mut s: State, move msg: Msg) -> tui.Action needs { std.sys.Fs } {
         },
         .GoHere => leave_view(mut s, true),
         .ConfirmOpen => accept_confirm(mut s),
+        .TogglePeek => { toggle_peek(mut s); .Redraw },
+        .TogglePeekFocus => {
+            if peek_shown(s) { s.peek.focused = !s.peek.focused }
+            .Redraw
+        },
+        .ResetSplit => {
+            if peek_shown(s) { reset_split(mut s) }
+            .Redraw
+        },
         .PeekPrev => { let _ = turn_peek(mut s, false); .Redraw },
         .PeekNext => { let _ = turn_peek(mut s, true); .Redraw },
         .ClosePeek => { close_peek(mut s); .Redraw },
@@ -1681,49 +2091,62 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
         }
         return move_key(mut s, ev)
     }
+    if s.palette_open {
+        if ev is .Paste { span } {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end > rx.len() { return .None }
+            let text = std.text.from_utf8_lossy(rx[start..end])
+            if s.palette_query.paste(text.trim()) {
+                s.palette_idx = 0
+                s.palette_scroll = 0
+            }
+            return .Redraw
+        }
+        return palette_key(mut s, ev, s.height.to_u16())
+    }
     if s.pin_editor {
         if ev is .Paste { span } {
             let start = span.off.to_u64()
             let end = start + span.len.to_u64()
             if end > rx.len() { return .None }
             let text = std.text.from_utf8_lossy(rx[start..end])
-            let changed = if s.pin_edit_filter && s.pin_ext_focus {
+            let changed = if s.pin_edit_filter && s.pin_editor_focus == 1 {
+                let _ = clear_selected_input(mut s.pin_exts, mut s.pin_ext_sel)
                 s.pin_exts.paste(text)
-            } else {
+            } else if s.pin_editor_focus == 0 {
+                let _ = clear_selected_input(mut s.pin_name, mut s.pin_name_sel)
                 s.pin_name.paste(text)
+            } else {
+                false
             }
             if changed { s.pin_problem = "" }
             return .Redraw
         }
         return pin_editor_key(mut s, ev)
     }
-    if s.pin_menu || s.pin_manage {
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-            close_pin_overlays(mut s)
-            return .Redraw
-        }
-        return .None
-    }
+    if s.pin_menu { return pin_menu_key(mut s, ev) }
+    if s.pin_manage { return pin_manage_key(mut s, ev) }
     if ev is .Paste { span } {
         let start = span.off.to_u64()
         let end = start + span.len.to_u64()
         if end > rx.len() { return .None }
         let text = std.text.from_utf8_lossy(rx[start..end])
         if !on_wire(mut s, text) {
-            if s.renaming.path.len() == 0 { return .None }
-            let _ = clear_selected_input(mut s.renaming.input, mut s.renaming.selected)
-            if s.renaming.input.paste(text.trim()) { s.renaming.problem = "" }
-            return .Redraw
+            if s.renaming.path.len() > 0 {
+                let _ = clear_selected_input(mut s.renaming.input, mut s.renaming.selected)
+                if s.renaming.input.paste(text.trim()) { s.renaming.problem = "" }
+                return .Redraw
+            }
+            if s.search.paste(text.trim()) {
+                apply_view(mut s)
+                return .Redraw
+            }
+            return .None
         }
         return if s.pending is .Quit { .Quit } else { .Redraw }
     }
-    if s.term_menu {
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-            s.term_menu = false
-            return .Redraw
-        }
-        return .None
-    }
+    if s.term_menu { return term_menu_key(mut s, ev) }
     if !(s.net.ask is .None) { return ask_key(mut s, ev) }
     if s.renaming.path.len() > 0 {
         if ev is .Mouse { kind, row, .. } && kind == terminal.MOUSE_PRESS && list_row_at(s, row.to_u64()) != .Some(s.table.selected) {
@@ -1733,19 +2156,17 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
         return rename_key(mut s, ev)
     }
     if s.clash.src.len() > 0 {
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-            settle_clash(mut s, false)
-            return .Redraw
+        match choice_dialog_key(mut s.confirm_focus_ok, ev, 'k', 'K') {
+            1 => { settle_clash(mut s, false); return .Redraw },
+            2 => { settle_clash(mut s, true); return .Redraw },
+            3 => return .Redraw,
+            _ => return .None,
         }
-        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-            settle_clash(mut s, true)
-            return .Redraw
-        }
-        return .None
     }
     if s.drag.src.len() > 0 {
         if ev is .Key { .. } {
-            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+                || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
                 cancel_drag(mut s)
                 return .Redraw
             }
@@ -1772,24 +2193,45 @@ fn help_topic(s: State) -> str {
 
 fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
     if s.confirm_path.len() > 0 {
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-            clear_confirm(mut s)
-            return .Redraw
+        match choice_dialog_key(mut s.confirm_focus_ok, ev, 'o', 'O') {
+            1 => { clear_confirm(mut s); return .Redraw },
+            2 => return accept_confirm(mut s),
+            3 => return .Redraw,
+            _ => return .None,
         }
-        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-            return accept_confirm(mut s)
-        }
-        return .None
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 9, 0), ev)
+        || tui.matches_chord(tui.chord('l', terminal.MOD_CTRL), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        open_palette(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('t', terminal.MOD_CTRL), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .TerminalHere)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 11, terminal.MOD_SHIFT), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .SortFlip)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 11, 0), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+        return on_msg(mut s, .SortCycle)
     }
     if tui.matches_chord(tui.chord('b', terminal.MOD_CTRL), ev) {
         let was_open = s.pin_menu
         close_pin_overlays(mut s)
         s.pin_menu = !was_open
+        s.pin_menu_idx = 0
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
         if net_escape(mut s) { return .Redraw }
         if s.marks.len() > 0 { s.anchor = .None; s.marks = Set.new<str>(); return .Redraw }
+        if peek_shown(s) && s.peek.focused {
+            s.peek.focused = false
+            return .Redraw
+        }
         if s.search.text().len() > 0 {
             s.search.clear()
             apply_view(mut s)
@@ -1828,7 +2270,7 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     let cmd_delete = tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, terminal.MOD_SUPER), ev)
         || tui.matches_chord(tui.chord(terminal.KEY_DELETE, terminal.MOD_SUPER), ev)
     let ctrl_delete = tui.matches_chord(tui.chord(terminal.KEY_DELETE, terminal.MOD_CTRL), ev)
-    if (is_mac && cmd_delete) || (!is_mac && ctrl_delete) {
+    if (is_mac && cmd_delete) || ctrl_delete {
         if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
         return on_msg(mut s, .DeleteFiles)
     }
@@ -1858,6 +2300,25 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         if s.peek.focused {
             if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) { scroll_peek(mut s, false, 1); return .Redraw }
             if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) { scroll_peek(mut s, true, 1); return .Redraw }
+            if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) || tui.matches_chord(tui.chord('g', 0), ev) {
+                if s.peek.kind is .Blocks || s.peek.kind is .Kitty {
+                    if s.peek.page > 0 { s.peek.page = 0; request_peek(mut s, false) }
+                } else {
+                    s.peek.top = 0
+                    s.peek.left = 0
+                }
+                return .Redraw
+            }
+            if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) || tui.matches_chord(tui.chord('G', 0), ev) {
+                if s.peek.kind is .Blocks || s.peek.kind is .Kitty {
+                    let last = if s.peek.pages > 0 { s.peek.pages - 1 } else { 0 }
+                    if s.peek.page != last { s.peek.page = last; request_peek(mut s, false) }
+                } else {
+                    scroll_peek(mut s, true, 1_000_000)
+                }
+                return .Redraw
+            }
+            if tui.matches_chord(tui.chord('=', 0), ev) { reset_split(mut s); return .Redraw }
         }
         if tui.matches_chord(tui.chord(terminal.KEY_LEFT, terminal.MOD_SHIFT), ev) { nudge_split(mut s, false); return .Redraw }
         if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, terminal.MOD_SHIFT), ev) { nudge_split(mut s, true); return .Redraw }
@@ -1899,6 +2360,14 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
+        if s.search.text().len() > 0 {
+            if key_event(ev) is .Some(key) {
+                let before = s.search.caret()
+                let _ = s.search.handle_key(key)
+                if s.search.caret() != before { return .Redraw }
+            }
+            return .None
+        }
         browse_right(mut s)
         return .Redraw
     }
@@ -1926,6 +2395,10 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
         return on_mouse(mut s, kind, button, col.to_u64(), row.to_u64(), mods)
     }
     if s.search.text().len() == 0 {
+        if tui.matches_chord(tui.chord('a', terminal.MOD_CTRL), ev) {
+            if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
+            return on_msg(mut s, .SelectAll)
+        }
         if tui.matches_chord(tui.chord('q', 0), ev) { return leave_view(mut s, false) }
         if tui.matches_chord(tui.chord('.', 0), ev) {
             s.show_hidden = !s.show_hidden
@@ -1936,6 +2409,11 @@ fn on_input(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs }
     let .Some(key) = key_event(ev) else {
         if s.table.handle_key(ev, s.visible.len(), s.view_rows) { return .Redraw }
         return .None
+    }
+    if s.search.text().len() > 0
+        && (tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev)) {
+        let _ = s.search.handle_key(key)
+        return .Redraw
     }
     match s.search.handle_key(key) {
         .Changed => {

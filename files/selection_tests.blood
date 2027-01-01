@@ -284,11 +284,12 @@ test "terminal here button opens a right or bottom menu and F9 opens right" {
         send(mut s, press(terminal.KEY_ESCAPE))
         assert !s.term_menu
 
-        // Resizing narrower than 96 hides the trigger and clears the menu.
+        // Resizing narrower than 96 hides the toolbar trigger while keeping the menu keyboard-accessible.
         let _ = on_msg(mut s, .TerminalHere)
         let narrow = tui.TestApp.new<Msg>(90, 24)
         narrow.draw { mut v => draw(mut s, mut v) }
-        assert !s.term_menu && !narrow.row(0).contains("Terminal here")
+        assert s.term_menu && !narrow.row(0).contains("Terminal here")
+        assert narrow.contains("Open on right") && narrow.contains("Open on bottom")
     }
 }
 

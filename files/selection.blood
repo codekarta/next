@@ -289,97 +289,33 @@ fn delete_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
 }
 
 fn delete_dialog_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
-    if ev is .Mouse { return .None }
-    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
-    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
-        || tui.matches_chord(tui.chord('c', 0), ev)
-        || tui.matches_chord(tui.chord('C', 0), ev) {
-        clear_delete(mut s)
-        return .Redraw
+    match choice_dialog_key(mut s.delete_focus_ok, ev, 'd', 'D') {
+        1 => { clear_delete(mut s); .Redraw },
+        2 => { confirm_delete(mut s); .Redraw },
+        3 => .Redraw,
+        _ => .None,
     }
-    if tui.matches_chord(tui.chord('d', 0), ev)
-        || tui.matches_chord(tui.chord('D', 0), ev) {
-        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return .None }
-        confirm_delete(mut s)
-        return .Redraw
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev)
-        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
-        || tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
-        || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
-        s.delete_focus_ok = !s.delete_focus_ok
-        return .Redraw
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev)
-        || tui.matches_chord(tui.chord(' ', 0), ev) {
-        if s.delete_focus_ok { confirm_delete(mut s) } else { clear_delete(mut s) }
-        return .Redraw
-    }
-    .None
-}
-
-fn delete_dialog_button(
-    mut v: tui.View<Msg>,
-    key: str,
-    pre: str,
-    mnemonic: str,
-    post: str,
-    fg: ui.tokens.PackedColor,
-    bg: ui.tokens.PackedColor,
-    hover_bg: ui.tokens.PackedColor,
-    focused: bool,
-    move msg: Msg,
-) {
-    let base = tui.Style { foreground: fg, bold: focused }
-    let mark = tui.Style { foreground: fg, bold: focused, underline: true }
-    v.row_keyed(key, height: .fixed(1), padding: .x(1), background: bg, hover_background: hover_bg) { mut v =>
-        v.rich(height: .fixed(1)) { mut v =>
-            if pre.len() > 0 { v.span(pre, base) }
-            v.span(mnemonic, mark)
-            if post.len() > 0 { v.span(post, base) }
-        }
-    }
-    v.on_click(msg)
 }
 
 fn draw_delete_dialog(s: State, mut v: tui.View<Msg>) {
-    let th = v.theme()
-    let vw = v.width()
-    let vh = v.height()
-    let dlg_w: u16 = if vw > 48 { 44 } else if vw > 16 { vw - 4 } else { vw }
-    let pad_x: u8 = if dlg_w <= 8 { 0 } else { 1 }
-    let pad_y: u8 = if vh <= 5 { 0 } else { 1 }
-    let gap: u8 = if vh <= 6 { 0 } else { 1 }
-    let cancel_focused = !s.delete_focus_ok
-    let ok_focused = s.delete_focus_ok
-    let cancel_bg = if cancel_focused { th.selected } else { th.raised }
-    let ok_bg = if ok_focused { th.danger.foreground } else { th.raised }
-    let ok_fg = if ok_focused { th.base } else { th.danger.foreground }
-    let ok_hover = if ok_focused { th.danger.foreground } else { th.selected }
     let (ok_pre, ok_key, ok_post) = if s.delete_force { ("Force ", "d", "elete") } else { ("", "D", "elete") }
-    let hint = if s.delete_force { "D force deletes · C or Esc cancels · Tab switches" } else { "D deletes · C or Esc cancels · Tab switches" }
-    v.overlay(
+    let hint = if s.delete_force { "D force deletes · C/Esc/^C cancels · Tab/←→ switches" } else { "D deletes · C/Esc/^C cancels · Tab/←→ switches" }
+    draw_choice_dialog(
+        mut v,
         "delete",
-        width: .fixed(dlg_w),
-        height: .Hug,
-        gap: gap,
-        background: th.overlay,
-        border_color: th.border_focus,
-        border: .Rounded,
-        padding: .xy(pad_x, pad_y),
-        backdrop: true,
-        trap_focus: true,
-    ) { mut v =>
-        tui.kit.emit_title(mut v, delete_title(s))
-        v.box_keyed("prompt", width: .Fill, height: .Hug, min_height: 0, clip: true) { mut v =>
-            v.text(delete_prompt(s), width: .Fill, wrap: true)
-        }
-        v.text(hint, width: .Fill, wrap: true, foreground: th.quiet.foreground)
-        v.row_keyed("actions", width: .Fill, min_height: 1, gap: 2, justify: .End) { mut v =>
-            delete_dialog_button(mut v, "delete-no", "", "C", "ancel", th.text.foreground, cancel_bg, th.selected, cancel_focused, .DeleteNo)
-            delete_dialog_button(mut v, "delete-yes", ok_pre, ok_key, ok_post, ok_fg, ok_bg, ok_hover, ok_focused, .DeleteYes)
-        }
-    }
+        delete_title(s),
+        delete_prompt(s),
+        hint,
+        ok_pre,
+        ok_key,
+        ok_post,
+        true,
+        s.delete_focus_ok,
+        .DeleteYes,
+        .DeleteNo,
+        "delete-yes",
+        "delete-no",
+    )
 }
 
 fn range_key(ev: terminal.Event) -> bool {

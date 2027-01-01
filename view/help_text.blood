@@ -184,10 +184,13 @@ Shift+Up / Shift+Down ;; Extend or shrink a highlighted range of files and folde
 F6 ;; Keep this row selected while moving, or release it. Drag a highlighted row to move the group.
 F7 / F8 ;; Copy names / full paths of the highlighted selection
 Ctrl+N, + Folder ;; Create a new folder with its name highlighted (Enter creates, Esc cancels)
-Ctrl+X, Move ;; Move selected items to a folder or new path (creates missing folders)
+Ctrl+X, Move ;; Move or copy selected items to a folder (Ctrl+T toggles Copy; creates missing folders)
+F10, Ctrl+L ;; Open the Actions palette to search and run every button, filter, sort, pin, split, and file action
+!n Ctrl+T ;; Open the Terminal here menu (right or bottom)
 !n F9, Terminal here ;; Open a shell split on the right or bottom (menu) at the highlighted folder or file's parent (local)
-!nm Cmd+Delete ;; Confirm deletion of files and empty folders (with or without Fn). Prompts Force delete if non-empty. Originals stay in hidden .next-trash-… folders.
-!xm Delete button ;; Confirm deletion in external terminals. Originals stay in hidden .next-trash-… folders.
+F12 / Shift+F12 ;; Cycle sort column / reverse sort order
+!nm Cmd+Delete ;; Confirm deletion of files and empty folders (Ctrl+Delete and Actions palette also work). Originals stay in hidden .next-trash-… folders.
+!xm Actions palette ;; Run Delete (or Ctrl+Delete if passed by your terminal) to confirm deletion in external terminals.
 !o Ctrl+Delete ;; Confirm deletion of files and empty folders (prompts Force delete if non-empty). Originals stay in hidden .next-trash-… folders.
 !m Delete ;; Delete a character while searching (Fn+Delete alone shows a hint)
 !o Backspace ;; Delete a character while searching
@@ -197,7 +200,8 @@ F11, Undo ;; Undo a move, deletion or rename in this pane. For a drop, use the d
 Ctrl+Z ;; Undo the last file operation with an empty search, or undo text edits while typing
 PageUp / PageDown ;; Move one page when the preview is closed
 Ctrl+U / Ctrl+D ;; Move one page up (empty search) / down
-Home / End ;; First / last item
+Ctrl+A ;; Select all visible items (empty search)
+Home / End ;; First / last item (or start / end of search text while searching)
 Tab / Shift+Tab ;; Next / previous filter, including pinned extension filters
 Ctrl+B ;; Open Pins to pin or unpin the current folder, create an extension filter, or manage pins
 . ;; Show or hide hidden items (empty search)
@@ -212,8 +216,8 @@ Ctrl+B ;; Open Pins to pin or unpin the current folder, create an extension filt
 !xm Ctrl+G ;; Leave and go to this folder
 F1 ;; Show this help
 q ;; Quit (empty search)
-Esc ;; Return to one selected row, clear search, close preview, then quit
-Ctrl+C ;; Quit
+Esc ;; Return to one selected row, unfocus preview, clear search, close preview, then quit
+Ctrl+C ;; Cancel active overlay, menu, dialog, or drag; otherwise quit
 # Preview
 > The preview needs a view at least 90 columns wide.
 Space ;; Open or close the preview (empty search)
@@ -221,12 +225,15 @@ Space ;; Open or close the preview (empty search)
 !o Ctrl+P ;; Open or close the preview
 !xm Ctrl+P ;; Open or close the preview
 PageUp / PageDown ;; Scroll the preview or turn a page
+Left / Right ;; Pan a table preview sideways when focused (closes non-table preview on Left)
+Home, g / End, G ;; Jump to top / bottom or first / last page when focused
+= ;; Reset the preview width when focused
 Shift+Left / Shift+Right ;; Resize the preview
 Drag the divider ;; Resize the preview
 Double-click the divider ;; Reset the preview width
 Wheel over the preview ;; Scroll or turn pages
 !x Shift+wheel ;; Scroll a table sideways
-Esc ;; Close the preview
+Esc ;; Unfocus the preview when focused, then close it
 # Mouse
 Click a folder ;; Enter it
 Click a file ;; Preview it, or open it in a narrow view
@@ -244,26 +251,30 @@ Drag onto a folder ;; Move the item there
 Drag onto the path bar ;; Move the item up one level
 !n Drag into another split ;; Move there, or insert the path at a prompt
 Hold {{A}} or Ctrl ;; Copy instead of move
-Esc ;; Cancel the drag
+Esc, Ctrl+C ;; Cancel the drag
 Wheel ;; Scroll the list while dragging
-Tab / Shift+Tab ;; Switch buttons in a dialog
+Tab / Shift+Tab, Left / Right ;; Switch buttons in a dialog (Home/End jump to Cancel/confirm)
 Enter, Space ;; Press the focused button in a dialog
-d / c, Esc ;; Confirm / cancel in the delete confirmation dialog
-Esc ;; Cancel a dialog
+d / k / o / c, Esc, Ctrl+C ;; Confirm delete/download (d), keep both (k), open/overwrite (o), or cancel (c)
+Tab / Shift+Tab ;; Cycle controls in the Move/Copy dialog and Pin editor
+Ctrl+T ;; Toggle Move/Copy mode in the Move/Copy dialog
+Up / Down, j / k, Enter ;; Navigate Pins menu, Manage pins, Terminal here menu, and Actions palette
+e / d / J / K ;; Rename, remove, or reorder pins in Manage pins
+Esc, Ctrl+C ;; Cancel a dialog, menu, or palette
 # Renaming and search box
 Enter ;; Save the new name
 Esc, Ctrl+C ;; Cancel renaming
 Click outside ;; Cancel renaming
-Left / Right ;; Move the caret while renaming
+Left / Right ;; Move the caret in rename and search fields
 Alt+Left / Right ;; Move by word (Ctrl also works)
-Home, Ctrl+A ;; Start of text (in Move and New folder, Ctrl+A selects all)
+Home, Ctrl+A ;; Start of text (in Move/Copy, New folder, and Pin editor, Ctrl+A selects all)
 End, Ctrl+E ;; End of text
 Backspace / Delete ;; Delete before / after the caret
 Ctrl+W ;; Delete the previous word
 Ctrl+U / Ctrl+K ;; Delete to the start / end
 Ctrl+Z ;; Undo
 Ctrl+Y{{, Ctrl+Shift+Z|}} ;; Redo
-{{M}}+V ;; Paste into the rename field
+{{M}}+V ;; Paste into rename, search, move/copy, pin editor, and palette fields
 
 @@ssh|SSH|remote server sftp
 !s # Files mode

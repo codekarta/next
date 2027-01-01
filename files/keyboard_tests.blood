@@ -1,0 +1,253 @@
+namespace files
+
+test "actions palette opens with F10 or Ctrl+L, filters, and runs sort, home, hidden, and delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-palette")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let sub = std.path.join(root, "sub")
+            std.sys.Fs.make_dir_all(sub)?
+            std.sys.write_text(std.path.join(sub, "alpha.txt"), "a")?
+            std.sys.write_text(std.path.join(sub, "beta.txt"), "b")?
+            std.sys.write_text(std.path.join(sub, ".dot"), "d")?
+
+            let s = State.blank(sub.clone(), root.clone())
+            refresh(mut s)
+            let app = tui.TestApp.new<Msg>(100, 24)
+
+            // Open with Ctrl+L and run Show hidden items.
+            route(mut app, mut s, chord_ev('l', terminal.MOD_CTRL))
+            assert s.palette_open
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains("Actions")
+            let q_hidden: Vec<u32> = ['h', 'i', 'd', 'd', 'e', 'n']
+            for ch in q_hidden {
+                route(mut app, mut s, press(ch))
+            }
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert !s.palette_open && s.show_hidden
+
+            // Open with F10 and cancel with Ctrl+C without quitting.
+            route(mut app, mut s, press(terminal.KEY_F1 + 9))
+            assert s.palette_open
+            let ctrl_c = chord_ev('c', terminal.MOD_CTRL)
+            assert on_event(mut s, ctrl_c, []) is .Redraw
+            assert !s.palette_open && s.pending is .Stay
+
+            // Palette can run Go to Home folder.
+            route(mut app, mut s, chord_ev('l', terminal.MOD_CTRL))
+            let q_home: Vec<u32> = ['h', 'o', 'm', 'e']
+            for ch in q_home {
+                route(mut app, mut s, press(ch))
+            }
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.dir == root
+
+            // F12 cycles sort column and Shift+F12 reverses order.
+            assert s.sort_col == 0
+            route(mut app, mut s, press(terminal.KEY_F1 + 11))
+            assert s.sort_col == 1
+            let desc_before = s.sort_desc
+            route(mut app, mut s, chord_ev(terminal.KEY_F1 + 11, terminal.MOD_SHIFT))
+            assert s.sort_col == 1 && s.sort_desc == !desc_before
+
+            // Ctrl+A selects all visible items when search is empty.
+            route(mut app, mut s, chord_ev('a', terminal.MOD_CTRL))
+            assert s.marks.len() == s.visible.len()
+            route(mut app, mut s, press(terminal.KEY_ESCAPE))
+            assert s.marks.len() == 0
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "pin menu, scrollable pin manager, and pin editor stay in sync under Tab and keyboard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-pins-kb")?
+        let root = std.r#test.TempDir.path(tmp)
+        let s = State.blank(root.clone(), root.clone())
+        s.pin_path = std.path.join(root, "pins.json")
+        for i in 0..20 {
+            s.pins.push(Pin { id: i + 1, label: "Pin${i}", folder: "", extensions: [".t${i}"] })
+        }
+        refresh(mut s)
+        let app = tui.TestApp.new<Msg>(100, 22)
+
+        // Ctrl+B opens Pins menu; j/Down moves, Esc/Ctrl+C closes without quitting.
+        route(mut app, mut s, chord_ev('b', terminal.MOD_CTRL))
+        assert s.pin_menu && s.pin_menu_idx == 0
+        route(mut app, mut s, press('j'))
+        assert s.pin_menu_idx == 1
+        route(mut app, mut s, press(terminal.KEY_DOWN))
+        assert s.pin_menu_idx == 2
+        // Open Manage pins via Enter.
+        route(mut app, mut s, press(terminal.KEY_ENTER))
+        assert !s.pin_menu && s.pin_manage && s.pin_manage_idx == 0
+
+        // Navigating down scrolls long list.
+        for _ in 0..16 {
+            route(mut app, mut s, press(terminal.KEY_DOWN))
+        }
+        assert s.pin_manage_idx == 16 && s.pin_manage_scroll > 0
+        // Reorder pin up with K.
+        let moved_id = s.pins[16].id
+        route(mut app, mut s, press('K'))
+        assert s.pin_manage_idx == 15 && s.pins[15].id == moved_id
+        // Remove highlighted pin with d.
+        route(mut app, mut s, press('d'))
+        assert s.pins.len() == 19
+        // Ctrl+C closes Manage pins instead of quitting.
+        assert on_event(mut s, chord_ev('c', terminal.MOD_CTRL), []) is .Redraw
+        assert !s.pin_manage && s.pending is .Stay
+
+        // Pin editor: Tab cycles Name -> Extensions -> Cancel -> Save -> Name without desync.
+        let _ = on_msg(mut s, .PinNewFilter)
+        assert s.pin_editor && s.pin_editor_focus == 0
+        route(mut app, mut s, press('L'))
+        route(mut app, mut s, press('o'))
+        route(mut app, mut s, press('g'))
+        assert s.pin_name.text() == "Log"
+        route(mut app, mut s, press(terminal.KEY_TAB))
+        assert s.pin_editor_focus == 1
+        route(mut app, mut s, press('l'))
+        route(mut app, mut s, press('o'))
+        route(mut app, mut s, press('g'))
+        assert s.pin_exts.text() == "log"
+        // Space in Extensions types a space rather than pressing Cancel/Save.
+        route(mut app, mut s, press(' '))
+        route(mut app, mut s, press('t'))
+        assert s.pin_editor && s.pin_exts.text() == "log t"
+        // Ctrl+A selects all and replaces.
+        route(mut app, mut s, chord_ev('a', terminal.MOD_CTRL))
+        route(mut app, mut s, press('m'))
+        route(mut app, mut s, press('d'))
+        assert s.pin_exts.text() == "md"
+        // Tab to Cancel, Right to Save, Enter saves.
+        route(mut app, mut s, press(terminal.KEY_TAB))
+        assert s.pin_editor_focus == 2
+        route(mut app, mut s, press(terminal.KEY_RIGHT))
+        assert s.pin_editor_focus == 3
+        route(mut app, mut s, press(terminal.KEY_ENTER))
+        assert !s.pin_editor && s.pins.len() == 20 && s.pins[19].label == "Log"
+
+        // Ctrl+C closes Pin editor cleanly.
+        let _ = on_msg(mut s, .PinNewFilter)
+        assert on_event(mut s, chord_ev('c', terminal.MOD_CTRL), []) is .Redraw
+        assert !s.pin_editor
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "terminal menu opens with Ctrl+T and navigates with arrows and mnemonics" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = State.blank("/w", "")
+        s.folder = [sample("sub", true)]
+        apply_view(mut s)
+        s.token = "abcd"
+        let app = tui.TestApp.new<Msg>(80, 24)
+        route(mut app, mut s, chord_ev('t', terminal.MOD_CTRL))
+        assert s.term_menu && s.term_menu_idx == 0
+        route(mut app, mut s, press(terminal.KEY_DOWN))
+        assert s.term_menu_idx == 1
+        route(mut app, mut s, press(terminal.KEY_ENTER))
+        assert !s.term_menu && s.outbox.contains("side=down;shell=1")
+
+        s.outbox = ""
+        route(mut app, mut s, chord_ev('t', terminal.MOD_CTRL))
+        assert on_event(mut s, chord_ev('c', terminal.MOD_CTRL), []) is .Redraw
+        assert !s.term_menu && s.outbox.len() == 0
+
+        route(mut app, mut s, chord_ev('t', terminal.MOD_CTRL))
+        route(mut app, mut s, press('r'))
+        assert !s.term_menu && s.outbox.contains("side=right;shell=1")
+    }
+}
+
+test "move dialog toggles copy mode, completes folders, and tabs across buttons" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("files-copy-kb")?
+        let root = std.r#test.TempDir.path(tmp)
+        let ok = try {
+            let sub = std.path.join(root, "archive")
+            let f = std.path.join(root, "note.txt")
+            std.sys.Fs.make_dir_all(sub)?
+            std.sys.write_text(f, "hello")?
+            let s = State.blank(root.clone(), "")
+            refresh(mut s)
+            select_path(mut s, f)
+            let app = tui.TestApp.new<Msg>(100, 24)
+
+            route(mut app, mut s, chord_ev('x', terminal.MOD_CTRL))
+            assert s.moving.open && !s.moving.copy && s.moving.focus == 0
+            // Suggestion lists archive/
+            assert s.moving.suggestions.len() == 1
+            route(mut app, mut s, press(terminal.KEY_DOWN))
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert s.moving.open && s.moving.input.text().ends_with("archive/")
+            // Tab to Mode toggle, Space toggles to Copy, Tab to Cancel, Right to Copy confirm.
+            route(mut app, mut s, press(terminal.KEY_TAB))
+            assert s.moving.focus == 1
+            route(mut app, mut s, press(' '))
+            assert s.moving.copy
+            route(mut app, mut s, press(terminal.KEY_TAB))
+            assert s.moving.focus == 2
+            route(mut app, mut s, press(terminal.KEY_RIGHT))
+            assert s.moving.focus == 3
+            route(mut app, mut s, press(terminal.KEY_ENTER))
+            assert !s.moving.open
+            assert path_taken(f)
+            assert std.sys.Fs.read_text(std.path.join(sub, "note.txt"))? == "hello"
+            true
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "search Right, Home, and End stay in search box and preview unfocuses/pans/resets" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let s = shown_state()
+        s.folder = [sample("a.pdf", false), sample("b.csv", false)]
+        apply_view(mut s)
+        s.table.select(1, s.visible.len(), s.view_rows)
+        let app = tui.TestApp.new<Msg>(120, 24)
+
+        // While searching, Right/Left/Home/End edit caret without jumping the list.
+        route(mut app, mut s, press('b'))
+        route(mut app, mut s, press('c'))
+        let sel_after_type = s.table.selected
+        route(mut app, mut s, press(terminal.KEY_HOME))
+        assert s.search.caret() == 0 && s.table.selected == sel_after_type
+        route(mut app, mut s, press(terminal.KEY_RIGHT))
+        assert s.search.caret() == 1 && !s.peek.focused
+        route(mut app, mut s, press(terminal.KEY_END))
+        assert s.search.caret() == 2 && s.table.selected == sel_after_type
+
+        // Esc clears search, table preview supports Left/Right pan, Home/End, = reset, and Esc unfocus.
+        route(mut app, mut s, press(terminal.KEY_ESCAPE))
+        assert s.search.text() == ""
+        s.table.select(1, s.visible.len(), s.view_rows)
+        show_peek(mut s, s.entries[s.visible[1]].clone(), false)
+        size_peek(mut s, 120)
+        feed(mut s, "table 0 1 \n${std.text.repeat("col1 col2 ", 20)}\n${std.text.repeat("row\n", 30)}")
+        s.peek.focused = true
+        s.peek.split = 40
+        s.peek.split_of = 120
+        route(mut app, mut s, press(terminal.KEY_RIGHT))
+        assert s.peek.left == 8
+        route(mut app, mut s, press(terminal.KEY_LEFT))
+        assert s.peek.left == 0 && peek_shown(s)
+        route(mut app, mut s, press('G'))
+        assert s.peek.top > 0
+        route(mut app, mut s, press('g'))
+        assert s.peek.top == 0
+        route(mut app, mut s, press('='))
+        assert s.peek.split_of == 0
+        route(mut app, mut s, press(terminal.KEY_ESCAPE))
+        assert peek_shown(s) && !s.peek.focused
+        route(mut app, mut s, press(terminal.KEY_ESCAPE))
+        assert !peek_shown(s)
+    }
+}

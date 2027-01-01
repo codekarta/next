@@ -1,0 +1,165 @@
+namespace files
+
+/// Non-focusable button for overlays that manage keyboard focus explicitly.
+/// Avoids `tui.route_key` desyncing `rt.focus` from dialog state on Tab/Enter/Space.
+fn dlg_button(
+    mut v: tui.View<Msg>,
+    key: str,
+    pre: str,
+    mnemonic: str,
+    post: str,
+    fg: ui.tokens.PackedColor,
+    bg: ui.tokens.PackedColor,
+    hover_bg: ui.tokens.PackedColor,
+    focused: bool,
+    move msg: Msg,
+) {
+    let base = tui.Style { foreground: fg, bold: focused }
+    let mark = tui.Style { foreground: fg, bold: focused, underline: true }
+    v.row_keyed(key, height: .fixed(1), padding: .x(1), background: bg, hover_background: hover_bg) { mut v =>
+        v.rich(height: .fixed(1)) { mut v =>
+            if pre.len() > 0 { v.span(pre, base) }
+            if mnemonic.len() > 0 { v.span(mnemonic, mark) }
+            if post.len() > 0 { v.span(post, base) }
+        }
+    }
+    v.on_click(msg)
+}
+
+/// Non-focusable full-width row button used by keyboard-navigated menus.
+fn dlg_row(
+    mut v: tui.View<Msg>,
+    key: str,
+    label: str,
+    hint: str,
+    focused: bool,
+    move msg: Msg,
+) {
+    let th = v.theme()
+    let bg = if focused { th.selected } else { ui.tokens.PackedColor.default() }
+    let fg = if focused { th.title.foreground } else { th.text.foreground }
+    v.row_keyed(key, width: .Fill, height: .fixed(1), padding: .x(1), background: bg, hover_background: th.raised) { mut v =>
+        v.text_untrusted(label, width: .Fill, height: .fixed(1), foreground: fg, bold: focused)
+        if hint.len() > 0 {
+            v.text(" ${hint}", height: .fixed(1), foreground: th.quiet.foreground)
+        }
+    }
+    v.on_click(msg)
+}
+
+fn draw_choice_dialog(
+    mut v: tui.View<Msg>,
+    key: str,
+    title: str,
+    prompt: str,
+    hint: str,
+    ok_pre: str,
+    ok_key: str,
+    ok_post: str,
+    ok_danger: bool,
+    focused_ok: bool,
+    move on_ok: Msg,
+    move on_cancel: Msg,
+    ok_btn_key: str,
+    cancel_btn_key: str,
+) {
+    let th = v.theme()
+    let vw = v.width()
+    let vh = v.height()
+    let dlg_w: u16 = if vw > 48 { 44 } else if vw > 16 { vw - 4 } else { vw }
+    let pad_x: u8 = if dlg_w <= 8 { 0 } else { 1 }
+    let pad_y: u8 = if vh <= 5 { 0 } else { 1 }
+    let gap: u8 = if vh <= 6 { 0 } else { 1 }
+    let cancel_focused = !focused_ok
+    let ok_focused = focused_ok
+    let cancel_bg = if cancel_focused { th.selected } else { th.raised }
+    let ok_active_bg = if ok_danger { th.danger.foreground } else { th.accent.foreground }
+    let ok_idle_fg = if ok_danger { th.danger.foreground } else { th.accent.foreground }
+    let ok_bg = if ok_focused { ok_active_bg } else { th.raised }
+    let ok_fg = if ok_focused { th.base } else { ok_idle_fg }
+    let ok_hover = if ok_focused { ok_active_bg } else { th.selected }
+    v.overlay(
+        key,
+        width: .fixed(dlg_w),
+        height: .Hug,
+        gap: gap,
+        background: th.overlay,
+        border_color: th.border_focus,
+        border: .Rounded,
+        padding: .xy(pad_x, pad_y),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        tui.kit.emit_title(mut v, title)
+        v.box_keyed("prompt", width: .Fill, height: .Hug, min_height: 0, clip: true) { mut v =>
+            v.text(prompt, width: .Fill, wrap: true)
+        }
+        v.text(hint, width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        v.row_keyed("actions", width: .Fill, min_height: 1, gap: 2, justify: .End) { mut v =>
+            dlg_button(mut v, cancel_btn_key, "", "C", "ancel", th.text.foreground, cancel_bg, th.selected, cancel_focused, move on_cancel)
+            dlg_button(mut v, ok_btn_key, ok_pre, ok_key, ok_post, ok_fg, ok_bg, ok_hover, ok_focused, move on_ok)
+        }
+    }
+}
+
+/// Handles keys for a two-button Cancel / Confirm dialog.
+/// Returns `0` = unhandled, `1` = cancel, `2` = confirm, `3` = focus changed (redraw).
+fn choice_dialog_key(mut focus_ok: bool, ev: terminal.Event, ok_lower: u32, ok_upper: u32) -> u8 {
+    if ev is .Mouse { return 0 }
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return 0 }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord('c', 0), ev)
+        || tui.matches_chord(tui.chord('C', 0), ev) {
+        return 1
+    }
+    if tui.matches_chord(tui.chord(ok_lower, 0), ev)
+        || tui.matches_chord(tui.chord(ok_upper, 0), ev) {
+        if ev is .Key { kind, .. } && kind == terminal.KEY_REPEAT { return 0 }
+        return 2
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) {
+        focus_ok = false
+        return 3
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) {
+        focus_ok = true
+        return 3
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
+        focus_ok = !focus_ok
+        return 3
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev)
+        || tui.matches_chord(tui.chord(' ', 0), ev) {
+        return if focus_ok { 2 } else { 1 }
+    }
+    0
+}
+
+fn step_menu_idx(idx: u64, count: u64, down: bool) -> u64 {
+    if count == 0 { return 0 }
+    if down { (idx + 1) % count } else { (idx + count - 1) % count }
+}
+
+fn keep_row_visible(idx: u64, mut scroll: u64, total: u64, view: u64) {
+    if total == 0 || view == 0 { scroll = 0; return }
+    let max_off = if total > view { total - view } else { 0 }
+    if scroll > max_off { scroll = max_off }
+    if idx < scroll { scroll = idx }
+    if idx >= scroll + view { scroll = idx + 1 - view }
+}
+
+/// Draws a read-only bordered box visually mirroring a single-line TextInput when another
+/// control in the same dialog holds keyboard focus.
+fn static_input_box(mut v: tui.View<Msg>, key: str, text: str, placeholder: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) {
+    let th = v.theme()
+    let shown = if text.len() > 0 { text } else { placeholder }
+    let ink = if text.len() > 0 { fg } else { th.faint.foreground }
+    v.row_keyed(key, width: .Fill, height: .fixed(3), border: .Rounded, border_color: th.border, padding: .x(1), background: bg) { mut v =>
+        v.text_untrusted(shown, width: .Fill, height: .fixed(1), cut: .Left, foreground: ink)
+    }
+}
