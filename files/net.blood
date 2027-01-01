@@ -58,6 +58,10 @@ pub struct Net {
     pub want_probe: str = "",
     pub probe_name: str = "",
     pub want_rename: str = "",
+    pub want_mkdir: str = "",
+    pub want_move_dir: str = "",
+    pub move_paths: Vec<str> = [],
+    pub move_copy: bool = false,
 
     pub search: Work = .Idle,
     pub searching: bool = false,
@@ -162,11 +166,13 @@ fn ask_big(mut s: State, path: str, size: u64, external: bool) {
     s.net.ask_size = size
     s.net.ask_external = external
     s.net.ask_checked = false
+    s.confirm_focus_ok = false
 }
 
 fn settle_ask(mut s: State, yes: bool) {
     let kind = s.net.ask
     s.net.ask = .None
+    s.confirm_focus_ok = false
     match kind {
         .None => (),
         .Big => if yes {
@@ -196,21 +202,45 @@ fn keep_copy(mut s: State, why: str) {
 fn draw_ask(s: State, mut v: tui.View<Msg>) {
     match s.net.ask {
         .None => (),
-        .Big => tui.kit.confirm_dialog(mut v, "ask", "Download large file?", "${terminal.sanitize(folder_name(s.net.ask_path, ""))} is ${format_size(s.net.ask_size, false)}. Download it to open?", .AskYes, .AskNo, ok_label: "Download"),
-        .Overwrite => tui.kit.confirm_dialog(mut v, "ask", "File changed on the server", "${terminal.sanitize(folder_name(s.net.file.remote, ""))} changed since you opened it. Overwrite it with your edits?", .AskYes, .AskNo, ok_label: "Overwrite"),
+        .Big => draw_choice_dialog(
+            mut v,
+            "ask",
+            "Download large file?",
+            "${terminal.sanitize(folder_name(s.net.ask_path, ""))} is ${format_size(s.net.ask_size, false)}. Download it to open?",
+            "D downloads · C/Esc/^C cancels · Tab/←→ switches",
+            "", "D", "ownload",
+            false,
+            s.confirm_focus_ok,
+            .AskYes,
+            .AskNo,
+            "ask-yes",
+            "ask-no",
+        ),
+        .Overwrite => draw_choice_dialog(
+            mut v,
+            "ask",
+            "File changed on the server",
+            "${terminal.sanitize(folder_name(s.net.file.remote, ""))} changed since you opened it. Overwrite it with your edits?",
+            "O overwrites · C/Esc/^C cancels · Tab/←→ switches",
+            "", "O", "verwrite",
+            true,
+            s.confirm_focus_ok,
+            .AskYes,
+            .AskNo,
+            "ask-yes",
+            "ask-no",
+        ),
     }
 }
 
 fn ask_key(mut s: State, ev: terminal.Event) -> tui.Action {
-    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-        settle_ask(mut s, false)
-        return .Redraw
+    let (ok_lo, ok_hi): (u32, u32) = if s.net.ask is .Overwrite { ('o', 'O') } else { ('d', 'D') }
+    match choice_dialog_key(mut s.confirm_focus_ok, ev, ok_lo, ok_hi) {
+        1 => { settle_ask(mut s, false); .Redraw },
+        2 => { settle_ask(mut s, true); .Redraw },
+        3 => .Redraw,
+        _ => .None,
     }
-    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-        settle_ask(mut s, true)
-        return .Redraw
-    }
-    .None
 }
 
 /// Esc stops background work first. Returns true when it did.
@@ -243,11 +273,11 @@ fn leave_view(mut s: State, go: bool) -> tui.Action {
         return .Redraw
     }
     if !on_remote(s) {
-        say(mut s, "Use g in the remote view to change the remote shell's folder", true)
+        say(mut s, "Use ${go_here_hint(s.cmd_rename)} in the remote view to change the remote shell's folder", true)
         return .Redraw
     }
     if !s.net.can_cd {
-        say(mut s, "g needs an idle bash or zsh prompt in the remote terminal", true)
+        say(mut s, "${go_here_hint(s.cmd_rename)} needs an idle bash or zsh prompt in the remote terminal", true)
         return .Redraw
     }
     let dir = hex_encode(s.dir)
@@ -496,6 +526,73 @@ fn rename_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
+fn sftp_mkdir_all(mut c: Sftp, dir: str) fails { std.sys.IoError } {
+    if dir.len() == 0 || dir == "/" { return }
+    if (try c.stat(dir)) is .Ok(a) {
+        if a.kind() is .Dir { return }
+        fail std.sys.io(.NotDir, dir)
+    }
+    let parent = parent_path(dir)
+    if parent != dir { sftp_mkdir_all(mut c, parent)? }
+    c.mkdir(dir, 0o755)?
+}
+
+fn mkdir_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    let name = std.mem.replace(mut s.net.want_mkdir, "")
+    if name.len() == 0 { return }
+    let dest = std.path.join(s.dir, name)
+    let .Ok(c) = try take_link(h, s.net.at) else {
+        s.renaming.problem = "Cannot reach the server"
+        return
+    }
+    defer give_link(h, move c)
+    if c.taken(dest) {
+        s.renaming.problem = "${name} already exists here"
+        return
+    }
+    try { c.mkdir(dest, 0o755)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.renaming.problem = "Cannot create folder: ${io_reason(kind)}"
+            return
+        },
+    }
+    end_rename(mut s)
+    reload(mut s)
+    s.net.select = dest
+    s.net.after = if !s.show_hidden && is_hidden_name(name) {
+        "Created hidden folder ${name}"
+    } else {
+        "Created folder ${name}"
+    }
+    s.net.after_bad = false
+    send_wire(mut s, "op=changed")
+}
+
+fn move_to_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    let dest = std.mem.replace(mut s.net.want_move_dir, "")
+    let paths = std.mem.replace(mut s.net.move_paths, [])
+    let copy = s.net.move_copy
+    s.net.move_copy = false
+    if dest.len() == 0 || paths.len() == 0 { return }
+    let .Ok(c) = try take_link(h, s.net.at) else {
+        s.moving.problem = "Cannot reach the server"
+        return
+    }
+    defer give_link(h, move c)
+    try { sftp_mkdir_all(mut c, dest)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.moving.problem = "Cannot create folder: ${io_reason(kind)}"
+            return
+        },
+    }
+    close_move(mut s)
+    s.marks = Set.new<str>()
+    s.anchor = .None
+    let op: Transfer = if copy { .Copy } else { .Move }
+    s.batch = DragBatch { paths, dir: dest, op, from: s.net.at.clone() }
+    continue_batch(mut s, false)
+}
+
 fn work_label(w: Work, done: u64, total: u64) -> str {
     let what = match w {
         .Carry { src, op, .. } => "${if op is .Move { "Moving" } else { "Copying" }} ${folder_name(src, "")}",
@@ -534,7 +631,7 @@ pub fn take_report(mut s: State, move r: Report) needs { std.sys.Fs } {
             }
             if s.batch.paths.len() > 0 {
                 match result {
-                    .Clash => s.clash = Clash { src, dir, op, from },
+                    .Clash => { s.clash = Clash { src, dir, op, from }; s.confirm_focus_ok = false },
                     .Done { .. } => {
                         s.batch.done += 1
                         continue_batch(mut s, false)
@@ -544,7 +641,7 @@ pub fn take_report(mut s: State, move r: Report) needs { std.sys.Fs } {
                 return
             }
             match result {
-                .Clash => s.clash = Clash { src, dir, op, from },
+                .Clash => { s.clash = Clash { src, dir, op, from }; s.confirm_focus_ok = false },
                 .Done { dest, .. } => {
                     reload(mut s)
                     let text = "${transfer_done(op)} ${folder_name(dest, "")} to ${folder_name(dir, s.home)}"
@@ -634,6 +731,8 @@ fn settle_net(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
         .Err(_) => (),
     }
     if s.net.want_rename.len() > 0 { rename_remote(mut s, h) }
+    if s.net.want_mkdir.len() > 0 { mkdir_remote(mut s, h) }
+    if s.net.want_move_dir.len() > 0 { move_to_remote(mut s, h) }
     if s.net.want_delete_check.len() > 0 { check_delete_remote(mut s, h) }
     if s.net.to_delete.len() > 0 { delete_remote(mut s, h) }
     if s.net.want_undo { undo_remote(mut s, h) }

@@ -29,7 +29,7 @@ In the native window, a key press goes to the first layer that claims it:
 
 1. **macOS menu bar**: `Cmd+H`, `Cmd+Option+H`, `Cmd+M`, `Cmd+Ctrl+F`, `Cmd+Q`.
 2. **Window overlay**: the window's command palette, settings, or close confirmation. While one is open, it takes all keys.
-3. **Files forwarding**: `Esc` cancels a drag between splits, `Cmd+R` and `Cmd+Enter` on macOS go to `files` for renaming and opening in the default app, and `Cmd+E` (`Ctrl+Shift+B` on Linux) switches SSH files mode.
+3. **Files forwarding**: `Esc` cancels a drag between splits, `Cmd+R`, `Cmd+Enter`, `Cmd+Z`, `Cmd+Delete`, and `Cmd+Backspace` on macOS go to `files` for renaming, opening in the default app, undoing, and deleting (or clearing before the cursor when editing text), and `Cmd+E` (`Ctrl+Shift+B` on Linux) switches SSH files mode.
 4. **Editor forwarding**: `Mod` with C, X, V, A, S, Z, F, W, plus `Cmd+Shift+Z` on macOS, while the editor is focused.
 5. **Window shortcuts**: everything in the [window shortcuts table](#window-shortcuts).
 6. **Pane shortcuts**: select all, the extra `Ctrl+Shift` copy, paste, and find keys on macOS, and the pane's find bar or paste confirmation.
@@ -56,7 +56,7 @@ These are unused by this project in the native window. Check again before relyin
 |---|---|
 | Window-wide on macOS | `Cmd` with B, I, J, O, U, Y |
 | Window-wide on Linux and Windows | `Ctrl+Shift` with D, H, I, J, M, R, U, Y |
-| Files browser | `Ctrl` with F, G, L, N, T, V, X, and `F10`, `F12` |
+| Files browser | `Ctrl` with F, L, T, V, and `F10`, `F12` |
 | Editor Normal mode | `K`, `Q`, `U`, `[`, `]`, `\`, `!` (`Ctrl+K` and `Ctrl+W` are used only in Markdown and HTML files) |
 | Editor `Space` menu | Any key not listed under [Space menu](#space-menu), such as `b`, `c`, `d`, `g` |
 
@@ -65,11 +65,7 @@ These are unused by this project in the native window. Check again before relyin
 | Key | Where | What happens |
 |---|---|---|
 | `q` | Help screen with an empty search | Closes help, so a search cannot start with `q`. Run `help quit` to search for such a word. |
-| `g`, `q`, `.`, `Space` | Files browser with an empty search | These run commands, so a search cannot start with them. |
-| `Left`, `Right` | Files browser while searching | These control previews and navigation. Use modified arrows to move by word in the search box. |
-| `Home`, `End`, `Ctrl+A`, `Ctrl+E` | Files browser while searching | These move the caret in the search box and also jump to the first or last list item. |
-| `Enter` | Files confirmation dialogs | The dialog focuses Cancel first, so `Enter` cancels. The handler in `files/view.blood` intends `Enter` to confirm, but the dialog receives the key first. |
-| `Ctrl+C` | Files browser | Quits `files`, including from a confirmation dialog or during a drag. While a status notice is showing, the first press only clears the notice. |
+| `q`, `.`, `Space` | Files browser with an empty search | These run commands, so a search cannot start with them. |
 | `Ctrl+Shift+Up`, `Ctrl+Shift+Down` | Native window on Linux and Windows | Next assigns these to both split focus and prompt jumping. Prompt jumping wins, so moving focus up or down has no key. |
 | `Ctrl+Shift+Z` | Editor in the native window on Linux and Windows | Undoes in the editor, so split zoom is unavailable there. There is also no `Mod` redo on these systems. |
 | `Cmd+K` / `Ctrl+Shift+K` | Editor in the native window | The editor accepts this to open its palette, but the window uses it to clear scrollback. |
@@ -97,7 +93,7 @@ These are unused by this project in the native window. Check again before relyin
 | `h` / `l` | type | type | — | — | prev / next | left / right | — | left / right |
 | `n` | type | type | — | next match | next page | next sheet | — | next match |
 | `p` | type | type | — | edit | prev page | prev sheet | — | put after |
-| `g` | type | `cd` here ¹ | top | top | first page | first row | — | `g` prefix |
+| `g` | type | type | top | top | first page | first row | — | `g` prefix |
 | `G` | type | type | bottom | bottom | last page | last row | — | last line |
 | `t` | type | type | back to pages ² | split or full | text or grid | drawn pages | — | till char |
 | `e` | type | type | — | edit | — | — | — | end of word |
@@ -106,9 +102,9 @@ These are unused by this project in the native window. Check again before relyin
 | `Ctrl+P` | previous entry | toggle preview ³ | — | — | — | — | — | up |
 | `Ctrl+O` | accept and next | open in app | — | jump back | — | — | — | jump back |
 | `Ctrl+D` | exit or delete | page down | — | half page down | — | page down | — | half page down |
-| `Ctrl+G` | enable one click | — | — | — | — | — | — | file info |
+| `Ctrl+G` | enable one click | `cd` here ³ | — | — | — | — | — | file info |
 
-¹ Only when the search box is empty. ² Only in the text view of a PDF or Office document. ³ Except in the native window on macOS, which uses `Cmd+R` and `Cmd+P`. ⁴ In the split view, returns to the editor.
+¹ Only when the search box is empty. ² Only in the text view of a PDF or Office document. ³ Except in the native window on macOS, which uses `Cmd+R`, `Cmd+P`, and `Cmd+G`. ⁴ In the split view, returns to the editor.
 
 ## Native window
 
@@ -249,21 +245,27 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `Shift+Up` / `Shift+Down` | Select a range from the starting row. Reverse direction to shrink it. | Files list and search results |
 | `F6` | Keep the current item selected while moving, or release it | Files list and search results |
 | `F7` / `F8` | Copy names / full paths, one per line, for the highlighted selection | Files list and search results |
+| `Ctrl+N` | Create a new folder in the current folder with its default name highlighted | Files list |
+| `Ctrl+X` | Move or copy the highlighted selection to a folder via popup (creates missing folders; `Ctrl+T` switches Move/Copy) | Files list and search results |
+| `F10`, `Ctrl+L` | Open the Actions palette (fuzzy search every button, filter, sort, pin, split, preview, and file action) | Files list, search results, and preview |
+| `Ctrl+T` | Open the Terminal here menu (open shell on right or bottom) | Local Files in the native window |
 | `F9` | Open a shell split on the right in the highlighted folder or the highlighted file's containing folder | Local Files in the native window |
-| `Delete` (on Mac, with or without `Fn`) | Confirm deletion of selected files and empty folders (prompts for Force delete if a folder is non-empty). Cancel is selected first. | Files list with empty search |
+| `F12` / `Shift+F12` | Cycle sort column (`Name`, `Kind`, `Size`, `Modified`) / reverse sort order | Files list and search results |
+| `Cmd+Delete` (macOS; with or without `Fn`), `Ctrl+Delete` | Confirm deletion of selected files and empty folders (prompts for Force delete if a folder is non-empty). Cancel is selected first. | Files list and search results |
+| `Delete` (forward Delete; `Fn+Delete` on Mac) | Does nothing and shows a status bar hint for the delete shortcut | Files list with empty search |
 | `Cmd+Z` on macOS in Next, `Ctrl+Z` | Undo the last move, deletion or rename in this pane. For a drop across splits, undo in the destination pane. | Files list with empty search |
 | `F11` | Undo the last file operation, including while searching | Files list and search results |
 | `PageUp` / `PageDown` | Move one page | Files list with preview closed |
 | `Ctrl+U` | Move one page up | Files list with empty search |
 | `Ctrl+D` | Move one page down | Files list |
-| `Home` / `End` | First / last item | Files list |
+| `Ctrl+A` | Select all visible items | Files list with empty search |
+| `Home` / `End` | First / last item (or start / end of search text while searching) | Files list |
 | `Enter` | Enter the selected folder or open the file | Files list and search results |
 | `Right` | Expand a folder inline, then select its first visible child | Files list with empty search |
-| `Right` | Preview a file, then focus its preview | Files list and search results |
-| `Left` | Close the preview first, then collapse an expanded folder, select a nested item's parent, or go up from the top level | Files list |
-| `Left` | Close the preview, or go up a folder if closed | Files search results |
-| `Backspace` | Go up a folder | Files list with empty search on Linux and Windows |
-| `Backspace` (`Delete` on Mac) | Delete a character | Files list while searching |
+| `Right` | Preview a file, then focus its preview | Files list with empty search |
+| `Left` | Close the preview first, then collapse an expanded folder, select a nested item's parent, jump to the first row, or go up from the first row (fresh press) | Files list with empty search |
+| `Left` / `Right` | Move the caret left / right in the search box | Files list while searching |
+| `Backspace` (`Delete` on Mac) | Delete a character (does nothing when search is empty) | Files list while searching |
 | `Tab` / `Shift+Tab` | Next / previous filter, including pinned extension filters | Files list |
 | `Ctrl+B` | Open the pins menu to pin or unpin the current folder, create an extension filter, or manage pins | Files list |
 | `.` | Show or hide hidden items | Files list with empty search |
@@ -276,10 +278,11 @@ The prompt uses Zsh's Emacs keymap. Emacs bindings from your own `~/.zshrc` carr
 | `Space` | Open or close the preview | Files list with empty search |
 | `Cmd+P` | Open or close the preview | Files list, native window on macOS |
 | `Ctrl+P` | Open or close the preview | Files list, everywhere else |
-| `g` | Leave and `cd` to this folder | Files list with empty search |
+| `Cmd+G` | Leave and `cd` to this folder | Files list, native window on macOS |
+| `Ctrl+G` | Leave and `cd` to this folder | Files list, everywhere else |
 | `q` | Quit | Files list with empty search |
-| `Esc` | Return to the current row, then search, then close the preview, then quit | Files list |
-| `Ctrl+C` | Quit | Files list, preview, drag, dialogs |
+| `Esc` | Clear selection, unfocus preview, clear search, close preview, then quit | Files list |
+| `Ctrl+C` | Cancel the active overlay, menu, dialog, or drag; clear a status notice on first press; otherwise quit | Files list, preview, drag, dialogs |
 
 ### Preview panel
 
@@ -288,7 +291,11 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 | Shortcut | Action | Active in |
 |---|---|---|
 | `Up` / `Down` | Scroll the preview or turn a drawn page. Before focus, selection changes update the preview. | Files preview focused with `Right` |
-| `Left` | Close the preview and return to the list | Files preview |
+| `Left` / `Right` | Pan a table preview sideways | Files `.Table` preview focused with `Right` |
+| `Home`, `g` / `End`, `G` | Jump to top / bottom, or first / last drawn page | Files preview focused with `Right` |
+| `=` | Reset the preview split width | Files preview focused with `Right` |
+| `Esc` | Return focus to the list (press again to close preview) | Files preview focused with `Right` |
+| `Left` | Close the preview and return to the list | Files non-table preview |
 | `PageUp` / `PageDown` | Scroll the preview, or turn a drawn page | Files preview |
 | `Shift+Left` / `Shift+Right` | Move the divider left / right to resize the preview | Files preview |
 | Drag the divider | Resize the preview | Files preview |
@@ -303,7 +310,7 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 |---|---|---|
 | `Enter` | Save the new name | Rename field |
 | `Esc`, `Ctrl+C` | Cancel | Rename field |
-| `Left` / `Right` | Move the caret | Rename field |
+| `Left` / `Right` | Move the caret left / right | Rename and search fields |
 | `Alt+Left` / `Alt+Right`, `Ctrl+Left` / `Ctrl+Right` | Move by word | Rename and search fields |
 | `Home`, `Ctrl+A` / `End`, `Ctrl+E` | Start / end of text | Rename and search fields |
 | `Backspace` / `Delete` | Delete before / after the caret | Rename and search fields |
@@ -311,25 +318,40 @@ The panel appears when the view is at least 90 columns wide. In a narrower view,
 | `Ctrl+U` / `Ctrl+K` | Delete to the start / end | Rename and search fields |
 | `Ctrl+Z` | Undo | Rename and search fields |
 | `Ctrl+Y`, `Ctrl+Shift+Z` | Redo | Rename and search fields (use `Ctrl+Y` in the native window on Linux and Windows) |
-| `Mod+V` | Paste | Rename field (the search box ignores pasted text) |
+| `Mod+V` | Paste | Rename and search fields |
 
 ### Dragging and dialogs
 
 | Shortcut | Action | Active in |
 |---|---|---|
 | Hold `Option`/`Alt` or `Ctrl` | Copy instead of move | Files drag |
-| `Esc` | Cancel the drag | Files drag |
+| `Esc`, `Ctrl+C` | Cancel the drag | Files drag |
 | Wheel | Scroll the list | Files drag |
-| `Tab` / `Shift+Tab` | Switch between Cancel and confirm | Files dialogs |
-| `Enter`, `Space` | Press the focused button (Cancel at first) | Files dialogs |
-| `Esc` | Cancel | Files dialogs |
+| `Tab` / `Shift+Tab`, `Left` / `Right` | Switch between Cancel and confirm | Files confirmation dialogs |
+| `Home` / `End` | Focus Cancel / confirm | Files confirmation dialogs |
+| `Enter`, `Space` | Press the focused button (Cancel at first) | Files confirmation dialogs |
+| `d` / `D` | Confirm delete (or Force delete) / download | Delete and Download dialogs |
+| `k` / `K` | Confirm Keep both | Name clash dialog |
+| `o` / `O` | Confirm Open / Overwrite | Open executable, external app, and Overwrite dialogs |
+| `c` / `C`, `Esc`, `Ctrl+C` | Cancel | Files confirmation dialogs |
+| `Tab` / `Shift+Tab` | Cycle input, Move/Copy mode, Cancel, and confirm | Files move/copy dialog |
+| `Ctrl+T` | Toggle between Move and Copy | Files move/copy dialog |
+| `Up` / `Down` | Pick a matching folder suggestion | Files move/copy dialog |
+| `Enter` | Accept highlighted suggestion, or move/copy items (creating missing folders) | Files move/copy dialog |
+| `Ctrl+A` | Select the whole destination path or field | Files move/copy dialog, pin editor, and inline rename/new folder |
+| `Esc`, `Ctrl+C` | Cancel | Files move/copy dialog, menus, pin manager, pin editor, Actions palette |
+| `Up` / `Down`, `j` / `k`, `Home` / `End`, `Enter` | Navigate and run items | Pins menu, Manage pins, Terminal here menu |
+| `r` / `d` (or `b`) | Open terminal on right / bottom | Terminal here menu |
+| `e`, `d`/`r`/`Delete`, `J`/`K` (`Shift+Down`/`Shift+Up`) | Rename, remove, or reorder the highlighted pin | Manage pins |
+| `Up` / `Down`, `Ctrl+P` / `Ctrl+N`, `Tab` / `Shift+Tab`, `PageUp` / `PageDown`, `Enter` | Filter, navigate, and run any command | Actions palette (`F10`, `Ctrl+L`) |
 
 ### Mouse
 
 | Action | Result | Active in |
 |---|---|---|
 | Drag a highlighted row | Show up to five names and the remaining count beside the pointer. A selected folder includes its children once. | Files list and search results |
-| Click Copy name, Copy path or Delete | Act on the highlighted selection. Delete asks for confirmation. | Files list and search results selection bar |
+| Click Copy name, Copy path, Move or Delete | Act on the highlighted selection. Move opens a destination folder popup; Delete asks for confirmation. | Files list and search results selection bar |
+| Click `+ Folder` | Show a new folder row at the top with its name highlighted for renaming (`Enter` creates, `Esc` cancels) | Files top bar |
 | Click Undo | Undo the last move, deletion or rename in this pane | Files status bar |
 | Click `Terminal here ▾` | Open a menu to launch a shell on the right or bottom at the highlighted folder or file's parent (`Esc` or click outside to close) | Local Files toolbar in native windows at least 96 columns wide |
 | Click a folder name | Enter it | Files list |
@@ -362,8 +384,8 @@ The files shortcuts above also apply in SSH files mode in the native window, wit
 | `Esc` | Cancel a running transfer or remote search first | SSH files mode while work is running |
 | `Esc` | Return to the terminal | SSH files mode with empty search and no preview |
 | `q` | Return to the terminal | SSH files mode with empty search |
-| `g` | Return and `cd` the remote shell to this folder | Remote view in SSH files mode with empty search |
-| `g` | Explain that this works in the remote view | Local view in SSH files mode with empty search |
+| `Cmd+G` (macOS), `Ctrl+G` (Linux) | Return and `cd` the remote shell to this folder | Remote view in SSH files mode |
+| `Cmd+G` (macOS), `Ctrl+G` (Linux) | Explain that this works in the remote view | Local view in SSH files mode |
 | `Cmd+W` (macOS), `Ctrl+Shift+W` (Linux) | Return to the terminal and keep the SSH session | SSH files mode |
 | `Cmd+Option+W` (macOS), `Ctrl+Alt+Shift+W` (Linux) | Return to the terminal; press again there to close the tab | SSH files mode |
 | Click × on the tab | Return to the terminal; click again there to close the tab | Tab showing SSH files mode |

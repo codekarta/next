@@ -231,6 +231,12 @@ test "modified clicks and ctrl+o open externally" {
             let app = tui.TestApp.new<Msg>(120, 24)
             app.draw { mut v => draw(mut s, mut v) }
             assert app.contains("Open in external app?")
+            // Cancel is focused first; Enter cancels safely, O or Tab+Enter confirms.
+            send(mut s, press(terminal.KEY_ENTER))
+            assert s.launch == "" && !s.confirm_external
+            click_at(mut s, 5, 7, terminal.MOD_CTRL)
+            assert s.confirm_external
+            send(mut s, press(terminal.KEY_TAB))
             send(mut s, press(terminal.KEY_ENTER))
             assert s.launch == b && s.pending is .Stay && !s.confirm_external
             s.launch = ""

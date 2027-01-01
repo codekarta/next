@@ -142,11 +142,15 @@ test "remote views take drags and leave without exiting" {
         assert s.net.work is .Carry { keep_both, from, .. } && keep_both && from.id == "bbbbbbbb"
         s.net.work = .Idle
 
-        send(mut s, press('g'))
+        send(mut s, chord_ev('g', terminal.MOD_CTRL))
         assert s.outbox == "" && s.notice_bad
         let _ = wire(mut s, "t;show;${hex_encode("/srv")};1")
         assert s.dir == "/srv" && s.net.want_list
-        send(mut s, press('g'))
+        send(mut s, chord_ev('g', terminal.MOD_CTRL))
+        assert s.outbox.contains("op=back;path=${hex_encode("/srv")}")
+        s.outbox = ""
+        s.cmd_rename = true
+        send(mut s, chord_ev('g', terminal.MOD_SUPER))
         assert s.outbox.contains("op=back;path=${hex_encode("/srv")}")
         s.outbox = ""
         assert !(on_event(mut s, press('q'), []) is .Quit)

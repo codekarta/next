@@ -302,6 +302,19 @@ priv fn fd_ext_key(app: BtApp, wi: u64, ev: ui.engine.HostEvent) -> Option<PaneI
     fd_cmd_key(app, wi, ev)
 }
 
+/// The focused `files` split when `ev` is Cmd+Backspace or Cmd+Delete on macOS.
+priv fn fd_delete_key(app: BtApp, wi: u64, ev: ui.engine.HostEvent) -> Option<(PaneId, str)> {
+    let msg = if ev.a == ui.engine.HOST_KEY_BACKSPACE || ev.a == 8i32 {
+        "delete-back"
+    } else if ev.a == ui.engine.HOST_KEY_DELETE {
+        "delete"
+    } else {
+        return .None
+    }
+    let .Some(pane) = fd_cmd_key(app, wi, ev) else { return .None }
+    .Some((pane, msg))
+}
+
 /// The focused `files` split when `ev` is a key pressed with only Cmd on macOS.
 priv fn fd_cmd_key(app: BtApp, wi: u64, ev: ui.engine.HostEvent) -> Option<PaneId> {
     if ev.kind != ui.engine.EV_KEY { return .None }
@@ -333,6 +346,10 @@ priv fn fd_on_event(mut app: BtApp, win_id: u64, wi: u64, ev: ui.engine.HostEven
         if fd_ext_key(app, wi, ev) is .Some(target) {
             // Holding the keys down should open the file once.
             if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { fd_send(mut app, wi, target, "ext", mux) }
+            return true
+        }
+        if fd_delete_key(app, wi, ev) is .Some((target, msg)) {
+            if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { fd_send(mut app, wi, target, msg, mux) }
             return true
         }
         let .Some((pane, msg)) = fd_ext_click(app, wi, ev) else { return false }
@@ -1598,8 +1615,18 @@ test "file drag cmd-click in files is handed over for external opening" {
         // Cmd+Shift+Enter stays with split zoom.
         assert fd_ext_key(app, 0u64, dmtm_host_event(ui.engine.EV_KEY, 3u32, ui.engine.HOST_KEY_ENTER, 0i32)) is .None
         assert bt_handle_host_event(mut app, 1u64, cmd_enter, "", mux, 0u64)
+        let cmd_bs = dmtm_host_event(ui.engine.EV_KEY, 1u32, ui.engine.HOST_KEY_BACKSPACE, 0i32)
+        let cmd_del = dmtm_host_event(ui.engine.EV_KEY, 1u32, ui.engine.HOST_KEY_DELETE, 0i32)
+        assert fd_delete_key(app, 0u64, cmd_bs) == .Some((p1, "delete-back"))
+        assert fd_delete_key(app, 0u64, cmd_del) == .Some((p1, "delete"))
+        assert fd_delete_key(app, 0u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_BACKSPACE, 0i32)) is .None
+        assert fd_delete_key(app, 0u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_DELETE, 0i32)) is .None
+        assert bt_handle_host_event(mut app, 1u64, cmd_bs, "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, cmd_del, "", mux, 0u64)
         app.platform = ui.terminal.HostPlatform.Other
         assert fd_ext_key(app, 0u64, cmd_enter) is .None
+        assert fd_delete_key(app, 0u64, cmd_bs) is .None
+        assert fd_delete_key(app, 0u64, cmd_del) is .None
         assert fd_rename_key(app, 0u64, cmd_r) is .None
         assert fd_ext_click(app, 0u64, down) is .None
     }

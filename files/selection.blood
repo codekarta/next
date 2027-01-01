@@ -73,6 +73,7 @@ fn top_level_paths(paths: Vec<str>) -> Vec<str> {
 fn clear_delete(mut s: State) {
     s.deleting = []
     s.delete_force = false
+    s.delete_focus_ok = false
     s.delete_non_empty = []
     s.delete_unreadable = 0
     s.delete_dirs = 0
@@ -121,6 +122,7 @@ fn ask_delete(mut s: State) needs { std.sys.Fs } {
     s.deleting = paths
     s.delete_dirs = dirs
     s.delete_force = non_empty.len() > 0 || unreadable > 0
+    s.delete_focus_ok = false
     s.delete_non_empty = non_empty
     s.delete_unreadable = unreadable
 }
@@ -146,6 +148,7 @@ fn check_delete_remote(mut s: State, h: Hub) needs { std.sys.Process } {
     s.deleting = paths
     s.delete_dirs = dirs
     s.delete_force = non_empty.len() > 0 || unreadable > 0
+    s.delete_focus_ok = false
     s.delete_non_empty = non_empty
     s.delete_unreadable = unreadable
 }
@@ -283,6 +286,36 @@ fn delete_remote(mut s: State, h: Hub) needs { std.sys.Fs, std.sys.Process } {
         if (try stash_remote(mut c, path, s.now, mut folders, force)) is .Ok(change) { items.push(move change) }
     }
     deleted(mut s, paths.len(), move items, dirs, blocked)
+}
+
+fn delete_dialog_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    match choice_dialog_key(mut s.delete_focus_ok, ev, 'd', 'D') {
+        1 => { clear_delete(mut s); .Redraw },
+        2 => { confirm_delete(mut s); .Redraw },
+        3 => .Redraw,
+        _ => .None,
+    }
+}
+
+fn draw_delete_dialog(s: State, mut v: tui.View<Msg>) {
+    let (ok_pre, ok_key, ok_post) = if s.delete_force { ("Force ", "d", "elete") } else { ("", "D", "elete") }
+    let hint = if s.delete_force { "D force deletes · C/Esc/^C cancels · Tab/←→ switches" } else { "D deletes · C/Esc/^C cancels · Tab/←→ switches" }
+    draw_choice_dialog(
+        mut v,
+        "delete",
+        delete_title(s),
+        delete_prompt(s),
+        hint,
+        ok_pre,
+        ok_key,
+        ok_post,
+        true,
+        s.delete_focus_ok,
+        .DeleteYes,
+        .DeleteNo,
+        "delete-yes",
+        "delete-no",
+    )
 }
 
 fn range_key(ev: terminal.Event) -> bool {

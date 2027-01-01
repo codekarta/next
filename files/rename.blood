@@ -1,10 +1,14 @@
 namespace files
 
 /// The item whose name is being edited in its row. An empty `path` means none.
+/// When `creating` is true, row 0 is a draft folder not yet created on disk.
+/// When `selected` is true, the whole text is highlighted so typing replaces it.
 pub struct Renaming {
     pub path: str = "",
     pub input: tui.TextInputState = tui.TextInputState.single_line(),
     pub problem: str = "",
+    pub creating: bool = false,
+    pub selected: bool = false,
 }
 
 /// Where the extension starts, or the end of `name` when there is none.
@@ -85,11 +89,125 @@ fn start_rename(mut s: State) {
     }
 }
 
+fn is_printable_key(code: u32, mods: u8) -> bool {
+    let plain = mods == 0 || mods == terminal.MOD_SHIFT
+    if !plain { return false }
+    if code < 32 || code == 127 || code >= 0x110000 { return false }
+    if code >= 0xE000 && code <= 0xF8FF { return false }
+    true
+}
+
+/// Returns the first unused name like "New folder", "New folder 2", ...
+pub fn free_folder_name(dir: str, existing: Vec<Entry>, check_disk: bool) -> str needs { std.sys.Fs } {
+    for n in 1u64..10000 {
+        let name = if n == 1 { "New folder" } else { "New folder ${n}" }
+        let taken = false
+        for entry in existing {
+            if entry.name == name { taken = true; break }
+        }
+        if !taken && check_disk && path_taken(std.path.join(dir, name)) {
+            taken = true
+        }
+        if !taken { return name }
+    }
+    "New folder"
+}
+
+/// Creates a new folder named `name` inside `dir` without replacing anything.
+pub fn create_folder(dir: str, name: str) -> Outcome needs { std.sys.Fs } {
+    let problem = name_problem(name)
+    if problem.len() > 0 { return failed(problem) }
+    let dest = std.path.join(dir, name)
+    if path_taken(dest) { return failed("${name} already exists here") }
+    try { std.sys.Fs.create_dir_mode(dest, 0o755)? } catch {
+        std.sys.IoError { kind, .. } => return failed("Cannot create folder: ${io_reason(kind)}"),
+    }
+    .Done { dest }
+}
+
+fn start_new_folder(mut s: State) needs { std.sys.Fs } {
+    if s.drag.src.len() > 0 || s.error.len() > 0 || s.batch.paths.len() > 0 || !(s.net.working is .Idle) { return }
+    end_drag(mut s)
+    close_pin_overlays(mut s)
+    s.term_menu = false
+    clear_confirm(mut s)
+    s.notice = ""
+    if s.renaming.path.len() > 0 { end_rename(mut s) }
+    let need_view = false
+    if s.search.text().len() > 0 {
+        s.search.clear()
+        need_view = true
+    }
+    if !(s.filter is .All || s.filter is .Folders) {
+        choose_builtin(mut s, .All)
+        need_view = true
+    }
+    if need_view { apply_view(mut s) }
+    s.marks = Set.new<str>()
+    s.anchor = .None
+    let name = free_folder_name(s.dir, s.folder, !on_remote(s))
+    let draft_path = std.path.join(s.dir, name)
+    let draft = Entry {
+        name: name.clone(),
+        path: draft_path.clone(),
+        kind: .Folder,
+        is_dir: true,
+        hidden: false,
+        size: 0,
+        modified_ns: 0,
+        depth: 0,
+    }
+    let draft_idx = s.entries.len()
+    s.entries.push(move draft)
+    let next_visible = Vec.with_capacity<u64>(s.visible.len() + 1)
+    next_visible.push(draft_idx)
+    for i in s.visible { next_visible.push(i) }
+    s.visible = next_visible
+    s.table.select(0, s.visible.len(), s.view_rows)
+    s.renaming = Renaming { path: draft_path, creating: true, selected: true }
+    s.renaming.input.set_text(name)
+}
+
 fn end_rename(mut s: State) {
+    let was_creating = s.renaming.creating
     s.renaming = Renaming {}
+    if was_creating { browse_rows(mut s) }
+}
+
+fn finish_create(mut s: State) needs { std.sys.Fs } {
+    let name = s.renaming.input.text()
+    let problem = name_problem(name)
+    if problem.len() > 0 {
+        s.renaming.problem = problem
+        return
+    }
+    if on_remote(s) {
+        s.net.want_mkdir = name
+        return
+    }
+    match create_folder(s.dir, name) {
+        .Done { dest } => {
+            end_rename(mut s)
+            reload(mut s)
+            select_path(mut s, dest)
+            let msg = if !s.show_hidden && is_hidden_name(name) {
+                "Created hidden folder ${name}"
+            } else {
+                "Created folder ${name}"
+            }
+            s.notice = msg
+            s.notice_bad = false
+            send_wire(mut s, "op=changed")
+        },
+        .Failed { reason } => s.renaming.problem = reason,
+    }
 }
 
 fn finish_rename(mut s: State) needs { std.sys.Fs } {
+    if s.renaming.creating {
+        finish_create(mut s)
+        return
+    }
     let src = s.renaming.path.clone()
     let name = s.renaming.input.text()
     let old = folder_name(src, "")
@@ -116,6 +234,38 @@ fn finish_rename(mut s: State) needs { std.sys.Fs } {
     }
 }
 
+fn clear_selected_input(mut input: tui.TextInputState, mut selected: bool) -> bool {
+    if !selected { return false }
+    input.clear()
+    selected = false
+    true
+}
+
+fn apply_selected_key(mut input: tui.TextInputState, mut selected: bool, key: tui.KeyEvent) -> (bool, tui.InputAction) {
+    if tui.matches_chord(tui.chord('a', terminal.MOD_CTRL), terminal.Event.Key { code: key.code, mods: key.mods, kind: key.kind }) {
+        selected = true
+        let _ = input.handle_key(tui.KeyEvent { code: terminal.KEY_END })
+        return (true, .None)
+    }
+    if !selected { return (false, .None) }
+    let ev = terminal.Event.Key { code: key.code, mods: key.mods, kind: key.kind }
+    if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_DELETE, 0), ev)
+        || tui.matches_chord(tui.chord('w', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord('u', terminal.MOD_CTRL), ev) {
+        input.clear()
+        selected = false
+        return (true, .Changed)
+    }
+    if is_printable_key(key.code, key.mods) {
+        input.clear()
+        selected = false
+        return (false, .None)
+    }
+    selected = false
+    (false, .None)
+}
+
 fn rename_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
     if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
         end_rename(mut s)
@@ -127,6 +277,11 @@ fn rename_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs
     }
     let .Some(key) = key_event(ev) else { return .None }
     if key.kind == terminal.KEY_RELEASE { return .None }
+    let (handled, sel_act) = apply_selected_key(mut s.renaming.input, mut s.renaming.selected, key)
+    if handled {
+        if sel_act is .Changed { s.renaming.problem = "" }
+        return .Redraw
+    }
     match s.renaming.input.handle_key(key) {
         .Changed => s.renaming.problem = "",
         .Submit => finish_rename(mut s),

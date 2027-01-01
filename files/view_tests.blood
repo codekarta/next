@@ -17,7 +17,7 @@ test "browser chrome shows search and filters" {
         assert app.contains("PDF")
         assert app.contains("Sheet")
         assert app.contains("Hidden off")
-        assert app.contains("g cd here")
+        assert app.contains("ctrl+g cd here")
         assert app.contains("esc close")
         assert app.contains("Name")
     }
@@ -194,8 +194,23 @@ test "Home clears search and filters without changing the starting directory" {
         assert s.dir == home && s.start_dir == start
         assert at_home(s)
         assert s.filter is .All && s.search.text().len() == 0
+        let go_here = terminal.Event.Key { code: 'g', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+        assert s.search.text().len() == 0
         app.draw { mut v => draw(mut s, mut v) }
-        assert app.contains("g cd here")
+        assert app.contains("ctrl+g cd here")
+        s.cmd_rename = true
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("⌘G cd here")
+        route(mut app, mut s, press('g'))
+        assert s.pending is .Stay && s.search.text() == "g"
+        route(mut app, mut s, go_here)
+        assert s.pending is .Stay
+        for ev in app.feed_bytes(std.bytes.of_str("\u{1b}[103;9u")) { route(mut app, mut s, ev) }
+        assert s.pending is .GoHere
+        s.pending = .Stay
+        s.cmd_rename = false
+        route(mut app, mut s, go_here)
+        assert s.pending is .GoHere
         std.r#test.TempDir.close(move tmp)?
     }
 }

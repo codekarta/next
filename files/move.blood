@@ -1,0 +1,414 @@
+namespace files
+
+/// State for the popup that moves or copies selected items into a folder (creating it if needed).
+pub struct Moving {
+    pub open: bool = false,
+    pub copy: bool = false,
+    pub paths: Vec<str> = [],
+    pub input: tui.TextInputState = tui.TextInputState.single_line(),
+    pub problem: str = "",
+    pub selected: bool = false,
+    /// 0 = destination input, 1 = Move/Copy mode toggle, 2 = Cancel, 3 = confirm button.
+    pub focus: u8 = 0,
+    pub suggestions: Vec<str> = [],
+    pub suggest_idx: Option<u64> = .None,
+}
+
+/// Default text for the move/copy popup: the current folder with a trailing slash so
+/// typing a new folder name appends cleanly instead of merging into the last segment.
+pub fn default_move_path(dir: str) -> str {
+    if dir.len() == 0 { return "" }
+    if dir == "/" || dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+/// Resolves a user-entered folder name or path relative to `dir` (expanding leading `~`
+/// against `home` when provided). Returns `(normalized_path, problem)`.
+pub fn resolve_move_path(raw: str, dir: str, home: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 { return ("", "Enter a folder name or path") }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20 || b == 0x7F {
+            return ("", "A path cannot contain control characters")
+        }
+    }
+    let expanded = if home.len() > 0 && trimmed == "~" {
+        home.clone()
+    } else if home.len() > 0 && trimmed.starts_with("~/") {
+        std.path.join(home, trimmed[2..trimmed.len()].clone())
+    } else {
+        trimmed.clone()
+    }
+    let abs = if std.path.is_abs(expanded) {
+        std.path.normalize(expanded)
+    } else {
+        std.path.normalize(std.path.join(dir, expanded))
+    }
+    let clean = if abs.len() > 1 && abs.ends_with("/") {
+        abs[0..abs.len() - 1].clone()
+    } else {
+        abs
+    }
+    (clean, "")
+}
+
+fn close_move(mut s: State) {
+    s.moving = Moving {}
+}
+
+fn update_move_suggestions(mut s: State) needs { std.sys.Fs } {
+    s.moving.suggestions = []
+    s.moving.suggest_idx = .None
+    if on_remote(s) { return }
+    let raw = s.moving.input.text().trim().clone()
+    if raw.len() == 0 { return }
+    let expanded = if s.home.len() > 0 && raw == "~" {
+        "${s.home}/"
+    } else if s.home.len() > 0 && raw.starts_with("~/") {
+        std.path.join(s.home, raw[2..raw.len()].clone())
+    } else if std.path.is_abs(raw) {
+        raw.clone()
+    } else {
+        std.path.join(s.dir, raw)
+    }
+    let (base, prefix) = if expanded.ends_with("/") {
+        (expanded.clone(), "")
+    } else {
+        let p = parent_path(expanded)
+        let leaf = folder_name(expanded, "")
+        (if p == "/" { "/" } else { "${p}/" }, leaf)
+    }
+    let listing = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => return }
+    let folded = std.text.lower(prefix)
+    let out = Vec.new<str>()
+    for item in listing {
+        if !(item.kind is .Dir) {
+            let full = std.path.join(base, item.name)
+            let is_dir_link = (item.kind is .Symlink) && ((try std.sys.Fs.stat(full)) is .Ok(st) && st.kind is .Dir)
+            if !is_dir_link { continue }
+        }
+        if prefix.len() == 0 && item.name.starts_with(".") { continue }
+        if prefix.len() > 0 && !std.text.lower(item.name).starts_with(folded) { continue }
+        if item.name == prefix { continue }
+        out.push("${base}${item.name}/")
+    }
+    out.sort_by { a, b => cmp_text(a, b) }
+    out.truncate(6)
+    s.moving.suggestions = out
+}
+
+fn accept_move_suggestion(mut s: State) needs { std.sys.Fs } {
+    let .Some(i) = s.moving.suggest_idx else { return }
+    if i >= s.moving.suggestions.len() { return }
+    let path = s.moving.suggestions[i].clone()
+    s.moving.selected = false
+    s.moving.input.set_text(path)
+    s.moving.problem = ""
+    update_move_suggestions(mut s)
+}
+
+fn open_move(mut s: State) needs { std.sys.Fs } {
+    open_transfer_dialog(mut s, false)
+}
+
+fn open_transfer_dialog(mut s: State, copy: bool) needs { std.sys.Fs } {
+    if s.drag.src.len() > 0 || s.batch.paths.len() > 0 || !(s.net.working is .Idle) || !(s.net.work is .Idle) {
+        say(mut s, if copy { "Finish the transfer before copying items" } else { "Finish the transfer before moving items" }, true)
+        return
+    }
+    let paths = top_level_paths(chosen(s))
+    if paths.len() == 0 { return }
+    close_pin_overlays(mut s)
+    s.term_menu = false
+    s.palette_open = false
+    clear_confirm(mut s)
+    if s.renaming.path.len() > 0 { end_rename(mut s) }
+    s.notice = ""
+    let start = default_move_path(s.dir)
+    s.moving = Moving { open: true, copy, paths, problem: "", selected: false, focus: 0 }
+    s.moving.input.set_text(start)
+    update_move_suggestions(mut s)
+}
+
+fn move_summary(paths: Vec<str>) -> str {
+    if paths.len() == 0 { return "" }
+    if paths.len() == 1 { return terminal.sanitize(folder_name(paths[0], "")) }
+    let first = terminal.sanitize(folder_name(paths[0], ""))
+    if paths.len() == 2 {
+        return "${first}, ${terminal.sanitize(folder_name(paths[1], ""))}"
+    }
+    "${paths.len()} items including ${first}"
+}
+
+fn confirm_move(mut s: State) needs { std.sys.Fs } {
+    let copy = s.moving.copy
+    let op: Transfer = if copy { .Copy } else { .Move }
+    let (dest, bad) = resolve_move_path(s.moving.input.text(), s.dir, s.home)
+    if bad.len() > 0 {
+        s.moving.problem = bad
+        return
+    }
+    if on_remote(s) {
+        if !dest.starts_with("/") {
+            s.moving.problem = "Enter a full path or folder name"
+            return
+        }
+        let movable = Vec.new<str>()
+        for src in s.moving.paths {
+            let parent = parent_path(src)
+            if parent == src {
+                s.moving.problem = if copy { "The root folder cannot be copied" } else { "The root folder cannot be moved" }
+                return
+            }
+            if !copy && parent == dest { continue }
+            if entry_is_real_dir(s, src) && is_inside(dest, src) {
+                s.moving.problem = "A folder cannot go inside itself"
+                return
+            }
+            movable.push(src.clone())
+        }
+        if movable.len() == 0 {
+            s.moving.problem = "Already in this folder"
+            return
+        }
+        s.net.want_move_dir = dest
+        s.net.move_paths = movable
+        s.net.move_copy = copy
+        return
+    }
+    let exists = false
+    if path_taken(dest) {
+        let target = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest))? } catch {
+            std.sys.IoError { kind, .. } => {
+                s.moving.problem = "Cannot access folder: ${io_reason(kind)}"
+                return
+            },
+        }
+        if !(target.kind is .Dir) {
+            s.moving.problem = "That path is not a folder"
+            return
+        }
+        exists = true
+    }
+    let check_dest = if exists { real_path(dest) } else { dest.clone() }
+    let movable = Vec.new<str>()
+    for src in s.moving.paths {
+        let parent = parent_path(src)
+        if parent == src {
+            s.moving.problem = if copy { "The root folder cannot be copied" } else { "The root folder cannot be moved" }
+            return
+        }
+        let st = try { std.sys.Fs.lstat(src)? } catch {
+            std.sys.IoError { .. } => {
+                s.moving.problem = "${folder_name(src, "")} no longer exists"
+                return
+            },
+        }
+        let real_parent = real_path(parent)
+        if !copy && check_dest == real_parent { continue }
+        if st.kind is .Dir {
+            let name = folder_name(src, "")
+            if is_inside(check_dest, std.path.join(real_parent, name)) {
+                s.moving.problem = "A folder cannot go inside itself"
+                return
+            }
+        }
+        movable.push(src.clone())
+    }
+    if movable.len() == 0 {
+        s.moving.problem = "Already in this folder"
+        return
+    }
+    if !exists {
+        try { std.sys.Fs.make_dir_all(dest)? } catch {
+            std.sys.IoError { kind, .. } => {
+                s.moving.problem = "Cannot create folder: ${io_reason(kind)}"
+                return
+            },
+        }
+    }
+    close_move(mut s)
+    s.marks = Set.new<str>()
+    s.anchor = .None
+    if movable.len() == 1 {
+        if transfer_conflicts(movable[0], dest) {
+            s.clash = Clash { src: movable[0].clone(), dir: dest, op }
+            s.confirm_focus_ok = false
+            return
+        }
+        finish_transfer(mut s, movable[0], dest, op, false)
+        return
+    }
+    s.batch = DragBatch { paths: movable, dir: dest, op, from: s.net.at.clone() }
+    continue_batch(mut s, false)
+}
+
+fn move_key(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        close_move(mut s)
+        return .Redraw
+    }
+    let back = tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
+    if back || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.moving.focus = step_menu_idx(s.moving.focus.to_u64(), 4, !back).to_u8()
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('t', terminal.MOD_CTRL), ev) {
+        s.moving.copy = !s.moving.copy
+        s.moving.problem = ""
+        return .Redraw
+    }
+    if s.moving.focus != 0 {
+        if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) {
+            s.moving.focus = step_menu_idx(s.moving.focus.to_u64(), 4, false).to_u8()
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
+            s.moving.focus = step_menu_idx(s.moving.focus.to_u64(), 4, true).to_u8()
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) { s.moving.focus = 0; return .Redraw }
+        if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { s.moving.focus = 3; return .Redraw }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord(' ', 0), ev) {
+            match s.moving.focus {
+                1 => { s.moving.copy = !s.moving.copy; s.moving.problem = "" },
+                2 => close_move(mut s),
+                3 => confirm_move(mut s),
+                _ => (),
+            }
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('c', 0), ev) || tui.matches_chord(tui.chord('C', 0), ev) {
+            if s.moving.focus == 1 { s.moving.copy = true; s.moving.problem = "" } else { close_move(mut s) }
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('m', 0), ev) || tui.matches_chord(tui.chord('M', 0), ev) {
+            s.moving.copy = false
+            s.moving.problem = ""
+            return .Redraw
+        }
+        return .Redraw
+    }
+    if s.moving.suggestions.len() > 0 {
+        if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+            let next = match s.moving.suggest_idx {
+                .None => 0u64,
+                .Some(i) => (i + 1) % s.moving.suggestions.len(),
+            }
+            s.moving.suggest_idx = .Some(next)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+            let n = s.moving.suggestions.len()
+            let next = match s.moving.suggest_idx {
+                .None => n - 1,
+                .Some(i) => (i + n - 1) % n,
+            }
+            s.moving.suggest_idx = .Some(next)
+            return .Redraw
+        }
+        if s.moving.suggest_idx is .Some(_) && tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            accept_move_suggestion(mut s)
+            return .Redraw
+        }
+        if s.moving.suggest_idx is .Some(_) && tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) && s.moving.input.caret() >= s.moving.input.text().len() {
+            accept_move_suggestion(mut s)
+            return .Redraw
+        }
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        confirm_move(mut s)
+        return .Redraw
+    }
+    let .Some(key) = key_event(ev) else { return .None }
+    let (handled, sel_act) = apply_selected_key(mut s.moving.input, mut s.moving.selected, key)
+    if handled {
+        if sel_act is .Changed {
+            s.moving.problem = ""
+            update_move_suggestions(mut s)
+        }
+        return .Redraw
+    }
+    match s.moving.input.handle_key(key) {
+        .Changed => {
+            s.moving.problem = ""
+            update_move_suggestions(mut s)
+        },
+        .Submit => confirm_move(mut s),
+        .Cancel => close_move(mut s),
+        .None => (),
+    }
+    .Redraw
+}
+
+fn draw_move_dialog(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let count = s.moving.paths.len()
+    let verb = if s.moving.copy { "Copy" } else { "Move" }
+    let ing = if s.moving.copy { "Copying" } else { "Moving" }
+    let title = if count == 1 { "${verb} 1 item" } else { "${verb} ${count} items" }
+    let vw = v.width()
+    let mw: u16 = if vw > 72 { 68 } else if vw > 38 { vw - 4 } else { 34 }
+    let inner: u16 = if mw > 10 { mw - 8 } else { 10 }
+    let input_bg = if s.moving.selected { th.accent.foreground } else { th.raised }
+    let input_fg = if s.moving.selected { th.base } else { th.text.foreground }
+    let mode_focused = s.moving.focus == 1
+    let cancel_focused = s.moving.focus == 2
+    let ok_focused = s.moving.focus == 3
+    let mode_bg = if mode_focused { th.selected } else { th.raised }
+    let cancel_bg = if cancel_focused { th.selected } else { th.raised }
+    let ok_bg = if ok_focused { th.accent.foreground } else { th.raised }
+    let ok_fg = if ok_focused { th.base } else { th.accent.foreground }
+    tui.kit.modal(mut v, "move-dialog", title, tui.Overlay { width: .fixed(mw), height: .Hug }) { mut v =>
+        v.text("${ing} ${move_summary(s.moving.paths)}", width: .Fill, wrap: true, foreground: th.text.foreground)
+        v.text("Destination folder", foreground: th.quiet.foreground)
+        s.moving.input.sync_scroll(inner, 1)
+        if s.moving.focus == 0 {
+            tui.text_input_themed(
+                mut v,
+                "move-dest",
+                mut s.moving.input,
+                "Folder name or path",
+                height: .fixed(1),
+                width: .Fill,
+                border: .Rounded,
+                padding: .x(1),
+                foreground: input_fg,
+                background: input_bg,
+                bold: s.moving.selected,
+            )
+        } else {
+            static_input_box(mut v, "move-dest-ro", s.moving.input.text(), "Folder name or path", input_fg, input_bg)
+        }
+        if s.moving.suggestions.len() > 0 {
+            v.col_keyed("move-sug", width: .Fill, height: .Hug) { mut v =>
+                for i in 0..s.moving.suggestions.len() {
+                    let active = s.moving.suggest_idx == .Some(i)
+                    let bg = if active { th.selected } else { ui.tokens.PackedColor.default() }
+                    let fg = if active { th.title.foreground } else { th.quiet.foreground }
+                    v.row_keyed("msug${i}", width: .Fill, height: .fixed(1), padding: .x(1), background: bg) { mut v =>
+                        v.text_untrusted(s.moving.suggestions[i], width: .Fill, height: .fixed(1), cut: .Left, foreground: fg, bold: active)
+                    }
+                }
+            }
+        }
+        v.text("Type a folder name or path. Missing folders are created automatically.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        if s.moving.problem.len() > 0 {
+            v.text(s.moving.problem, width: .Fill, wrap: true, foreground: th.danger.foreground, bold: true)
+        }
+        let hint = if s.moving.suggestions.len() > 0 {
+            "↑↓ folder · ↵ confirm · Tab controls · ^T mode · ^A all · Esc/^C cancel"
+        } else {
+            "↵ ${if s.moving.copy { "copies" } else { "moves" }} · Tab controls · ^T mode · ^A all · Esc/^C cancel"
+        }
+        v.text(hint, width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        v.row_keyed("move-actions", width: .Fill, gap: 1) { mut v =>
+            dlg_button(mut v, "move-mode", if s.moving.copy { "Mode: Copy" } else { "Mode: Move" }, "", "", th.text.foreground, mode_bg, th.selected, mode_focused, .MoveToggleMode)
+            v.spacer(.Fill, .fixed(1))
+            dlg_button(mut v, "move-cancel", "", "C", "ancel", th.text.foreground, cancel_bg, th.selected, cancel_focused, .MoveCancel)
+            dlg_button(mut v, "move-ok", "", verb, "", ok_fg, ok_bg, th.selected, ok_focused, .MoveConfirm)
+        }
+    }
+}

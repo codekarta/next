@@ -282,6 +282,7 @@ fn drop_here(mut s: State) needs { std.sys.Fs } {
     }
     if transfer_conflicts(src, dest) {
         s.clash = Clash { src, dir: dest, op }
+        s.confirm_focus_ok = false
         return
     }
     finish_transfer(mut s, src, dest, op, false)
@@ -401,13 +402,15 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
     if s.token.len() == 0 || !text.starts_with("${s.token};") { return false }
     let parts = text.split(";")
     if parts.len() < 2 { return true }
-    let busy = s.confirm_path.len() > 0 || s.clash.src.len() > 0 || s.renaming.path.len() > 0 || !(s.net.ask is .None)
+    let busy = s.confirm_path.len() > 0 || s.clash.src.len() > 0 || s.renaming.path.len() > 0 || s.moving.open || !(s.net.ask is .None)
     match parts[1] {
         "group-label" => {
             if !s.drag.remote && s.drag.paths.len() > 1 { s.drag.window_label = true }
         },
         "refresh" => {
-            if s.renaming.path.len() > 0 && on_remote(s) {
+            if s.renaming.creating {
+                // Keep the draft folder row until the user creates or cancels it.
+            } else if s.renaming.path.len() > 0 && on_remote(s) {
                 reload(mut s)
                 s.net.select = s.renaming.path.clone()
             } else if s.renaming.path.len() > 0 {
@@ -440,7 +443,27 @@ fn on_wire(mut s: State, text: str) -> bool needs { std.sys.Fs } {
             if s.cmd_rename {
                 let key = terminal.Event.Key { code: 'z', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
                 if s.renaming.path.len() > 0 { let _ = rename_key(mut s, key) }
+                else if s.moving.open { let _ = move_key(mut s, key) }
+                else if s.pin_editor { let _ = pin_editor_key(mut s, key) }
                 else if !busy { let _ = on_input(mut s, key) }
+            }
+        },
+        "delete-back" => {
+            if s.cmd_rename {
+                let ctrl_u = terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+                if s.renaming.path.len() > 0 { let _ = rename_key(mut s, ctrl_u) }
+                else if s.moving.open { let _ = move_key(mut s, ctrl_u) }
+                else if s.pin_editor { let _ = pin_editor_key(mut s, ctrl_u) }
+                else if !busy && s.deleting.len() == 0 && !s.pin_menu && !s.pin_manage && !s.term_menu && !s.palette_open && s.drag.src.len() == 0 {
+                    s.notice = ""
+                    let _ = on_msg(mut s, .DeleteFiles)
+                }
+            }
+        },
+        "delete" => {
+            if !busy && s.cmd_rename && s.deleting.len() == 0 && !s.pin_menu && !s.pin_manage && !s.term_menu && !s.palette_open && s.drag.src.len() == 0 {
+                s.notice = ""
+                let _ = on_msg(mut s, .DeleteFiles)
             }
         },
         "ext" => {
@@ -536,6 +559,7 @@ fn continue_batch(mut s: State, keep: bool) needs { std.sys.Fs } {
         }
         if !numbered && transfer_conflicts(src, dir) {
             s.clash = Clash { src, dir, op }
+            s.confirm_focus_ok = false
             return
         }
         match transfer(src, dir, op, numbered) {

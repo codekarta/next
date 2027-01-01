@@ -1,0 +1,360 @@
+namespace files
+
+struct PaletteItem {
+    group: str,
+    label: str,
+    hint: str,
+    act: str,
+}
+
+fn palette_matches(item: PaletteItem, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.len() == 0 { return true }
+    let hay = std.text.lower("${item.group} ${item.label} ${item.hint}")
+    for word in std.text.split_whitespace(trimmed) {
+        if !hay.contains(std.text.lower(word)) { return false }
+    }
+    true
+}
+
+fn push_item(mut out: Vec<PaletteItem>, query: str, group: str, label: str, hint: str, act: str) {
+    let item = PaletteItem { group: group.clone(), label: label.clone(), hint: hint.clone(), act: act.clone() }
+    if palette_matches(item, query) { out.push(item) }
+}
+
+fn sort_label(col: u64, s: State) -> str {
+    let base = match col {
+        1 => "Sort by Kind",
+        2 => "Sort by Size",
+        3 => "Sort by Modified",
+        _ => "Sort by Name",
+    }
+    if s.sort_col == col {
+        if s.sort_desc { "${base} (currently ↓)" } else { "${base} (currently ↑)" }
+    } else {
+        base
+    }
+}
+
+fn palette_items(s: State) -> Vec<PaletteItem> {
+    let q = s.palette_query.text()
+    let out = Vec.new<PaletteItem>()
+    let local = !on_remote(s)
+    let native = s.token.len() > 0
+    let mac = std.os.target_os() == 1u8
+    let has_sel = selection_count(s) > 0
+    let searching = s.search.text().len() > 0
+
+    // File operations
+    push_item(mut out, q, "File", "New folder", "Ctrl+N", "new-folder")
+    if has_sel {
+        push_item(mut out, q, "File", "Open", "Enter", "open")
+        push_item(mut out, q, "File", "Open in default app", if s.cmd_rename { "⌘↵ / Ctrl+O" } else { "Ctrl+O" }, "ext")
+        push_item(mut out, q, "File", "Rename", if s.cmd_rename { "F2 / ⌘R" } else { "F2 / Ctrl+R" }, "rename")
+        push_item(mut out, q, "File", "Move selected…", "Ctrl+X", "move")
+        push_item(mut out, q, "File", "Copy selected…", "Ctrl+X → Copy", "copy")
+        push_item(mut out, q, "File", "Delete selected", if mac { "⌘Del / Ctrl+Del" } else { "Ctrl+Del" }, "delete")
+        push_item(mut out, q, "File", "Copy names", "F7", "copy-name")
+        push_item(mut out, q, "File", "Copy full paths", "F8", "copy-path")
+    }
+    push_item(mut out, q, "File", "Undo last operation", "F11 / Ctrl+Z", "undo")
+
+    // Selection
+    if s.visible.len() > 0 {
+        push_item(mut out, q, "Select", "Select all items", if searching { "" } else { "Ctrl+A" }, "select-all")
+    }
+    if s.marks.len() > 0 {
+        push_item(mut out, q, "Select", "Clear selection", "Esc", "clear-sel")
+    }
+
+    // Navigation
+    if s.home.len() > 0 {
+        push_item(mut out, q, "Go", "Go to Home folder", "", "home")
+    }
+    if parent_path(s.dir) != s.dir {
+        push_item(mut out, q, "Go", "Go up a folder", "←", "up")
+    }
+    push_item(mut out, q, "Go", "Leave and cd here", go_here_hint(s.cmd_rename), "cd-here")
+
+    // Sort
+    push_item(mut out, q, "Sort", sort_label(0, s), "F12", "sort:0")
+    push_item(mut out, q, "Sort", sort_label(1, s), "F12", "sort:1")
+    push_item(mut out, q, "Sort", sort_label(2, s), "F12", "sort:2")
+    push_item(mut out, q, "Sort", sort_label(3, s), "F12", "sort:3")
+    push_item(mut out, q, "Sort", "Reverse sort order", "Shift+F12", "sort:flip")
+
+    // Search & filters
+    push_item(mut out, q, "View", if s.show_hidden { "Hide hidden items" } else { "Show hidden items" }, if searching { "" } else { "." }, "toggle-hidden")
+    if local {
+        push_item(mut out, q, "Search", if s.request.content { "Turn content search off" } else { "Turn content search on" }, "F3", "toggle-content")
+        if searching {
+            push_item(mut out, q, "Search", if s.request.include { "Skip ignored folders & binaries" } else { "Include ignored folders & binaries" }, "F5", "toggle-ignored")
+        }
+    }
+    if searching {
+        push_item(mut out, q, "Search", if s.request.sensitive { "Case-insensitive search" } else { "Case-sensitive search" }, "F4", "toggle-case")
+    }
+    push_item(mut out, q, "Filter", "All", "Tab", "filter:all")
+    push_item(mut out, q, "Filter", "Folders", "Tab", "filter:folders")
+    push_item(mut out, q, "Filter", "Files", "Tab", "filter:files")
+    if searching && local && s.request.content {
+        push_item(mut out, q, "Filter", "Content", "Tab", "filter:content")
+    } else if !searching {
+        push_item(mut out, q, "Filter", "Images", "Tab", "filter:images")
+        push_item(mut out, q, "Filter", "Docs", "Tab", "filter:docs")
+        push_item(mut out, q, "Filter", "PDF", "Tab", "filter:pdf")
+        push_item(mut out, q, "Filter", "Sheet", "Tab", "filter:sheet")
+    }
+
+    // Pins
+    if local {
+        for pin in s.pins {
+            let group = if pin.is_folder() { "Pin" } else { "Filter" }
+            let label = if pin.is_folder() { "Open ${pin.label}/" } else { "${pin.label} (${extensions_text(pin.extensions)})" }
+            push_item(mut out, q, group, label, "", "pin:${pin.id}")
+        }
+    }
+    push_item(mut out, q, "Pins", if current_folder_pin(s) is .Some(_) { "Unpin current folder" } else { "Pin current folder" }, "Ctrl+B", "pin-toggle")
+    push_item(mut out, q, "Pins", "New extension filter…", "Ctrl+B", "pin-new")
+    push_item(mut out, q, "Pins", "Manage pins…", "Ctrl+B", "pin-manage")
+    push_item(mut out, q, "Pins", "Open Pins menu", "Ctrl+B", "pin-menu")
+
+    // Preview
+    if peek_fits(s) {
+        push_item(mut out, q, "Preview", if peek_shown(s) { "Close preview" } else { "Open preview" }, peek_hint(s.cmd_rename, searching), "peek-toggle")
+    }
+    if peek_shown(s) {
+        push_item(mut out, q, "Preview", if s.peek.focused { "Return focus to list" } else { "Focus preview" }, if s.peek.focused { "Esc" } else { "→" }, "peek-focus")
+        if s.peek.pages > 1 {
+            push_item(mut out, q, "Preview", "Previous page", "PgUp", "peek-prev")
+            push_item(mut out, q, "Preview", "Next page", "PgDn", "peek-next")
+        }
+        if s.peek.split_of != 0 {
+            push_item(mut out, q, "Preview", "Reset preview width", "=", "peek-reset")
+        }
+    }
+
+    // Splits & terminal
+    if native && local {
+        push_item(mut out, q, "Split", "Terminal here menu…", "Ctrl+T", "term-menu")
+        push_item(mut out, q, "Split", "Open terminal on right", "F9", "term-right")
+        push_item(mut out, q, "Split", "Open terminal on bottom", "Ctrl+T → D", "term-down")
+    }
+    if native {
+        if !local {
+            push_item(mut out, q, "Split", "Open Local files split", "", "split-local")
+        }
+        push_item(mut out, q, "Split", "Split files right", "", "split-right")
+        push_item(mut out, q, "Split", "Split files down", "", "split-down")
+        push_item(mut out, q, "Split", "Close pane", "", "close-pane")
+    }
+
+    // Help
+    push_item(mut out, q, "Help", "Commands and shortcuts", "F1", "help")
+    out
+}
+
+fn open_palette(mut s: State) {
+    close_pin_overlays(mut s)
+    s.term_menu = false
+    if s.renaming.path.len() > 0 { end_rename(mut s) }
+    s.palette_open = true
+    s.palette_idx = 0
+    s.palette_scroll = 0
+    s.palette_query.clear()
+}
+
+fn close_palette(mut s: State) {
+    s.palette_open = false
+    s.palette_idx = 0
+    s.palette_scroll = 0
+    s.palette_query.clear()
+}
+
+fn run_palette_action(mut s: State, act: str) -> tui.Action needs { std.sys.Fs } {
+    close_palette(mut s)
+    if act.starts_with("pin:") {
+        let id = std.num.parse_u64(act[4..act.len()]) ?? 0
+        if id > 0 { open_pin(mut s, id) }
+        return .Redraw
+    }
+    match act {
+        "new-folder" => on_msg(mut s, .NewFolder),
+        "open" => {
+            open_selected(mut s)
+            if s.pending is .Open { .. } { .Quit } else { .Redraw }
+        },
+        "ext" => on_msg(mut s, .OpenExternal),
+        "rename" => { start_rename(mut s); .Redraw },
+        "move" => on_msg(mut s, .OpenMove),
+        "copy" => on_msg(mut s, .OpenCopy),
+        "delete" => on_msg(mut s, .DeleteFiles),
+        "copy-name" => on_msg(mut s, .CopyNames),
+        "copy-path" => on_msg(mut s, .CopyPaths),
+        "undo" => on_msg(mut s, .UndoFiles),
+        "select-all" => on_msg(mut s, .SelectAll),
+        "clear-sel" => on_msg(mut s, .ClearSelection),
+        "home" => on_msg(mut s, .GoHome),
+        "up" => on_msg(mut s, .GoUp),
+        "cd-here" => on_msg(mut s, .GoHere),
+        "sort:0" => on_msg(mut s, .Sort { col: 0 }),
+        "sort:1" => on_msg(mut s, .Sort { col: 1 }),
+        "sort:2" => on_msg(mut s, .Sort { col: 2 }),
+        "sort:3" => on_msg(mut s, .Sort { col: 3 }),
+        "sort:flip" => on_msg(mut s, .SortFlip),
+        "toggle-hidden" => on_msg(mut s, .ToggleHidden),
+        "toggle-content" => on_msg(mut s, .ToggleContent),
+        "toggle-case" => on_msg(mut s, .ToggleCase),
+        "toggle-ignored" => on_msg(mut s, .ToggleExcluded),
+        "filter:all" => on_msg(mut s, .FilterAll),
+        "filter:folders" => on_msg(mut s, .FilterFolders),
+        "filter:files" => on_msg(mut s, .FilterFiles),
+        "filter:images" => on_msg(mut s, .FilterImages),
+        "filter:docs" => on_msg(mut s, .FilterDocs),
+        "filter:pdf" => on_msg(mut s, .FilterPdf),
+        "filter:sheet" => on_msg(mut s, .FilterSheet),
+        "filter:content" => on_msg(mut s, .FilterContent),
+        "pin-toggle" => {
+            if current_folder_pin(s) is .Some(id) { remove_pin(mut s, id) } else { add_folder_pin(mut s) }
+            .Redraw
+        },
+        "pin-new" => on_msg(mut s, .PinNewFilter),
+        "pin-manage" => on_msg(mut s, .PinManage),
+        "pin-menu" => on_msg(mut s, .PinMenu),
+        "peek-toggle" => on_msg(mut s, .TogglePeek),
+        "peek-focus" => on_msg(mut s, .TogglePeekFocus),
+        "peek-prev" => on_msg(mut s, .PeekPrev),
+        "peek-next" => on_msg(mut s, .PeekNext),
+        "peek-reset" => on_msg(mut s, .ResetSplit),
+        "term-menu" => on_msg(mut s, .TerminalHere),
+        "term-right" => on_msg(mut s, .TerminalRight),
+        "term-down" => on_msg(mut s, .TerminalDown),
+        "split-local" => on_msg(mut s, .SplitLocal),
+        "split-right" => on_msg(mut s, .SplitRight),
+        "split-down" => on_msg(mut s, .SplitDown),
+        "close-pane" => on_msg(mut s, .ClosePane),
+        "help" => on_msg(mut s, .ShowHelp),
+        _ => .Redraw,
+    }
+}
+
+fn palette_view_rows(vh: u16) -> u64 {
+    if vh > 11 { std.num.min((vh - 11).to_u64(), 14) } else { 4 }
+}
+
+fn palette_key(mut s: State, ev: terminal.Event, vh: u16) -> tui.Action needs { std.sys.Fs } {
+    if ev is .Mouse { return .None }
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return .None }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        close_palette(mut s)
+        return .Redraw
+    }
+    let items = palette_items(s)
+    let count = items.len()
+    let rows = palette_view_rows(vh)
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev)
+        || tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.palette_idx = step_menu_idx(s.palette_idx, count, true)
+        keep_row_visible(s.palette_idx, mut s.palette_scroll, count, rows)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev)
+        || tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        s.palette_idx = step_menu_idx(s.palette_idx, count, false)
+        keep_row_visible(s.palette_idx, mut s.palette_scroll, count, rows)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        if count > 0 { s.palette_idx = std.num.min(s.palette_idx + rows, count - 1) }
+        keep_row_visible(s.palette_idx, mut s.palette_scroll, count, rows)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        s.palette_idx = if s.palette_idx > rows { s.palette_idx - rows } else { 0 }
+        keep_row_visible(s.palette_idx, mut s.palette_scroll, count, rows)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) && s.palette_query.text().len() == 0 {
+        s.palette_idx = 0
+        keep_row_visible(s.palette_idx, mut s.palette_scroll, count, rows)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) && s.palette_query.text().len() == 0 {
+        s.palette_idx = if count > 0 { count - 1 } else { 0 }
+        keep_row_visible(s.palette_idx, mut s.palette_scroll, count, rows)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        if count > 0 && s.palette_idx < count {
+            return run_palette_action(mut s, items[s.palette_idx].act.clone())
+        }
+        return .Redraw
+    }
+    let .Some(key) = key_event(ev) else { return .None }
+    match s.palette_query.handle_key(key) {
+        .Changed => {
+            s.palette_idx = 0
+            s.palette_scroll = 0
+        },
+        .Submit => {
+            if count > 0 && s.palette_idx < count {
+                return run_palette_action(mut s, items[s.palette_idx].act.clone())
+            }
+        },
+        .Cancel => close_palette(mut s),
+        .None => (),
+    }
+    .Redraw
+}
+
+fn draw_palette(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let vw = v.width()
+    let vh = v.height()
+    let mw: u16 = if vw > 68 { 64 } else if vw > 24 { vw - 4 } else { vw }
+    let list_h = palette_view_rows(vh)
+    let items = palette_items(s)
+    let count = items.len()
+    if s.palette_idx >= count { s.palette_idx = if count > 0 { count - 1 } else { 0 } }
+    keep_row_visible(s.palette_idx, mut s.palette_scroll, count, list_h)
+    let shown_h = if count == 0 { 1u16 } else { std.num.min(count, list_h).to_u16() }
+    let inner: u16 = if mw > 10 { mw - 8 } else { 10 }
+    tui.kit.modal(mut v, "palette", "Actions", tui.Overlay { width: .fixed(mw), height: .Hug }) { mut v =>
+        s.palette_query.sync_scroll(inner, 1)
+        tui.text_input_themed(
+            mut v,
+            "palette-query",
+            mut s.palette_query,
+            "Type to filter actions…",
+            height: .fixed(1),
+            width: .Fill,
+            border: .Rounded,
+            padding: .x(1),
+        )
+        v.scroll("palette-list", width: .Fill, height: .fixed(shown_h), offset_y: s.palette_scroll.to_u32()) { mut v =>
+            if count == 0 {
+                v.text("No matching actions", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+            } else {
+                for i in 0..count {
+                    let item = items[i]
+                    let active = i == s.palette_idx
+                    let bg = if active { th.selected } else { ui.tokens.PackedColor.default() }
+                    let fg = if active { th.title.foreground } else { th.text.foreground }
+                    v.row_keyed("pal${i}", width: .Fill, height: .fixed(1), padding: .x(1), background: bg, hover_background: th.raised) { mut v =>
+                        v.text("${item.group}: ", height: .fixed(1), foreground: if active { th.accent.foreground } else { th.quiet.foreground }, bold: active)
+                        v.text_untrusted(item.label, width: .Fill, height: .fixed(1), foreground: fg, bold: active)
+                        if item.hint.len() > 0 {
+                            v.text(" ${item.hint}", height: .fixed(1), foreground: th.quiet.foreground)
+                        }
+                    }
+                    v.on_click(.PaletteRun { act: item.act.clone() })
+                }
+            }
+        }
+        v.text("↑↓ move · ↵ run · Esc/^C close", width: .Fill, foreground: th.quiet.foreground)
+    }
+    v.on_backdrop_click(.PaletteClose)
+}
